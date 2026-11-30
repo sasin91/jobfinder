@@ -1,6 +1,6 @@
 //! The followed_companies table.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 /// How following a company stands (followed_companies.status).
 pub const FOLLOWING: &str = "following";
@@ -165,6 +165,27 @@ pub async fn name_taken(db: &SqlitePool, id: i64, name: &str) -> sqlx::Result<bo
     )
     .fetch_one(db)
     .await
+}
+
+/// The search a company without its own adds its openings to: the newest active one.
+pub async fn default_search(db: &mut SqliteConnection) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM job_searches WHERE active = 1 ORDER BY created_at DESC, id DESC LIMIT 1"#
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// After the default search changed from before: the companies without their own search have
+/// their career pages read afresh, so the openings already there go to the new one.
+pub async fn default_search_changed(db: &mut SqliteConnection, before: Option<i64>) -> sqlx::Result<()> {
+    if default_search(&mut *db).await? == before {
+        return Ok(());
+    }
+    sqlx::query!(r#"UPDATE followed_companies SET page_hash = '', checked_at = NULL WHERE job_search_id IS NULL"#)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Stops following company id; whether there was one.
@@ -342,6 +363,63 @@ mod tests {
         let saved = find(&db, id).await.expect("read").expect("there");
         assert_eq!(saved.page_hash, "abc");
         assert_eq!(saved.checked_at, Some(150));
+    }
+
+    #[tokio::test]
+    async fn a_new_default_search_reads_the_pages_of_companies_without_their_own_afresh() {
+        let db = crate::db::open_in_memory().await.expect("db");
+        sqlx::query!(
+            r#"INSERT INTO job_searches (id, name, keywords, created_at, updated_at) VALUES (7, 'x', 'y', 0, 0)"#
+        )
+        .execute(&db)
+        .await
+        .expect("search");
+        let page = |name: &str| CompanyFields {
+            page_url: format!("https://{name}.dk/karriere"),
+            ..fields(name)
+        };
+        let default = save(&db, 0, &page("webto"), 10).await.expect("saved");
+        let own = save(
+            &db,
+            0,
+            &CompanyFields {
+                job_search_id: Some(7),
+                ..page("ephort")
+            },
+            10,
+        )
+        .await
+        .expect("saved");
+        let found = Checked {
+            page_hash: Some("abc".to_string()),
+            changed: false,
+            error: String::new(),
+        };
+        for id in [default, own] {
+            checked(&db, id, &found, 100).await.expect("checked");
+        }
+        // The in-memory pool holds one connection: each step takes it and gives it back.
+        let before = default_search(&mut db.acquire().await.expect("conn"))
+            .await
+            .expect("read");
+        assert_eq!(before, Some(7));
+        // Unchanged: both keep their check.
+        default_search_changed(&mut db.acquire().await.expect("conn"), before)
+            .await
+            .expect("kept");
+        assert_eq!(find(&db, default).await.expect("read").expect("there").page_hash, "abc");
+        sqlx::query!(
+            r#"INSERT INTO job_searches (id, name, keywords, created_at, updated_at) VALUES (8, 'z', 'y', 5, 5)"#
+        )
+        .execute(&db)
+        .await
+        .expect("search");
+        default_search_changed(&mut db.acquire().await.expect("conn"), before)
+            .await
+            .expect("reset");
+        let reset = find(&db, default).await.expect("read").expect("there");
+        assert_eq!((reset.page_hash.as_str(), reset.checked_at), ("", None));
+        assert_eq!(find(&db, own).await.expect("read").expect("there").page_hash, "abc");
     }
 
     #[tokio::test]

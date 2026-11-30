@@ -1290,8 +1290,14 @@ async fn match_claimed(
             return Ok(false);
         }
     };
-    // An opening written out on a career page says which of the page's openings it is.
+    // An opening written out on a career page says which of the page's openings it is, and is
+    // saved by its own link, not the page's (it may redirect without the opening's part), so
+    // its still-open check reads it as that opening.
     let job_text = company_check::opening_text(&post.url, page_text(&page));
+    let mut page = page;
+    if company_check::inline_opening(&post.url).is_some() {
+        page.url = post.url.clone();
+    }
     let matched = match matched_post(context, &page, &job_text, cv, timeline).await {
         Ok(matched) => matched,
         Err(e) => {
