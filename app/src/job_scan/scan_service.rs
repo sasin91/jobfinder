@@ -796,9 +796,11 @@ async fn search_posts(
         crate::log_line!("job_scan: forgetting search {}'s old steps failed: {e}", search.id);
     }
     let sources = sources(search, web.is_some());
-    // The followed companies' openings come first, and are all added: they were asked for by
-    // name, and their career page isn't asked about again until it changes.
-    let mut companies = followed_companies(context, search, timeline).await;
+    let now = chrono::Utc::now().timestamp();
+    // The followed companies' openings come first, and are all added, each company's as soon as
+    // it is checked: they were asked for by name, and their career page isn't asked about again
+    // until it changes, so a scan stopped later must not lose them.
+    let companies = followed_companies(context, search, run_id, timeline).await?;
     let mut listed = read_sites(context, &sources.read, search, timeline).await;
     if let (Some(llm), true) = (web, sources.web) {
         match web_posts(context, llm, search, &[], timeline).await {
@@ -810,14 +812,13 @@ async fn search_posts(
             Err(why) => listed.problems.push(why),
         }
     }
-    let now = chrono::Utc::now().timestamp();
-    let mut new_posts = Vec::new();
-    let kept = |post: &ListedPost| !on_skipped_site(&post.url, &search.skipped_sites);
-    companies.posts.retain(kept);
-    listed.posts.retain(kept);
-    let company_posts = companies.posts.len();
-    for (index, post) in companies.posts.iter().chain(&listed.posts).enumerate() {
-        if index >= company_posts && new_posts.len() >= POSTS_PER_SCAN {
+    let mut new_posts = companies.new_posts;
+    listed
+        .posts
+        .retain(|post| !on_skipped_site(&post.url, &search.skipped_sites));
+    let company_posts = companies.posts_found;
+    for post in &listed.posts {
+        if new_posts.len() >= POSTS_PER_SCAN {
             break;
         }
         let post = NewPost {
@@ -936,10 +937,24 @@ async fn read_sites(context: &Context, sites: &[JobSite], search: &model::JobSea
     }
 }
 
-/// The openings of the followed companies whose openings go to search and that weren't checked
-/// in the last day (companies::company_check), each step in the scan's timeline. A company
-/// whose check failed keeps why on its own (the Companies screen shows it): the scan goes on.
-async fn followed_companies(context: &Context, search: &model::JobSearch, timeline: Timeline<'_>) -> Listed {
+/// What the followed companies gave a scan: their posts found, and the ones added.
+struct CompanyPosts {
+    posts_found: usize,
+    new_posts: Vec<i64>,
+}
+
+/// Checks the companies due for search, adding each one's openings (not on a skipped site) to
+/// the search before its check is kept. Err when a post couldn't be saved.
+async fn followed_companies(
+    context: &Context,
+    search: &model::JobSearch,
+    run_id: i64,
+    timeline: Timeline<'_>,
+) -> Result<CompanyPosts, String> {
+    let mut found_here = CompanyPosts {
+        posts_found: 0,
+        new_posts: Vec::new(),
+    };
     let checked_before = chrono::Utc::now().timestamp() - company_check::CHECK_EVERY_SECONDS;
     let due = match company_model::due_for_check(context.db(), search.id, checked_before).await {
         Ok(due) => due,
@@ -948,10 +963,9 @@ async fn followed_companies(context: &Context, search: &model::JobSearch, timeli
                 "job_scan: search {}: the followed companies couldn't be read: {e}",
                 search.id
             );
-            return Listed::default();
+            return Ok(found_here);
         }
     };
-    let mut listed = Listed::default();
     for company in due {
         running_work::until_resumed().await;
         if running_work::stop_asked() {
@@ -959,15 +973,33 @@ async fn followed_companies(context: &Context, search: &model::JobSearch, timeli
         }
         // The check's first step counts the time the whole check took.
         let mut started = Some(timeline.start(run_steps::SITE));
-        let found = company_check::check(context, &company).await;
+        let (found, checked) = company_check::check(context, &company).await;
         for (said, failed) in &found.steps {
             let step = started.take().unwrap_or_else(|| timeline.start(run_steps::SITE));
             timeline.keep(step, said, *failed, &[]).await;
         }
         notifications::tell_all(context, found.notices).await;
-        listed.posts.extend(found.posts);
+        let now = chrono::Utc::now().timestamp();
+        for post in found
+            .posts
+            .iter()
+            .filter(|post| !on_skipped_site(&post.url, &search.skipped_sites))
+        {
+            found_here.posts_found += 1;
+            let post = NewPost {
+                url: &post.url,
+                title: &post.title,
+                company: &post.company,
+                location: &post.location,
+            };
+            let added = model::add_post(context.db(), search.id, Some(run_id), &post, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            found_here.new_posts.extend(added);
+        }
+        company_check::keep(context, &company, &checked).await;
     }
-    listed
+    Ok(found_here)
 }
 
 /// Why the scan leaves site alone, when it is a signed-in site the signed-in browser is paused

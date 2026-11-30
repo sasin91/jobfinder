@@ -53,8 +53,9 @@ struct Link {
     text: String,
 }
 
-/// Checks company, keeps what was found (followed_companies) and gives its posts.
-pub async fn check(context: &Context, company: &Company) -> CompanyFound {
+/// Checks company: its posts and steps, and the check to keep (keep) once its posts are saved,
+/// so a page that is not asked about again until it changes never loses its openings.
+pub async fn check(context: &Context, company: &Company) -> (CompanyFound, Checked) {
     let mut found = CompanyFound::default();
     let mut errors = Vec::new();
     let mut checked = Checked::default();
@@ -79,11 +80,15 @@ pub async fn check(context: &Context, company: &Company) -> CompanyFound {
         errors.push(why);
     }
     checked.error = job_search_rules::cut(&errors.join(" "), job_search_rules::MAX_ERROR);
+    (found, checked)
+}
+
+/// Keeps company's check (followed_companies), once what it found is saved.
+pub async fn keep(context: &Context, company: &Company, checked: &Checked) {
     let now = chrono::Utc::now().timestamp();
-    if let Err(e) = model::checked(context.db(), company.id, &checked, now).await {
+    if let Err(e) = model::checked(context.db(), company.id, checked, now).await {
         crate::log_line!("companies: company {}'s check couldn't be kept: {e}", company.id);
     }
-    found
 }
 
 /// Reads the career page; when its text changed (or it is the first look), the openings the
