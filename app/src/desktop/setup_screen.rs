@@ -95,6 +95,9 @@ pub struct State {
     scanning: bool,
     stage: usize,
     stage_loaded: bool,
+    /// Why Finish setup didn't finish, beside the button, since the page's message bar is
+    /// scrolled out of sight at the last step.
+    finish_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -223,6 +226,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             if state.busy {
                 return Task::none();
             }
+            state.finish_error = None;
             if state.stage == 3
                 && stage > 3
                 && let Some(Ok(steps)) = &state.steps
@@ -406,6 +410,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         }
         Msg::Complete => {
             state.busy = true;
+            state.finish_error = None;
             return runner.run(
                 |context| async move { setup_steps::finish(&context).await },
                 |r| Msg::Completed(r.and_then(|s| s.map_err(|e| e.message))),
@@ -413,11 +418,13 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         }
         Msg::Completed(Ok(())) => {
             state.busy = false;
-            return Task::done(Msg::Finish);
+            // Read again, so a later visit knows setup is finished.
+            return Task::batch([Task::done(Msg::LoadSteps), Task::done(Msg::Finish)]);
         }
         Msg::Completed(Err(e)) => {
             state.busy = false;
-            state.said = Some((Health::Attention, e));
+            state.said = Some((Health::Attention, e.clone()));
+            state.finish_error = Some(e);
         }
         Msg::CvPicked(picked) => {
             state.busy = false;
@@ -590,8 +597,9 @@ pub fn view(state: &State) -> Element<'_, Msg> {
             widgets::caption("Finish saves this setup choice. If anything is missing, you'll see what needs attention. You can revisit Setup from the sidebar at any time."),
         ].spacing(8).into()),
     };
+    let finished = steps.search.progress.completed;
     let mut navigation = row![
-        button(text("Continue later").size(style::BODY_SIZE))
+        button(text(if finished { "Back to Overview" } else { "Continue later" }).size(style::BODY_SIZE))
             .style(style::standard_button)
             .on_press_maybe((!state.busy).then_some(Msg::Later)),
         space_fill()
@@ -619,13 +627,17 @@ pub fn view(state: &State) -> Element<'_, Msg> {
         );
     } else {
         navigation = navigation.push(
-            button(text("Finish setup").size(style::BODY_SIZE))
+            button(text(if finished { "Done" } else { "Finish setup" }).size(style::BODY_SIZE))
                 .padding([8.0, 16.0])
                 .style(style::primary_button)
                 .on_press_maybe((!state.busy && !state.search_dirty).then_some(Msg::Complete)),
         );
     }
-    screen.push(stages).push(content).push(navigation).into()
+    let mut screen = screen.push(stages).push(content);
+    if let Some(why) = &state.finish_error {
+        screen = screen.push(widgets::message_bar(Health::Attention, why.as_str()));
+    }
+    screen.push(navigation).into()
 }
 
 fn search_step<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Element<'a, Msg> {

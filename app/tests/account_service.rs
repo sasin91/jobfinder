@@ -57,8 +57,18 @@ async fn onboarding_stays_unfinished_after_cv_import_and_finishes_with_deliberat
         "scan frequency must be chosen"
     );
     setup_steps::choose_manual(&context).await.unwrap();
+    let before = jobfinder::dashboard::dashboard(&context).await.unwrap();
+    assert!(
+        !before.setup_finished,
+        "the overview offers to continue setup until it is finished"
+    );
     setup_steps::finish(&context).await.unwrap();
     assert!(!setup_steps::is_first_run(&context).await.unwrap());
+    let after = jobfinder::dashboard::dashboard(&context).await.unwrap();
+    assert!(
+        after.setup_finished,
+        "after Finish setup the overview offers to review setup, not to continue it"
+    );
 }
 
 #[tokio::test]

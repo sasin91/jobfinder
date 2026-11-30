@@ -82,6 +82,9 @@ pub struct Dashboard {
     pub privacy: StatusRow,
     pub setup_complete: usize,
     pub setup_total: usize,
+    /// Finish setup was pressed (onboarding.completed), so the overview offers to review the
+    /// setup rather than to continue it.
+    pub setup_finished: bool,
     pub rows: Vec<StatusRow>,
 }
 
@@ -129,6 +132,7 @@ pub async fn dashboard(context: &Context) -> Result<Dashboard, String> {
         privacy: privacy_row(&saved),
         setup_complete: setup_checks.iter().filter(|ready| **ready).count(),
         setup_total: setup_checks.len(),
+        setup_finished: progress.completed,
         ai_missing: !uses.any(),
         headline: if attention == 0 && !setup_checks.iter().all(|ready| *ready) {
             "Core setup is incomplete. Review the essentials below.".into()
