@@ -280,15 +280,28 @@ pub fn inline_opening(url: &str) -> Option<String> {
 }
 
 /// The text a post on a career page is matched on: for an opening written out on the page
-/// (inline_link), the page's text after a line saying which of its openings this is, so each
-/// is extracted, matched and kept apart; else text as it is.
+/// (inline_link), a line saying which of its openings this is, then the page's text from the
+/// opening's own title on (the openings above it left out), so each is extracted, matched and
+/// kept apart, and its deadline is read after its own title; else text as it is.
 pub fn opening_text(url: &str, text: String) -> String {
-    match inline_opening(url) {
-        Some(title) => {
-            format!("The opening this is about: {title} (one of the openings on this career page).\n\n{text}")
+    let Some(title) = inline_opening(url) else {
+        return text;
+    };
+    let from_title = opening_section(&text, &title).unwrap_or(&text);
+    format!("The opening this is about: {title} (one of the openings on this career page).\n\n{from_title}")
+}
+
+/// text from the first line naming title (without case) on, if a line does.
+fn opening_section<'a>(text: &'a str, title: &str) -> Option<&'a str> {
+    let title = title.to_lowercase();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.to_lowercase().contains(&title) {
+            return Some(&text[at..]);
         }
-        None => text,
+        at += line.len();
     }
+    None
 }
 
 /// The answer asked about a career page: its openings, each with its title and link.
@@ -459,6 +472,10 @@ mod tests {
             opening_text(url, "Vi søger en kok og en tjener.".to_string())
                 .starts_with("The opening this is about: kok")
         );
+        let page = "Ledige stillinger\nTjener\nAnsøgningsfrist 1. december\nKok\nAnsøgningsfrist 15. januar\n";
+        let text = opening_text(url, page.to_string());
+        assert!(text.ends_with("\n\nKok\nAnsøgningsfrist 15. januar\n"), "{text}");
+        assert!(!text.contains("1. december"));
         let plain = "https://ephort.dk/karriere/kok";
         assert_eq!(opening_text(plain, "x".to_string()), "x");
     }
