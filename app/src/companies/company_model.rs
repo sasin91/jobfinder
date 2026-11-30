@@ -176,6 +176,18 @@ pub async fn default_search(db: &mut SqliteConnection) -> sqlx::Result<Option<i6
     .await
 }
 
+/// Before search id is deleted: the companies adding their openings to it have their career
+/// pages read afresh, so the search they move to (the default) gets the openings already there.
+pub async fn search_deleted(db: &mut SqliteConnection, id: i64) -> sqlx::Result<()> {
+    sqlx::query!(
+        r#"UPDATE followed_companies SET page_hash = '', checked_at = NULL WHERE job_search_id = ?1"#,
+        id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// After the default search changed from before: the companies without their own search have
 /// their career pages read afresh, so the openings already there go to the new one.
 pub async fn default_search_changed(db: &mut SqliteConnection, before: Option<i64>) -> sqlx::Result<()> {
