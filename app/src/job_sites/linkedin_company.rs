@@ -54,8 +54,19 @@ const UPDATE_TEXT: [&str; 3] = [
 static ALL_JOBS: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(r#"a[href*="/jobs/search/"][href*="f_C="]"#).expect("all jobs"));
 
-/// A company page's heading: the company's name, there once the page has shown.
-static HEADING: LazyLock<Selector> = LazyLock::new(|| Selector::parse("h1").expect("heading"));
+/// What a Jobs tab says when the company has no job posts, in English and Danish.
+static NO_JOBS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:no (?:open )?jobs|no job openings|isn't hiring|is not hiring|has no jobs|ingen (?:ledige )?job|ingen jobopslag|ingen ledige stillinger)\b")
+        .expect("no jobs")
+});
+
+/// What a company's feed says when it has posted nothing, in English and Danish.
+static NO_UPDATES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:no posts yet|hasn't posted|has not posted|no updates|ingen opslag|har ikke delt|har ikke slået)",
+    )
+    .expect("no updates")
+});
 
 /// Longest title kept of a hiring update: its first line, cut.
 const UPDATE_TITLE: usize = 120;
@@ -135,15 +146,14 @@ pub struct JobsTab {
     pub all_jobs: Option<String>,
 }
 
-/// Whether a company page has shown: its heading, and some text.
-fn has_shown(page: &Html) -> bool {
-    page.select(&HEADING)
-        .next()
-        .is_some_and(|heading| !page_reader::part_text(heading).is_empty())
+/// Whether the page says it has nothing (empty, NO_JOBS or NO_UPDATES): only then is an empty
+/// list an answer, not a page whose list is still loading.
+fn says_none(page: &Html, empty: &Regex) -> bool {
+    empty.is_match(&page.root_element().text().collect::<Vec<_>>().join(" "))
 }
 
-/// The Jobs tab's posts and its link to all of them, once its heading shows. A tab with neither
-/// is a company with no posts.
+/// The Jobs tab's posts and its link to all of them, once they show, or none once the tab says
+/// the company has none; NotYet until then, as its list loads after the page.
 pub fn jobs_tab(location: &str, html: &str) -> Seen<JobsTab> {
     if let Some(asked) = asks(location) {
         return same_ask(asked);
@@ -158,13 +168,14 @@ pub fn jobs_tab(location: &str, html: &str) -> Seen<JobsTab> {
         Seen::Shown(posts) => posts,
         _ => Vec::new(),
     };
-    if posts.is_empty() && all_jobs.is_none() && !has_shown(&page) {
+    if posts.is_empty() && all_jobs.is_none() && !says_none(&page, &NO_JOBS) {
         return Seen::NotYet;
     }
     Seen::Shown(JobsTab { posts, all_jobs })
 }
 
-/// A company feed's updates, as (activity id, text), once its heading shows.
+/// A company feed's updates, as (activity id, text), once they show, or none once the feed says
+/// there are none.
 pub fn feed(location: &str, html: &str) -> Seen<Vec<(String, String)>> {
     if let Some(asked) = asks(location) {
         return same_ask(asked);
@@ -185,7 +196,7 @@ pub fn feed(location: &str, html: &str) -> Seen<Vec<(String, String)>> {
             updates.push((id, text));
         }
     }
-    if updates.is_empty() && !has_shown(&page) {
+    if updates.is_empty() && !says_none(&page, &NO_UPDATES) {
         return Seen::NotYet;
     }
     Seen::Shown(updates)
@@ -258,7 +269,12 @@ mod tests {
             tab.all_jobs.as_deref(),
             Some("https://www.linkedin.com/jobs/search/?f_C=123&geoId=1")
         );
-        let empty = r#"<html><body><h1>Webto</h1><p>No jobs right now.</p></body></html>"#;
+        let loading = r#"<html><body><h1>Webto</h1><p>About us</p></body></html>"#;
+        assert_eq!(
+            jobs_tab("https://www.linkedin.com/company/webto-dk/jobs/", loading),
+            Seen::NotYet
+        );
+        let empty = r#"<html><body><h1>Webto</h1><p>There are no jobs right now.</p></body></html>"#;
         assert_eq!(
             jobs_tab("https://www.linkedin.com/company/webto-dk/jobs/", empty),
             Seen::Shown(JobsTab::default())
@@ -286,5 +302,15 @@ mod tests {
         assert_eq!(hiring.len(), 1);
         assert_eq!(hiring[0].0, "7001");
         assert!(HIRING.is_match("We're hiring a frontend developer #hiring"));
+        let loading = r#"<html><body><h1>Zeuthen</h1></body></html>"#;
+        assert_eq!(
+            feed("https://www.linkedin.com/company/zeuthen/posts/", loading),
+            Seen::NotYet
+        );
+        let none = r#"<html><body><h1>Zeuthen</h1><p>Zeuthen hasn't posted yet</p></body></html>"#;
+        assert_eq!(
+            feed("https://www.linkedin.com/company/zeuthen/posts/", none),
+            Seen::Shown(Vec::new())
+        );
     }
 }
