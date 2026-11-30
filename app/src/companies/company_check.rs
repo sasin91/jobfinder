@@ -133,9 +133,8 @@ fn page_changed(company: &Company) -> Notice {
 /// the computer's browser shows it (without links then).
 async fn read_page(context: &Context, url: &str) -> Result<(String, Vec<Link>), String> {
     let fetched = page_reader::get(url, &page_reader::PAGE).await?;
-    let text = page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url)
-        .map(|page| page.text)
-        .unwrap_or_default();
+    // The whole page: its openings may each be an article of their own.
+    let text = page_reader::whole_text(&fetched.body, &fetched.content_type);
     if !page_reader::is_too_short(&text) {
         let links = page_links(&String::from_utf8_lossy(&fetched.body), &fetched.url);
         return Ok((text, links));
