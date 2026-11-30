@@ -175,6 +175,19 @@ pub fn judge_page(asked: &str, landed: &str, text: &str) -> Finding {
     }
 }
 
+/// Whether an opening written out on a company's career page (company_check::inline_link) is
+/// still open, from the page's text: while its title (lowercased) is on the page it is; once it
+/// is gone, so is the opening. The page's closed phrases aren't read: they may be another role's.
+pub fn judge_opening(title: &str, text: &str) -> Finding {
+    if page_reader::is_too_short(text) {
+        Finding::Unknown("The page shows next to no text without its JavaScript.".to_string())
+    } else if text.to_lowercase().contains(title) {
+        Finding::Open
+    } else {
+        Finding::Closed(Closed::Gone)
+    }
+}
+
 /// Reads the post at url to tell whether it is still open: a Jobnet post from Jobnet's API, a
 /// LinkedIn or Indeed post in JobFinder's signed-in browser (unknown without one), any other as
 /// its page, fetched under page_reader's rules.
@@ -201,7 +214,10 @@ pub async fn read_post(url: &str, readers: Readers<'_>) -> Finding {
     let fetch_url = resolved.as_deref().unwrap_or(url);
     match page_reader::get_or_status(fetch_url, &page_reader::PAGE).await {
         Ok(Got::Page(fetched)) => match page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url) {
-            Ok(page) => judge_page(url, &fetched.url, &page.text),
+            Ok(page) => match crate::companies::company_check::inline_opening(url) {
+                Some(title) => judge_opening(&title, &page.text),
+                None => judge_page(url, &fetched.url, &page.text),
+            },
             Err(why) => Finding::Unknown(why),
         },
         Ok(Got::Status { status, .. }) if GONE_STATUSES.contains(&status) => Finding::Closed(Closed::Gone),
@@ -399,6 +415,19 @@ pub fn is_closed(opening: &Opening) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inline_opening_is_open_while_its_title_is_on_the_page() {
+        let page = "Karriere hos Webto. Vi søger lige nu dygtige folk til vores team i Odense.\n\
+            Frontend-udvikler\nSøg senest 1. december.\n\
+            Projektleder\nStillingen er besat. Tak for de mange ansøgninger."
+            .to_string()
+            + &" Vi er et lille bureau, der bygger hjemmesider og webshops.".repeat(5);
+        let page = page.as_str();
+        // Another role's closed phrase doesn't close this one.
+        assert_eq!(judge_opening("frontend-udvikler", page), Finding::Open);
+        assert_eq!(judge_opening("backend-udvikler", page), Finding::Closed(Closed::Gone));
+    }
     use crate::db;
     use sqlx::Executor;
 
