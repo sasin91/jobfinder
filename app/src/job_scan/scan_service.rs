@@ -1290,7 +1290,8 @@ async fn match_claimed(
             return Ok(false);
         }
     };
-    let job_text = page_text(&page);
+    // An opening written out on a career page says which of the page's openings it is.
+    let job_text = company_check::opening_text(&post.url, page_text(&page));
     let matched = match matched_post(context, &page, &job_text, cv, timeline).await {
         Ok(matched) => matched,
         Err(e) => {

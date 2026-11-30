@@ -91,7 +91,7 @@ pub async fn check(context: &Context, company: &Company) -> CompanyFound {
 /// check before.
 async fn check_page(context: &Context, company: &Company, found: &mut CompanyFound) -> Result<(String, bool), String> {
     let (text, links) = read_page(context, &company.page_url).await?;
-    let hash = text_hash(&text);
+    let hash = page_hash(&text, &links);
     let first_look = company.page_hash.is_empty();
     if hash == company.page_hash {
         found.steps.push((
@@ -139,9 +139,16 @@ async fn read_page(context: &Context, url: &str) -> Result<(String, Vec<Link>), 
     Ok((page.text, Vec::new()))
 }
 
-/// sha1 of text, in hex.
-fn text_hash(text: &str) -> String {
-    Sha1::digest(text.trim().as_bytes())
+/// A career page's fingerprint: sha1 of its text and where its links go, in hex, so a new
+/// opening behind a link of the same words is a change too.
+fn page_hash(text: &str, links: &[Link]) -> String {
+    let mut urls: Vec<String> = links
+        .iter()
+        .map(|link| job_search_rules::normal_url(&link.url))
+        .collect();
+    urls.sort();
+    let fingerprint = format!("{}\n{}", text.trim(), urls.join("\n"));
+    Sha1::digest(fingerprint.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -246,7 +253,7 @@ fn listed_openings(answer: &Value, company: &Company, links: &[Link]) -> Vec<Lis
 }
 
 /// The query parameter that tells openings written out on one career page apart.
-const OPENING_PARAMETER: &str = "jobfinder_opening";
+pub const OPENING_PARAMETER: &str = "jobfinder_opening";
 
 /// The link of an opening written out on the career page at page_url, without a page of its
 /// own: the career page with the opening's title as a parameter, so each opening is a post of
@@ -260,6 +267,28 @@ fn inline_link(page_url: &str, title: &str) -> String {
     url.query_pairs_mut()
         .append_pair(OPENING_PARAMETER, &title.to_lowercase());
     url.to_string()
+}
+
+/// The opening an inline_link names, when url is one.
+pub fn inline_opening(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(key, _)| key == OPENING_PARAMETER)
+        .map(|(_, title)| title.into_owned())
+        .filter(|title| !title.trim().is_empty())
+}
+
+/// The text a post on a career page is matched on: for an opening written out on the page
+/// (inline_link), the page's text after a line saying which of its openings this is, so each
+/// is extracted, matched and kept apart; else text as it is.
+pub fn opening_text(url: &str, text: String) -> String {
+    match inline_opening(url) {
+        Some(title) => {
+            format!("The opening this is about: {title} (one of the openings on this career page).\n\n{text}")
+        }
+        None => text,
+    }
 }
 
 /// The answer asked about a career page: its openings, each with its title and link.
@@ -423,12 +452,41 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_openings_text_says_which_it_is() {
+        let url = "https://ephort.dk/karriere?jobfinder_opening=kok";
+        assert_eq!(inline_opening(url).as_deref(), Some("kok"));
+        assert!(
+            opening_text(url, "Vi søger en kok og en tjener.".to_string())
+                .starts_with("The opening this is about: kok")
+        );
+        let plain = "https://ephort.dk/karriere/kok";
+        assert_eq!(opening_text(plain, "x".to_string()), "x");
+    }
+
+    #[test]
+    fn a_new_link_behind_the_same_words_is_a_change() {
+        let link = |url: &str| Link {
+            url: url.to_string(),
+            text: "Udvikler".to_string(),
+        };
+        let text = "Ledige stillinger: Udvikler";
+        assert_ne!(
+            page_hash(text, &[link("https://ephort.dk/job/1")]),
+            page_hash(text, &[link("https://ephort.dk/job/2")])
+        );
+        assert_eq!(
+            page_hash(text, &[link("https://ephort.dk/job/1"), link("https://ephort.dk/a")]),
+            page_hash(text, &[link("https://ephort.dk/a"), link("https://ephort.dk/job/1")])
+        );
+    }
+
+    #[test]
     fn the_same_text_hashes_the_same() {
         assert_eq!(
-            text_hash("Vi har pt. ingen ledige stillinger."),
-            text_hash(" Vi har pt. ingen ledige stillinger.\n")
+            page_hash("Vi har pt. ingen ledige stillinger.", &[]),
+            page_hash(" Vi har pt. ingen ledige stillinger.\n", &[])
         );
-        assert_ne!(text_hash("a"), text_hash("b"));
+        assert_ne!(page_hash("a", &[]), page_hash("b", &[]));
     }
 
     #[test]
