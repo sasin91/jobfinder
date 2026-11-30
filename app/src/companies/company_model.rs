@@ -126,14 +126,16 @@ pub async fn save(db: &SqlitePool, id: i64, fields: &CompanyFields, now: i64) ->
         .await?;
         return Ok(added.last_insert_rowid());
     }
-    // A new career page is read afresh: its first check doesn't count as a change.
+    // A new career page, or a new search to add its openings to, is read afresh: its first
+    // check doesn't count as a change, and gives the openings already there.
     sqlx::query!(
         r#"
         UPDATE followed_companies
         SET name = ?2, page_url = ?3, linkedin_url = ?4, address = ?5, contact = ?6, notes = ?7, status = ?8,
             follow_up_on = ?9, override_score = ?10, job_search_id = ?11, updated_at = ?12,
-            page_hash = CASE WHEN page_url = ?3 THEN page_hash ELSE '' END,
-            checked_at = CASE WHEN page_url = ?3 AND linkedin_url = ?4 THEN checked_at ELSE NULL END
+            page_hash = CASE WHEN page_url = ?3 AND job_search_id IS ?11 THEN page_hash ELSE '' END,
+            checked_at = CASE WHEN page_url = ?3 AND linkedin_url = ?4 AND job_search_id IS ?11
+                THEN checked_at ELSE NULL END
         WHERE id = ?1
         "#,
         id,
@@ -324,6 +326,22 @@ mod tests {
         let saved = find(&db, id).await.expect("read").expect("there");
         assert_eq!(saved.page_hash, "");
         assert_eq!(saved.checked_at, None);
+        // So does a new search to add its openings to: the openings already there go to it.
+        checked(&db, id, &found, 130).await.expect("checked");
+        let to_search = CompanyFields {
+            job_search_id: Some(7),
+            ..moved.clone()
+        };
+        save(&db, id, &to_search, 140).await.expect("saved");
+        let saved = find(&db, id).await.expect("read").expect("there");
+        assert_eq!(saved.page_hash, "");
+        assert_eq!(saved.checked_at, None);
+        // Saving it unchanged keeps the check.
+        checked(&db, id, &found, 150).await.expect("checked");
+        save(&db, id, &to_search, 160).await.expect("saved");
+        let saved = find(&db, id).await.expect("read").expect("there");
+        assert_eq!(saved.page_hash, "abc");
+        assert_eq!(saved.checked_at, Some(150));
     }
 
     #[tokio::test]

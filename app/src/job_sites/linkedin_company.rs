@@ -87,14 +87,24 @@ fn update_of(id: &str) -> String {
     format!("{SITE}/feed/update/urn:li:activity:{id}/")
 }
 
-/// The company's job posts on LinkedIn (company_url its page's link): its Jobs tab's, or, when
-/// the tab only links to all of them, that search's.
+/// The company's job posts on LinkedIn (company_url its page's link): its Jobs tab's, and, when
+/// the tab links to all of them, that search's too (the tab may show only a few).
 pub async fn jobs(browser: &SignedInBrowser, company_url: &str, company: &str) -> Result<Vec<ListedPost>, String> {
     let page = company_link(company_url).ok_or_else(|| format!("{company_url} isn't a LinkedIn company page."))?;
     let tab = browser.read(DOMAIN, &format!("{page}jobs/"), SHOWING, jobs_tab).await?;
-    let mut posts = match (tab.posts.is_empty(), tab.all_jobs) {
-        (true, Some(all_jobs)) => browser.read(DOMAIN, &all_jobs, SHOWING, linkedin::listed).await?,
-        _ => tab.posts,
+    let mut posts = match tab.all_jobs {
+        Some(all_jobs) => match browser.read(DOMAIN, &all_jobs, SHOWING, linkedin::listed).await {
+            Ok(all) => merged(tab.posts, all),
+            // The tab's own posts are still worth matching; the failure is logged, not lost.
+            Err(error) if !tab.posts.is_empty() => {
+                crate::log_line!(
+                    "linkedin: {company}'s full LinkedIn jobs list couldn't be read ({error}); kept the Jobs tab's."
+                );
+                tab.posts
+            }
+            Err(error) => return Err(error),
+        },
+        None => tab.posts,
     };
     for post in &mut posts {
         if post.company.is_empty() {
@@ -102,6 +112,17 @@ pub async fn jobs(browser: &SignedInBrowser, company_url: &str, company: &str) -
         }
     }
     Ok(posts)
+}
+
+/// The Jobs tab's posts and then the full list's, each post once (by link).
+fn merged(tab: Vec<ListedPost>, all: Vec<ListedPost>) -> Vec<ListedPost> {
+    let mut posts = tab;
+    for post in all {
+        if !posts.iter().any(|known| known.url == post.url) {
+            posts.push(post);
+        }
+    }
+    posts
 }
 
 /// The company's newest updates that say it is hiring, as posts.
@@ -236,6 +257,32 @@ pub fn update_page(location: &str, html: &str) -> Seen<PageText> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(url: &str) -> ListedPost {
+        ListedPost {
+            url: url.to_string(),
+            title: String::new(),
+            company: String::new(),
+            location: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_full_jobs_list_adds_to_the_tabs_previews_once() {
+        let tab = vec![listed("https://www.linkedin.com/jobs/view/1/")];
+        let all = vec![
+            listed("https://www.linkedin.com/jobs/view/1/"),
+            listed("https://www.linkedin.com/jobs/view/2/"),
+        ];
+        let urls: Vec<String> = merged(tab, all).into_iter().map(|post| post.url).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://www.linkedin.com/jobs/view/1/",
+                "https://www.linkedin.com/jobs/view/2/"
+            ]
+        );
+    }
 
     #[test]
     fn company_pages_and_updates_are_always_linked_the_same_way() {
