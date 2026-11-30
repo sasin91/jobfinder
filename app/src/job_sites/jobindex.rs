@@ -31,8 +31,10 @@ static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect(
 /// A Jobindex post's id in its link: /vis-job/{id} (teaser) or /jobannonce/{id} (full post or
 /// redirect to the employer's page).
 static POST_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^https?://(?:www\.)?jobindex\.dk/(vis-job|jobannonce)/([0-9a-z][0-9a-z_-]{0,63})(?:/[^?#]*)?(?:[?#].*)?$")
-        .expect("Jobindex post id")
+    Regex::new(
+        r"(?i)^https?://(?:www\.)?jobindex\.dk/(vis-job|jobannonce)/([0-9a-z][0-9a-z_-]{0,63})(?:/[^?#]*)?(?:[?#].*)?$",
+    )
+    .expect("Jobindex post id")
 });
 
 /// The post's link as Jobindex's full post (/jobannonce/{id}), when url is a Jobindex post's
@@ -233,6 +235,8 @@ mod tests {
         assert_eq!(post_link("https://example.com/vis-job/h1710286"), None);
         assert!(is_teaser("https://www.jobindex.dk/vis-job/h1710286"));
         assert!(!is_teaser("https://www.jobindex.dk/jobannonce/h1710286"));
-        assert!(!is_teaser("https://jndata-career.talent-soft.com/job/job-capacity-manager_545.aspx"));
+        assert!(!is_teaser(
+            "https://jndata-career.talent-soft.com/job/job-capacity-manager_545.aspx"
+        ));
     }
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO followed_companies\n              (name, page_url, linkedin_url, address, contact, notes, status, follow_up_on, override_score,\n               job_search_id, created_at, updated_at)\n            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "7d0e4c6da76e8ca5b8e5ba183ac61503e1b43781bd9cb92a6b15b3debe399558"
+}

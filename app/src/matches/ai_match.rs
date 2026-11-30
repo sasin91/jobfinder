@@ -219,6 +219,8 @@ async fn score_and_save(
         score.feedback_note = Some(reason.to_string());
     }
     rejection_feedback::adjust(matching.db, new.job, &mut score).await;
+    // A followed company's override score has the last word on the tag, not on the percent.
+    crate::companies::company_service::score_override(matching.db, &new.job.company, &mut score).await;
     let laya_summary = matcher::laya_summary(new.job, &groups, &verdicts);
     // Laya's own reading of the verdicts, with its model; the score comes back without it if
     // Laya fails.

@@ -1,0 +1,194 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        SELECT id AS \"id!\", name, page_url, linkedin_url, address, contact, notes, status, follow_up_on,\n               override_score, job_search_id, page_hash, checked_at, changed_at, error\n        FROM followed_companies\n        WHERE (job_search_id = ?1\n               OR (job_search_id IS NULL AND ?1 = (\n                 SELECT id FROM job_searches WHERE active = 1 ORDER BY created_at DESC, id DESC LIMIT 1\n               )))\n          AND (page_url != '' OR linkedin_url != '')\n          AND status != 'not_now'\n          AND (checked_at IS NULL OR checked_at < ?2)\n        ORDER BY checked_at IS NOT NULL, checked_at, id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "page_url",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "page_url"
+          }
+        }
+      },
+      {
+        "name": "linkedin_url",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "linkedin_url"
+          }
+        }
+      },
+      {
+        "name": "address",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "name": "contact",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "contact"
+          }
+        }
+      },
+      {
+        "name": "notes",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "notes"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "follow_up_on",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "follow_up_on"
+          }
+        }
+      },
+      {
+        "name": "override_score",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "override_score"
+          }
+        }
+      },
+      {
+        "name": "job_search_id",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "job_search_id"
+          }
+        }
+      },
+      {
+        "name": "page_hash",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "page_hash"
+          }
+        }
+      },
+      {
+        "name": "checked_at",
+        "ordinal": 12,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "checked_at"
+          }
+        }
+      },
+      {
+        "name": "changed_at",
+        "ordinal": 13,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "changed_at"
+          }
+        }
+      },
+      {
+        "name": "error",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "error"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "1721db155ce5bbf69dcced5a7e86104ca6b9b19c3f708721fe5c97614d7e17bb"
+}

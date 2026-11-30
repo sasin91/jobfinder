@@ -32,6 +32,7 @@ use super::scan_lock;
 use super::search_service;
 use crate::account::account_model::{self, APPLICATION, JOB_EVALUATION, RESUME};
 use crate::account::task_model;
+use crate::companies::{company_check, company_model, company_service};
 use crate::context::Context;
 use crate::game_mode::{
     self,
@@ -411,6 +412,8 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
         crate::log_line!("job_scan: {stopped} earlier scan(s) were cut off before they finished.");
     }
     model::resume_after_new_key(db).await?;
+    // A follow-up day needs no model: it is told even when nothing can be scanned.
+    company_service::tell_follow_ups(&context).await;
     if let Some(problem) = scan_problem(&context).await? {
         return Err(ServiceError::need_key(problem));
     }
@@ -793,7 +796,11 @@ async fn search_posts(
         crate::log_line!("job_scan: forgetting search {}'s old steps failed: {e}", search.id);
     }
     let sources = sources(search, web.is_some());
-    let mut listed = read_sites(context, &sources.read, search, timeline).await;
+    // The followed companies' openings come first: they were asked for by name.
+    let mut listed = followed_companies(context, search, timeline).await;
+    let from_sites = read_sites(context, &sources.read, search, timeline).await;
+    listed.posts.extend(from_sites.posts);
+    listed.problems.extend(from_sites.problems);
     if let (Some(llm), true) = (web, sources.web) {
         match web_posts(context, llm, search, &[], timeline).await {
             Ok(found) => {
@@ -927,6 +934,40 @@ async fn read_sites(context: &Context, sites: &[JobSite], search: &model::JobSea
         problems,
         ..Listed::default()
     }
+}
+
+/// The openings of the followed companies whose openings go to search and that weren't checked
+/// in the last day (companies::company_check), each step in the scan's timeline. A company
+/// whose check failed keeps why on its own (the Companies screen shows it): the scan goes on.
+async fn followed_companies(context: &Context, search: &model::JobSearch, timeline: Timeline<'_>) -> Listed {
+    let checked_before = chrono::Utc::now().timestamp() - company_check::CHECK_EVERY_SECONDS;
+    let due = match company_model::due_for_check(context.db(), search.id, checked_before).await {
+        Ok(due) => due,
+        Err(e) => {
+            crate::log_line!(
+                "job_scan: search {}: the followed companies couldn't be read: {e}",
+                search.id
+            );
+            return Listed::default();
+        }
+    };
+    let mut listed = Listed::default();
+    for company in due {
+        running_work::until_resumed().await;
+        if running_work::stop_asked() {
+            break;
+        }
+        // The check's first step counts the time the whole check took.
+        let mut started = Some(timeline.start(run_steps::SITE));
+        let found = company_check::check(context, &company).await;
+        for (said, failed) in &found.steps {
+            let step = started.take().unwrap_or_else(|| timeline.start(run_steps::SITE));
+            timeline.keep(step, said, *failed, &[]).await;
+        }
+        notifications::tell_all(context, found.notices).await;
+        listed.posts.extend(found.posts);
+    }
+    listed
 }
 
 /// Why the scan leaves site alone, when it is a signed-in site the signed-in browser is paused
@@ -1284,7 +1325,9 @@ async fn match_claimed(
         return Ok(false);
     }
     let mut errors = Vec::new();
-    let good = tailors(saved.score, post.tailor_from_score) && !disqualifier_notice::blocks_tailoring(&saved.items);
+    let good = (tailors(saved.score, post.tailor_from_score)
+        || company_service::writes_documents_for(db, &saved.company).await)
+        && !disqualifier_notice::blocks_tailoring(&saved.items);
     if good {
         errors.extend(write_document(context, &saved, RESUME, timeline).await);
         errors.extend(write_document(context, &saved, APPLICATION, timeline).await);
@@ -1627,8 +1670,7 @@ pub async fn add_page(
     let (title, sent) = if is_teaser {
         (String::new(), None)
     } else {
-        let page =
-            crate::job_sites::sent_page(&url, html).map_err(|why| ServiceError::new(ErrorKind::Invalid, why))?;
+        let page = crate::job_sites::sent_page(&url, html).map_err(|why| ServiceError::new(ErrorKind::Invalid, why))?;
         (page.title.clone(), Some(page))
     };
     let now = chrono::Utc::now().timestamp();

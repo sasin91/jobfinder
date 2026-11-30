@@ -278,6 +278,13 @@ With a real key saved on Language models, check these by hand after a change:
       found, matched, with a tailored résumé and application from its score up. Run
       `jobfinder.exe scan` right after: it says every search was scanned less than an hour ago.
       Dismiss a post: its match is in the Rejected list.
+- [ ] **Companies:** under Companies, add one with a career page (one that lists openings), one
+      with only its LinkedIn company page, and a lead with no links, a follow-up day of today and
+      "Score its matches as" Top match. Scan now: the search's timeline has a step per company,
+      the career page's openings are found and matched, the LinkedIn one lists its Jobs tab and
+      hiring posts (signed in first), and the lead's follow-up comes as a notification. Scan
+      again: an unchanged page says "no change" and asks the model nothing. A post from the lead's
+      company (found anywhere) is a Top match with its real percent and has its letters written.
 - [ ] **The lists:** after a few matches, the Match screen shows them under Shortlist, All and
       the other lists. Show more loads more.
 - [ ] **The free match:** paste a job post's text, with evaluating set to no key on Language

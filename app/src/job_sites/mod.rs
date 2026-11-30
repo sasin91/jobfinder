@@ -14,6 +14,7 @@ pub mod indeed;
 pub mod jobindex;
 pub mod jobnet;
 pub mod linkedin;
+pub mod linkedin_company;
 pub mod signed_in;
 
 use crate::matches::page_reader::{self, Page, ReadWith, Readers};
@@ -96,7 +97,7 @@ pub struct ListedPost {
 }
 
 /// The post at url read by its site's own reader, when it is a site whose posts are read that
-/// way: Jobnet from its API, LinkedIn and Indeed in the signed-in browser (when readers has
+/// way: Jobnet from its API, LinkedIn's (posts and a company's updates) and Indeed's in the signed-in browser (when readers has
 /// one), else None.
 pub async fn read_post(url: &str, readers: Readers<'_>) -> Option<Result<Page, String>> {
     if let Some(id) = jobnet::post_id(url) {
@@ -105,6 +106,9 @@ pub async fn read_post(url: &str, readers: Readers<'_>) -> Option<Result<Page, S
     let browser = readers.signed_in?;
     let (link, read) = if let Some(link) = linkedin::post_link(url) {
         let read = linkedin::read_post(browser, &link).await;
+        (link, read)
+    } else if let Some(link) = linkedin_company::update_link(url) {
+        let read = linkedin_company::read_update(browser, &link).await;
         (link, read)
     } else {
         let link = indeed::post_link(url)?;
@@ -121,7 +125,9 @@ pub async fn read_post(url: &str, readers: Readers<'_>) -> Option<Result<Page, S
 /// read fails, it is not fetched some other way, since the site may have asked the browser to
 /// sign in or for a check, and the scan leaves it alone then.
 pub fn is_signed_in_post(url: &str) -> bool {
-    linkedin::post_link(url).is_some() || indeed::post_link(url).is_some()
+    linkedin::post_link(url).is_some()
+        || linkedin_company::update_link(url).is_some()
+        || indeed::post_link(url).is_some()
 }
 
 /// A post's link as its site always writes it (Jobindex's, LinkedIn's and Indeed's, however they
@@ -130,6 +136,7 @@ pub fn is_signed_in_post(url: &str) -> bool {
 pub fn post_link(url: &str) -> String {
     jobindex::post_link(url)
         .or_else(|| linkedin::post_link(url))
+        .or_else(|| linkedin_company::update_link(url))
         .or_else(|| indeed::post_link(url))
         .unwrap_or_else(|| url.trim().to_string())
 }
@@ -182,6 +189,9 @@ mod tests {
     fn signed_in_posts_are_known_by_their_links() {
         assert!(is_signed_in_post("https://www.linkedin.com/jobs/view/4012345678/"));
         assert!(is_signed_in_post("https://dk.indeed.com/viewjob?jk=0123456789abcdef"));
+        assert!(is_signed_in_post(
+            "https://www.linkedin.com/feed/update/urn:li:activity:7001/"
+        ));
         assert!(!is_signed_in_post("https://www.jobindex.dk/vis-job/h1"));
     }
 

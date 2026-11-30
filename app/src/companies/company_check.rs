@@ -1,0 +1,393 @@
+//! A followed company's check, which the job scan makes at most once a day (scan_service): its
+//! career page, read and compared with the text it had at the check before, and asked about
+//! (the model picked for reading job posts) only when it changed; and its LinkedIn page, its Jobs
+//! tab and its updates saying it is hiring, in JobFinder's signed-in browser. What it finds are
+//! the scan's posts, so they are matched like any other.
+
+use scraper::{Html, Selector};
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+
+use super::company_model::{self as model, Checked, Company};
+use super::company_service::COMPANIES_LINK;
+use crate::account::task_model;
+use crate::context::Context;
+use crate::job_scan::job_search_rules;
+use crate::job_sites::{ListedPost, linkedin, linkedin_company};
+use crate::llm::Effort;
+use crate::matches::{llm_key, page_reader};
+use crate::notifications::{Kind, Notice};
+
+/// How long a company goes between two checks (a day, less ten minutes, so the scan every few
+/// hours that comes round the next day isn't a little too early).
+pub const CHECK_EVERY_SECONDS: i64 = 86_400 - 600;
+
+/// Links of a career page the model is shown, at most.
+const MAX_LINKS: usize = 80;
+
+/// Characters of a career page's text the model is shown, at most.
+const MAX_PAGE_TEXT: usize = 12_000;
+
+/// Openings of one career page kept, at most.
+const MAX_OPENINGS: usize = 15;
+
+/// The longest answer the model may write about a career page, in tokens.
+const ANSWER_TOKENS: u32 = 2000;
+
+/// Longest link text kept, in characters.
+const LINK_TEXT: usize = 120;
+
+/// What a check found: the posts, the steps to show in the scan's timeline (text, and whether
+/// it went wrong), and what to tell the user.
+#[derive(Debug, Default)]
+pub struct CompanyFound {
+    pub posts: Vec<ListedPost>,
+    pub steps: Vec<(String, bool)>,
+    pub notices: Vec<Notice>,
+}
+
+/// A link of a career page: where it goes and what it says.
+#[derive(Debug, Clone, PartialEq)]
+struct Link {
+    url: String,
+    text: String,
+}
+
+/// Checks company, keeps what was found (followed_companies) and gives its posts.
+pub async fn check(context: &Context, company: &Company) -> CompanyFound {
+    let mut found = CompanyFound::default();
+    let mut errors = Vec::new();
+    let mut checked = Checked::default();
+    if !company.page_url.is_empty() {
+        match check_page(context, company, &mut found).await {
+            Ok((hash, changed)) => {
+                checked.page_hash = Some(hash);
+                checked.changed = changed;
+            }
+            Err(why) => {
+                found
+                    .steps
+                    .push((format!("{}'s career page: {why}", company.name), true));
+                errors.push(why);
+            }
+        }
+    }
+    if !company.linkedin_url.is_empty()
+        && let Err(why) = check_linkedin(context, company, &mut found).await
+    {
+        found.steps.push((format!("{} on LinkedIn: {why}", company.name), true));
+        errors.push(why);
+    }
+    checked.error = job_search_rules::cut(&errors.join(" "), job_search_rules::MAX_ERROR);
+    let now = chrono::Utc::now().timestamp();
+    if let Err(e) = model::checked(context.db(), company.id, &checked, now).await {
+        crate::log_line!("companies: company {}'s check couldn't be kept: {e}", company.id);
+    }
+    found
+}
+
+/// Reads the career page; when its text changed (or it is the first look), the openings the
+/// model finds on it are found's posts. Ok is the text's hash and whether it changed since the
+/// check before.
+async fn check_page(context: &Context, company: &Company, found: &mut CompanyFound) -> Result<(String, bool), String> {
+    let (text, links) = read_page(context, &company.page_url).await?;
+    let hash = text_hash(&text);
+    let first_look = company.page_hash.is_empty();
+    if hash == company.page_hash {
+        found.steps.push((
+            format!("{}'s career page: no change since the last check.", company.name),
+            false,
+        ));
+        return Ok((hash, false));
+    }
+    let openings = openings(context, company, &text, &links).await?;
+    let said = match openings.len() {
+        0 => format!("{}'s career page: read, no openings on it.", company.name),
+        n => format!("{}'s career page: {n} openings.", company.name),
+    };
+    found.steps.push((said, false));
+    if openings.is_empty() && !first_look {
+        found.notices.push(page_changed(company));
+    }
+    found.posts.extend(openings);
+    Ok((hash, !first_look))
+}
+
+/// "Webto's career page changed", when no opening was found on the changed page.
+fn page_changed(company: &Company) -> Notice {
+    Notice {
+        kind: Kind::CompanyChanged,
+        title: format!("{}'s career page changed", company.name),
+        text: "No opening was found on it, but have a look yourself.".to_string(),
+        link: format!("{COMPANIES_LINK}/{}", company.id),
+        pops_up: false,
+    }
+}
+
+/// The page's text and links: fetched as it is, or, when it needs its JavaScript, its text as
+/// the computer's browser shows it (without links then).
+async fn read_page(context: &Context, url: &str) -> Result<(String, Vec<Link>), String> {
+    let fetched = page_reader::get(url, &page_reader::PAGE).await?;
+    let text = page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url)
+        .map(|page| page.text)
+        .unwrap_or_default();
+    if !page_reader::is_too_short(&text) {
+        let links = page_links(&String::from_utf8_lossy(&fetched.body), &fetched.url);
+        return Ok((text, links));
+    }
+    let page = page_reader::read(url, context.readers()).await?;
+    Ok((page.text, Vec::new()))
+}
+
+/// sha1 of text, in hex.
+fn text_hash(text: &str) -> String {
+    Sha1::digest(text.trim().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The page's links to other pages (not to itself, mail or phone), each once, at most MAX_LINKS.
+fn page_links(html: &str, page_url: &str) -> Vec<Link> {
+    static LINK: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| Selector::parse("a[href]").expect("link"));
+    let Ok(base) = url::Url::parse(page_url) else {
+        return Vec::new();
+    };
+    let page = Html::parse_document(html);
+    let itself = job_search_rules::normal_url(page_url);
+    let mut links: Vec<Link> = Vec::new();
+    for anchor in page.select(&LINK) {
+        let Some(mut url) = anchor.attr("href").and_then(|href| base.join(href.trim()).ok()) else {
+            continue;
+        };
+        url.set_fragment(None);
+        let url = url.to_string();
+        let normal = job_search_rules::normal_url(&url);
+        if !job_search_rules::is_http_link(&url)
+            || normal == itself
+            || links
+                .iter()
+                .any(|link| job_search_rules::normal_url(&link.url) == normal)
+        {
+            continue;
+        }
+        let text = page_reader::part_text(anchor);
+        let text = if text.is_empty() {
+            anchor.attr("title").unwrap_or("").trim().to_string()
+        } else {
+            text
+        };
+        links.push(Link {
+            url,
+            text: text.chars().take(LINK_TEXT).collect(),
+        });
+        if links.len() >= MAX_LINKS {
+            break;
+        }
+    }
+    links
+}
+
+/// The openings the model finds on the career page, each linked to one of its links (or the page
+/// itself, for one written out on it).
+async fn openings(context: &Context, company: &Company, text: &str, links: &[Link]) -> Result<Vec<ListedPost>, String> {
+    let llm = llm_key::llm(context, &task_model::READ_JOB)
+        .await
+        .map_err(|e| format!("it changed, but no model could read it: {}", e.message))?
+        .llm;
+    let (system, user) = openings_prompt(company, text, links);
+    let answer = llm
+        .structured(&system, &user, &openings_schema(), Effort::Low, ANSWER_TOKENS)
+        .await
+        .map_err(|e| {
+            crate::log_line!("companies: reading {}'s career page: {}", company.name, e.details());
+            format!("it changed, but the model couldn't read it: {}", e.message)
+        })?;
+    Ok(listed_openings(&answer, company, links))
+}
+
+/// The model's openings whose link is the page's or one of its links, at most MAX_OPENINGS.
+fn listed_openings(answer: &Value, company: &Company, links: &[Link]) -> Vec<ListedPost> {
+    let known = |url: &str| {
+        let normal = job_search_rules::normal_url(url);
+        normal == job_search_rules::normal_url(&company.page_url)
+            || links
+                .iter()
+                .any(|link| job_search_rules::normal_url(&link.url) == normal)
+    };
+    let mut posts: Vec<ListedPost> = Vec::new();
+    for opening in answer["openings"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let url = opening["url"].as_str().unwrap_or("").trim();
+        let title = opening["title"].as_str().unwrap_or("").trim();
+        if title.is_empty() || !known(url) || posts.iter().any(|post| post.url == url) {
+            continue;
+        }
+        posts.push(ListedPost {
+            url: url.to_string(),
+            title: title.to_string(),
+            company: company.name.clone(),
+            location: String::new(),
+        });
+        if posts.len() >= MAX_OPENINGS {
+            break;
+        }
+    }
+    posts
+}
+
+/// The answer asked about a career page: its openings, each with its title and link.
+fn openings_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["openings"],
+        "properties": {
+            "openings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["title", "url"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "url": { "type": "string" },
+                    },
+                },
+            },
+        },
+    })
+}
+
+/// The instructions and question about company's career page: its text and its links.
+fn openings_prompt(company: &Company, text: &str, links: &[Link]) -> (String, String) {
+    let system = format!(
+        "You read a company's career page and list the specific job openings it has.
+
+- An opening is one position the company is hiring for now, with a title (\"PHP-udvikler\", \"Café helper\").
+- Not openings: a page saying there are no open positions (\"ingen ledige stillinger\"), an invitation to send an unsolicited application (\"uopfordret ansøgning\"), general pages about working there, news, blog posts or the company's own products.
+- url is the link of the opening's own page, copied exactly from the links listed. For an opening written out on the career page itself without a page of its own, url is the career page's address.
+- At most {MAX_OPENINGS} openings. Answer with an empty list when there are none."
+    );
+    let links = if links.is_empty() {
+        "(none read)".to_string()
+    } else {
+        links
+            .iter()
+            .map(|link| format!("- {} ({})", link.text, link.url))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let text: String = text.chars().take(MAX_PAGE_TEXT).collect();
+    let user = format!(
+        "Company: {}\nCareer page: {}\n\nThe page's text:\n{text}\n\nThe page's links:\n{links}",
+        company.name, company.page_url
+    );
+    (system, user)
+}
+
+/// The company's LinkedIn job posts and updates saying it is hiring, read in JobFinder's
+/// signed-in browser, unless it is paused on LinkedIn (Job searches says why).
+async fn check_linkedin(context: &Context, company: &Company, found: &mut CompanyFound) -> Result<(), String> {
+    let Some(browser) = context.signed_in.as_ref() else {
+        return Err("JobFinder has no signed-in browser here to read LinkedIn in.".to_string());
+    };
+    if let Some(paused) = browser.pause_of(linkedin::DOMAIN) {
+        found
+            .steps
+            .push((format!("{} on LinkedIn: skipped: {paused}", company.name), false));
+        return Ok(());
+    }
+    let jobs = linkedin_company::jobs(browser, &company.linkedin_url, &company.name).await?;
+    let updates = linkedin_company::hiring_updates(browser, &company.linkedin_url, &company.name).await?;
+    found.steps.push((
+        format!(
+            "{} on LinkedIn: {} job posts, {} updates saying they're hiring.",
+            company.name,
+            jobs.len(),
+            updates.len()
+        ),
+        false,
+    ));
+    found.posts.extend(jobs);
+    found.posts.extend(updates);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ephort() -> Company {
+        Company {
+            id: 1,
+            name: "Ephort".to_string(),
+            page_url: "https://ephort.dk/karriere".to_string(),
+            ..Company::default()
+        }
+    }
+
+    #[test]
+    fn a_pages_links_are_whole_and_listed_once() {
+        let html = r#"<html><body>
+            <a href="/karriere/udviklerjob">Bliv en del af Danmarks stærkeste udvikler-team</a>
+            <a href="https://ephort.dk/karriere/udviklerjob#top">again</a>
+            <a href="/karriere">itself</a>
+            <a href="mailto:job@ephort.dk">mail</a>
+            <a href="uopfordret" title="Søg uopfordret"></a>
+          </body></html>"#;
+        let links = page_links(html, "https://ephort.dk/karriere");
+        assert_eq!(
+            links,
+            vec![
+                Link {
+                    url: "https://ephort.dk/karriere/udviklerjob".to_string(),
+                    text: "Bliv en del af Danmarks stærkeste udvikler-team".to_string(),
+                },
+                Link {
+                    url: "https://ephort.dk/uopfordret".to_string(),
+                    text: "Søg uopfordret".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn only_openings_linked_to_the_page_or_its_links_are_kept() {
+        let links = vec![Link {
+            url: "https://ephort.dk/karriere/php-udvikler".to_string(),
+            text: "PHP-udvikler".to_string(),
+        }];
+        let answer = json!({"openings": [
+            {"title": "PHP-udvikler", "url": "https://ephort.dk/karriere/php-udvikler"},
+            {"title": "Made up", "url": "https://ephort.dk/job/42"},
+            {"title": "Kok", "url": "https://ephort.dk/karriere/"},
+            {"title": "", "url": "https://ephort.dk/karriere"},
+        ]});
+        let posts = listed_openings(&answer, &ephort(), &links);
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].title, "PHP-udvikler");
+        assert_eq!(posts[0].company, "Ephort");
+        assert_eq!(posts[1].url, "https://ephort.dk/karriere/");
+    }
+
+    #[test]
+    fn the_same_text_hashes_the_same() {
+        assert_eq!(
+            text_hash("Vi har pt. ingen ledige stillinger."),
+            text_hash(" Vi har pt. ingen ledige stillinger.\n")
+        );
+        assert_ne!(text_hash("a"), text_hash("b"));
+    }
+
+    #[test]
+    fn the_prompt_has_the_page_and_its_links() {
+        let links = vec![Link {
+            url: "https://ephort.dk/karriere/uopfordret".to_string(),
+            text: "Søg uopfordret".to_string(),
+        }];
+        let (system, user) = openings_prompt(&ephort(), "Vi søger altid talenter.", &links);
+        assert!(system.contains("uopfordret ansøgning"));
+        assert!(user.contains("Career page: https://ephort.dk/karriere"));
+        assert!(user.contains("- Søg uopfordret (https://ephort.dk/karriere/uopfordret)"));
+    }
+}

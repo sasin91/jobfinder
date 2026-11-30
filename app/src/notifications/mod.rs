@@ -37,23 +37,37 @@ pub enum Kind {
     ScanFailed,
     /// The still-open check found saved jobs closed.
     JobsClosed,
+    /// A followed company's follow-up day came (companies).
+    FollowUp,
+    /// A followed company's career page changed, with no opening found on it (companies).
+    CompanyChanged,
 }
 
 impl Kind {
+    /// Every kind.
+    pub const ALL: [Kind; 6] = [
+        Kind::GoodMatch,
+        Kind::ScanFinished,
+        Kind::ScanFailed,
+        Kind::JobsClosed,
+        Kind::FollowUp,
+        Kind::CompanyChanged,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Kind::GoodMatch => "good_match",
             Kind::ScanFinished => "scan_finished",
             Kind::ScanFailed => "scan_failed",
             Kind::JobsClosed => "jobs_closed",
+            Kind::FollowUp => "follow_up",
+            Kind::CompanyChanged => "company_changed",
         }
     }
 
     /// The kind notifications.kind keeps as kind; None for one this version doesn't know.
     pub fn kept_as(kind: &str) -> Option<Kind> {
-        [Kind::GoodMatch, Kind::ScanFinished, Kind::ScanFailed, Kind::JobsClosed]
-            .into_iter()
-            .find(|known| known.as_str() == kind)
+        Kind::ALL.into_iter().find(|known| known.as_str() == kind)
     }
 }
 
@@ -178,7 +192,7 @@ mod tests {
 
     #[test]
     fn a_kind_reads_back_as_it_is_kept() {
-        for kind in [Kind::GoodMatch, Kind::ScanFinished, Kind::ScanFailed, Kind::JobsClosed] {
+        for kind in Kind::ALL {
             assert_eq!(Kind::kept_as(kind.as_str()), Some(kind));
         }
         assert_eq!(Kind::kept_as("elsewhere"), None);
