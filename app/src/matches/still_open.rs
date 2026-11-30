@@ -181,11 +181,16 @@ pub fn judge_page(asked: &str, landed: &str, text: &str) -> Finding {
 pub fn judge_opening(title: &str, text: &str) -> Finding {
     if page_reader::is_too_short(text) {
         Finding::Unknown("The page shows next to no text without its JavaScript.".to_string())
-    } else if text.to_lowercase().contains(title) {
+    } else if squeezed(text).contains(&squeezed(title)) {
         Finding::Open
     } else {
         Finding::Closed(Closed::Gone)
     }
+}
+
+/// text lowercased with each run of whitespace (a line break in a heading too) one space.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Reads the post at url to tell whether it is still open: a Jobnet post from Jobnet's API, a
@@ -419,11 +424,13 @@ mod tests {
     #[test]
     fn an_inline_opening_is_open_while_its_title_is_on_the_page() {
         let page = "Karriere hos Webto. Vi søger lige nu dygtige folk til vores team i Odense.\n\
-            Frontend-udvikler\nSøg senest 1. december.\n\
+            Senior\nFrontend-udvikler\nSøg senest 1. december.\n\
             Projektleder\nStillingen er besat. Tak for de mange ansøgninger."
             .to_string()
             + &" Vi er et lille bureau, der bygger hjemmesider og webshops.".repeat(5);
         let page = page.as_str();
+        // A heading broken over two lines is still its title.
+        assert_eq!(judge_opening("senior frontend-udvikler", page), Finding::Open);
         // Another role's closed phrase doesn't close this one.
         assert_eq!(judge_opening("frontend-udvikler", page), Finding::Open);
         assert_eq!(judge_opening("backend-udvikler", page), Finding::Closed(Closed::Gone));
