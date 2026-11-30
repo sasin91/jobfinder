@@ -13,6 +13,7 @@ use super::style;
 use super::widgets::{self, CARD_PADDING};
 use super::{GAP, Runner};
 use super::{drawings, local_model};
+use crate::companies::company_service::{self, CompanyForm};
 use crate::dashboard::Health;
 use crate::job_scan::{
     scan_lock, scan_service,
@@ -87,6 +88,10 @@ pub struct State {
     search_dirty: bool,
     search_errors: Vec<String>,
     search_profile_open: bool,
+    /// The "Companies to follow" boxes: name, career page and LinkedIn page.
+    company_form: CompanyForm,
+    /// Why the company couldn't be added, under its boxes.
+    company_errors: Vec<String>,
     scanning: bool,
     stage: usize,
     stage_loaded: bool,
@@ -106,6 +111,14 @@ pub enum Msg {
     SearchSite(&'static str, bool),
     SearchThreshold(String),
     ToggleSearchProfile,
+    CompanyName(String),
+    CompanyPage(String),
+    CompanyLinkedIn(String),
+    AddCompany,
+    /// What adding the company came to: Ok what to say, or Err why not.
+    CompanyAdded(Result<String, Vec<String>>),
+    /// For the shell: go to the Companies screen.
+    ShowCompanies,
     SearchSaved(usize, Result<String, Vec<String>>),
     SignIn,
     FirstScan,
@@ -290,6 +303,47 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 Err(errors) => state.search_errors = errors,
             }
         }
+        Msg::CompanyName(value) => state.company_form.name = value,
+        Msg::CompanyPage(value) => state.company_form.page_url = value,
+        Msg::CompanyLinkedIn(value) => state.company_form.linkedin_url = value,
+        Msg::AddCompany => {
+            if state.busy {
+                return Task::none();
+            }
+            state.busy = true;
+            state.company_errors.clear();
+            let form = CompanyForm {
+                name: state.company_form.name.clone(),
+                page_url: state.company_form.page_url.clone(),
+                linkedin_url: state.company_form.linkedin_url.clone(),
+                ..CompanyForm::new_company()
+            };
+            return runner.run(
+                move |context| async move {
+                    company_service::save(&context, 0, &form)
+                        .await
+                        .map(|(_, said)| said)
+                        .map_err(|e| match e {
+                            company_service::SaveError::Invalid(why) => why,
+                            company_service::SaveError::Failed(e) => vec![e.message],
+                        })
+                },
+                |answer| Msg::CompanyAdded(answer.unwrap_or_else(|e| Err(vec![e]))),
+            );
+        }
+        Msg::CompanyAdded(Ok(said)) => {
+            state.busy = false;
+            state.company_form = CompanyForm::default();
+            state.said = Some((Health::Ready, said));
+            return Task::done(Msg::LoadSteps);
+        }
+        Msg::CompanyAdded(Err(errors)) => {
+            state.busy = false;
+            for why in &errors {
+                crate::log_line!("setup: the company couldn't be added: {why}");
+            }
+            state.company_errors = errors;
+        }
         Msg::SignIn => {
             state.busy = true;
             return runner.run(
@@ -448,7 +502,12 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         }
         // The shell changes screens.
         Msg::Tell(said) => state.said = Some((Health::Ready, said)),
-        Msg::ShowLanguageModels | Msg::ShowLocalModel | Msg::Finish | Msg::Later | Msg::ShowSearches => {}
+        Msg::ShowLanguageModels
+        | Msg::ShowLocalModel
+        | Msg::Finish
+        | Msg::Later
+        | Msg::ShowSearches
+        | Msg::ShowCompanies => {}
     }
     Task::none()
 }
@@ -636,6 +695,8 @@ fn search_step<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Eleme
         widgets::divider(),
         sites,
         widgets::divider(),
+        companies_part(step, state),
+        widgets::divider(),
         widgets::field(
             "Minimum match score for automatic writing",
             input("0–101", &form.tailor_from_score, Msg::SearchThreshold),
@@ -664,6 +725,67 @@ fn search_step<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Eleme
         body = body.push(widgets::errors(&state.search_errors));
     }
     body.into()
+}
+
+/// Companies to follow, which the scan checks beside the job sites: those followed, and boxes
+/// to add one (a name alone is a lead, kept without checks).
+fn companies_part<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Element<'a, Msg> {
+    let form = &state.company_form;
+    let input = |example, value, on_input: fn(String) -> Msg| {
+        text_input(example, value)
+            .on_input_maybe((!state.busy).then_some(on_input))
+            .on_submit_maybe((!state.busy).then_some(Msg::AddCompany))
+            .padding(8)
+            .style(style::text_field)
+            .into()
+    };
+    let mut part = column![
+        widgets::section_title("Companies to follow"),
+        widgets::caption("Optional. Add companies you'd like to work for: the job scan checks their career page and LinkedIn page once a day, and their openings are matched like any other post. A name alone is kept as a lead, such as a new café without a website, with notes and a follow-up date on the Companies screen."),
+    ]
+    .spacing(8);
+    for company in &step.companies {
+        let line = match company.links.first() {
+            Some((_, link)) => format!("{} · {} · {link}", company.name, company.chip),
+            None => format!("{} · {}", company.name, company.chip),
+        };
+        part = part.push(widgets::caption(line));
+    }
+    part = part
+        .push(widgets::field(
+            "Company name",
+            input("e.g. Webto", &form.name, Msg::CompanyName),
+            None,
+        ))
+        .push(widgets::field(
+            "Career page",
+            input("e.g. https://webto.dk/karriere", &form.page_url, Msg::CompanyPage),
+            None,
+        ))
+        .push(widgets::field(
+            "LinkedIn page",
+            input(
+                "e.g. https://www.linkedin.com/company/webto",
+                &form.linkedin_url,
+                Msg::CompanyLinkedIn,
+            ),
+            Some("The company's page, read in the signed-in browser like LinkedIn's job search."),
+        ));
+    if !state.company_errors.is_empty() {
+        part = part.push(widgets::errors(&state.company_errors));
+    }
+    part.push(
+        row![
+            button(text("Add company").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && !form.name.trim().is_empty()).then_some(Msg::AddCompany)),
+            button(text("Open Companies").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy).then_some(Msg::ShowCompanies)),
+        ]
+        .spacing(8),
+    )
+    .into()
 }
 
 fn first_scan<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Element<'a, Msg> {

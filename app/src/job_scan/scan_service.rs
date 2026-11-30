@@ -32,6 +32,7 @@ use super::scan_lock;
 use super::search_service;
 use crate::account::account_model::{self, APPLICATION, JOB_EVALUATION, RESUME};
 use crate::account::task_model;
+use crate::companies::{company_check, company_model, company_service};
 use crate::context::Context;
 use crate::game_mode::{
     self,
@@ -411,6 +412,8 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
         crate::log_line!("job_scan: {stopped} earlier scan(s) were cut off before they finished.");
     }
     model::resume_after_new_key(db).await?;
+    // A follow-up day needs no model: it is told even when nothing can be scanned.
+    company_service::tell_follow_ups(&context).await;
     if let Some(problem) = scan_problem(&context).await? {
         return Err(ServiceError::need_key(problem));
     }
@@ -793,6 +796,11 @@ async fn search_posts(
         crate::log_line!("job_scan: forgetting search {}'s old steps failed: {e}", search.id);
     }
     let sources = sources(search, web.is_some());
+    let now = chrono::Utc::now().timestamp();
+    // The followed companies' openings come first, and are all added, each company's as soon as
+    // it is checked: they were asked for by name, and their career page isn't asked about again
+    // until it changes, so a scan stopped later must not lose them.
+    let companies = followed_companies(context, search, run_id, timeline).await?;
     let mut listed = read_sites(context, &sources.read, search, timeline).await;
     if let (Some(llm), true) = (web, sources.web) {
         match web_posts(context, llm, search, &[], timeline).await {
@@ -804,11 +812,11 @@ async fn search_posts(
             Err(why) => listed.problems.push(why),
         }
     }
-    let now = chrono::Utc::now().timestamp();
-    let mut new_posts = Vec::new();
+    let mut new_posts = companies.new_posts;
     listed
         .posts
         .retain(|post| !on_skipped_site(&post.url, &search.skipped_sites));
+    let company_posts = companies.posts_found;
     for post in &listed.posts {
         if new_posts.len() >= POSTS_PER_SCAN {
             break;
@@ -824,7 +832,7 @@ async fn search_posts(
             .map_err(|e| e.to_string())?;
         new_posts.extend(added);
     }
-    let posts_found = listed.posts.len() as i64;
+    let posts_found = (company_posts + listed.posts.len()) as i64;
     let started = timeline.start(run_steps::POSTS);
     timeline
         .keep(started, &posts_text(posts_found, new_posts.len()), false, &[])
@@ -927,6 +935,71 @@ async fn read_sites(context: &Context, sites: &[JobSite], search: &model::JobSea
         problems,
         ..Listed::default()
     }
+}
+
+/// What the followed companies gave a scan: their posts found, and the ones added.
+struct CompanyPosts {
+    posts_found: usize,
+    new_posts: Vec<i64>,
+}
+
+/// Checks the companies due for search, adding each one's openings (not on a skipped site) to
+/// the search before its check is kept. Err when a post couldn't be saved.
+async fn followed_companies(
+    context: &Context,
+    search: &model::JobSearch,
+    run_id: i64,
+    timeline: Timeline<'_>,
+) -> Result<CompanyPosts, String> {
+    let mut found_here = CompanyPosts {
+        posts_found: 0,
+        new_posts: Vec::new(),
+    };
+    let checked_before = chrono::Utc::now().timestamp() - company_check::CHECK_EVERY_SECONDS;
+    let due = match company_model::due_for_check(context.db(), search.id, checked_before).await {
+        Ok(due) => due,
+        Err(e) => {
+            crate::log_line!(
+                "job_scan: search {}: the followed companies couldn't be read: {e}",
+                search.id
+            );
+            return Ok(found_here);
+        }
+    };
+    for company in due {
+        running_work::until_resumed().await;
+        if running_work::stop_asked() {
+            break;
+        }
+        // The check's first step counts the time the whole check took.
+        let mut started = Some(timeline.start(run_steps::SITE));
+        let (found, checked) = company_check::check(context, &company).await;
+        for (said, failed) in &found.steps {
+            let step = started.take().unwrap_or_else(|| timeline.start(run_steps::SITE));
+            timeline.keep(step, said, *failed, &[]).await;
+        }
+        notifications::tell_all(context, found.notices).await;
+        let now = chrono::Utc::now().timestamp();
+        for post in found
+            .posts
+            .iter()
+            .filter(|post| !on_skipped_site(&post.url, &search.skipped_sites))
+        {
+            found_here.posts_found += 1;
+            let post = NewPost {
+                url: &post.url,
+                title: &post.title,
+                company: &post.company,
+                location: &post.location,
+            };
+            let added = model::add_post(context.db(), search.id, Some(run_id), &post, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            found_here.new_posts.extend(added);
+        }
+        company_check::keep(context, &company, &checked).await;
+    }
+    Ok(found_here)
 }
 
 /// Why the scan leaves site alone, when it is a signed-in site the signed-in browser is paused
@@ -1249,7 +1322,14 @@ async fn match_claimed(
             return Ok(false);
         }
     };
-    let job_text = page_text(&page);
+    // An opening written out on a career page says which of the page's openings it is, and is
+    // saved by its own link, not the page's (it may redirect without the opening's part), so
+    // its still-open check reads it as that opening.
+    let job_text = company_check::opening_text(&post.url, page_text(&page));
+    let mut page = page;
+    if company_check::inline_opening(&post.url).is_some() {
+        page.url = post.url.clone();
+    }
     let matched = match matched_post(context, &page, &job_text, cv, timeline).await {
         Ok(matched) => matched,
         Err(e) => {
@@ -1284,7 +1364,9 @@ async fn match_claimed(
         return Ok(false);
     }
     let mut errors = Vec::new();
-    let good = tailors(saved.score, post.tailor_from_score) && !disqualifier_notice::blocks_tailoring(&saved.items);
+    let good = (tailors(saved.score, post.tailor_from_score)
+        || company_service::writes_documents_for(db, &saved.company).await)
+        && !disqualifier_notice::blocks_tailoring(&saved.items);
     if good {
         errors.extend(write_document(context, &saved, RESUME, timeline).await);
         errors.extend(write_document(context, &saved, APPLICATION, timeline).await);
@@ -1627,8 +1709,7 @@ pub async fn add_page(
     let (title, sent) = if is_teaser {
         (String::new(), None)
     } else {
-        let page =
-            crate::job_sites::sent_page(&url, html).map_err(|why| ServiceError::new(ErrorKind::Invalid, why))?;
+        let page = crate::job_sites::sent_page(&url, html).map_err(|why| ServiceError::new(ErrorKind::Invalid, why))?;
         (page.title.clone(), Some(page))
     };
     let now = chrono::Utc::now().timestamp();

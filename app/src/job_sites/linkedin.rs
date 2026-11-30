@@ -16,7 +16,7 @@ use super::signed_in::{Seen, Showing, SignedInBrowser};
 use crate::matches::page_reader::{self, PageText};
 
 /// How LinkedIn is read: headless, which it lets a signed-in member's browser do.
-const SHOWING: Showing = Showing::Headless;
+pub(super) const SHOWING: Showing = Showing::Headless;
 
 /// The domain the sites box keeps for LinkedIn.
 pub const DOMAIN: &str = "linkedin.com";
@@ -25,7 +25,7 @@ pub const DOMAIN: &str = "linkedin.com";
 pub const SIGN_IN_PAGE: &str = "https://www.linkedin.com/login";
 
 /// Where LinkedIn is.
-const SITE: &str = "https://www.linkedin.com";
+pub(super) const SITE: &str = "https://www.linkedin.com";
 
 /// The place a search without one is read near: LinkedIn's search wants a place.
 const ANYWHERE: &str = "Denmark";
@@ -37,7 +37,7 @@ const PAST_WEEK: &str = "r604800";
 const NEWEST_FIRST: &str = "DD";
 
 /// Least characters of a post's text for its page to count as showing it.
-const MIN_POST_TEXT: usize = 200;
+pub(super) const MIN_POST_TEXT: usize = 200;
 
 /// A LinkedIn post's id in its link: /jobs/view/{id}, after an optional slug, or a search
 /// page's currentJobId.
@@ -151,7 +151,7 @@ fn search_url(term: &str, place: &str) -> String {
 }
 
 /// Whether the page at location is LinkedIn asking to sign in or for a check.
-fn asks(location: &str) -> Option<Seen<()>> {
+pub(super) fn asks(location: &str) -> Option<Seen<()>> {
     if SIGN_IN_PATH.is_match(location) {
         Some(Seen::SignIn)
     } else if CHECK_PATH.is_match(location) {
@@ -226,7 +226,7 @@ fn card_title(card: scraper::ElementRef<'_>) -> String {
         .unwrap_or_default()
 }
 
-fn first_line(text: &str) -> String {
+pub(super) fn first_line(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -235,7 +235,7 @@ fn first_line(text: &str) -> String {
 }
 
 /// A link of the page as a whole link.
-fn absolute(href: &str) -> String {
+pub(super) fn absolute(href: &str) -> String {
     if href.starts_with('/') {
         format!("{SITE}{href}")
     } else {

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        UPDATE followed_companies\n        SET page_hash = COALESCE(?2, page_hash), checked_at = ?3, changed_at = COALESCE(?4, changed_at), error = ?5\n        WHERE id = ?1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "1c22030c42f320d4ffa2fc30a0cca768d011b2ac8d5a4f2d66b428b862a7d9bf"
+}

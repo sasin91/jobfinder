@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        SELECT name, override_score AS \"override_score!\"\n        FROM followed_companies\n        WHERE override_score IS NOT NULL\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "name",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "override_score!",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "followed_companies",
+            "name": "override_score"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "43245c353771af86427eacda9db21f38801ae33403c121bfca190ee77e555a6c"
+}

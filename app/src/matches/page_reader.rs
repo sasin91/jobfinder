@@ -212,9 +212,21 @@ pub async fn read(url: &str, readers: Readers<'_>) -> Result<Page, String> {
         Some(Err(why)) => crate::log_line!("page_reader: {url}: the site's own reader failed, reading the page: {why}"),
         None => {}
     }
+    let opening = crate::companies::company_check::inline_opening(url).is_some();
     let resolved = crate::job_sites::jobindex::post_link(url);
     let url = resolved.as_deref().unwrap_or(url);
     let mut fetched = get(url, &PAGE).await?;
+    // An opening written out on a career page is read from the whole page, every article of it,
+    // as it was found there (company_check), not from the page's first article.
+    if opening {
+        let text = whole_text(&fetched.body, &fetched.content_type);
+        if !is_too_short(&text) {
+            let title = to_text(&fetched.body, &fetched.content_type, &fetched.url)
+                .map(|page| page.title)
+                .unwrap_or_default();
+            return Ok(Page::of(fetched.url, PageText { title, text }));
+        }
+    }
     if crate::job_sites::jobindex::is_teaser(&fetched.url)
         && let Some(full) = crate::job_sites::jobindex::post_link(&fetched.url)
     {
@@ -573,6 +585,24 @@ pub fn to_text(body: &[u8], content_type: &str, url: &str) -> Result<PageText, S
 
 /// The visible text of the page's post: its <main> or <article> when that has the post in it,
 /// else its <body>, without DROP's elements or anything hidden.
+/// A whole page's visible text, every part of its body (not only its main part or first
+/// article, as to_text reads a job post): for a page listing several things, such as a career
+/// page with each opening in an article of its own.
+pub fn whole_text(body: &[u8], content_type: &str) -> String {
+    let html = to_utf8(body, content_type);
+    let start = prefix(&html, HTML_SCAN_BYTES);
+    if !content_type.to_ascii_lowercase().contains("html") && !HTML_MARKER.is_match(start) {
+        return tidy(&html);
+    }
+    let document = Html::parse_document(&html);
+    let body = document.tree.nodes().find(|node| {
+        node.value()
+            .as_element()
+            .is_some_and(|element| element.name() == "body")
+    });
+    tidy(&text_of(body.unwrap_or_else(|| document.tree.root())))
+}
+
 fn visible_text(html: &str) -> PageText {
     let document = Html::parse_document(html);
     let elements = || {
@@ -835,6 +865,20 @@ fn tidy(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_text_has_every_article_of_a_page() {
+        let long = "Vi søger en kollega, der vil bygge webshops og hjemmesider sammen med os. ".repeat(8);
+        let html = format!(
+            "<html><body><nav>Om os</nav><article><h2>Frontend-udvikler</h2><p>{long}</p></article>\
+             <article><h2>Projektleder</h2><p>{long}</p></article></body></html>"
+        );
+        let text = whole_text(html.as_bytes(), "text/html");
+        assert!(text.contains("Frontend-udvikler") && text.contains("Projektleder"));
+        // A job post's reading keeps to its first article.
+        let post = to_text(html.as_bytes(), "text/html", "https://webto.dk/karriere").expect("text");
+        assert!(!post.text.contains("Projektleder"));
+    }
     use serde_json::json;
 
     fn text(html: &str) -> PageText {

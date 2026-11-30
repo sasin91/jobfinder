@@ -1,5 +1,5 @@
 //! The desktop window (iced): Match, the settings screens (Language models, Local model,
-//! Taxonomy, Job searches, Setup, the Jobnet extension), the Task manager and Settings, with a status line for
+//! Taxonomy, Job searches, Companies, Setup, the Jobnet extension), the Task manager and Settings, with a status line for
 //! Laya and the app's own model under them. The status line's bell opens a drawer from the
 //! bottom with what the app told the user (notification_drawer); its system notifications open
 //! their place when clicked. Its screens print what the service layer gives them
@@ -12,6 +12,7 @@
 
 mod apply;
 mod batch;
+mod companies_screen;
 mod devices_screen;
 mod documents;
 mod drawings;
@@ -95,6 +96,7 @@ pub enum Screen {
     Setup,
     JoblogExtension,
     Devices,
+    Companies,
 }
 
 /// What the Match screen shows, read together.
@@ -136,6 +138,7 @@ pub struct Shell {
     setup: setup_screen::State,
     extension: extension_screen::State,
     devices: devices_screen::State,
+    companies: companies_screen::State,
     notifications: notification_drawer::State,
     updates: updates::State,
     staged_update: Sender<Staged>,
@@ -171,6 +174,7 @@ pub enum Message {
     Setup(setup_screen::Msg),
     Extension(extension_screen::Msg),
     Devices(devices_screen::Msg),
+    Companies(companies_screen::Msg),
     Notifications(notification_drawer::Msg),
     Update(updates::Msg),
     /// The bell was clicked: the drawer opens, or closes when open.
@@ -232,6 +236,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         setup: setup_screen::State::default(),
         extension: extension_screen::State::default(),
         devices: devices_screen::State::default(),
+        companies: companies_screen::State::default(),
         notifications: notification_drawer::State::default(),
         updates: updates::State::default(),
         staged_update,
@@ -503,6 +508,7 @@ fn place_shown(shell: &Shell) -> Place {
     match shell.screen {
         Screen::Match => Place::Match(shell.matching.page),
         Screen::JobSearches => Place::JobSearches(shell.job_searches.page()),
+        Screen::Companies => Place::Companies(shell.companies.page()),
         screen => Place::Screen(screen),
     }
 }
@@ -543,6 +549,10 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
                     devices_screen::shown(&mut shell.devices);
                     return Task::done(Message::Devices(devices_screen::Msg::Load));
                 }
+                Screen::Companies => {
+                    shell.companies.show_list();
+                    return Task::done(Message::Companies(companies_screen::Msg::Load));
+                }
                 Screen::Settings => {}
             }
         }
@@ -576,6 +586,11 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         Message::TaskManager(msg) => {
             let runner = shell.runner();
             return task_manager::update(&mut shell.task_manager, msg, &runner).map(Message::TaskManager);
+        }
+        Message::Companies(companies_screen::Msg::OpenWeb(url)) => return Task::done(Message::OpenWeb(url)),
+        Message::Companies(msg) => {
+            let runner = shell.runner();
+            return companies_screen::update(&mut shell.companies, msg, &runner).map(Message::Companies);
         }
         Message::Taxonomy(msg) => {
             let runner = shell.runner();
@@ -666,6 +681,7 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         Message::Setup(setup_screen::Msg::Finish) => return Task::done(Message::Show(Screen::Match)),
         Message::Setup(setup_screen::Msg::Later) => return Task::done(Message::Show(Screen::Match)),
         Message::Setup(setup_screen::Msg::ShowSearches) => return Task::done(Message::Show(Screen::JobSearches)),
+        Message::Setup(setup_screen::Msg::ShowCompanies) => return Task::done(Message::Show(Screen::Companies)),
         Message::Setup(msg) => {
             let runner = shell.runner();
             return setup_screen::update(&mut shell.setup, msg, &runner).map(Message::Setup);
@@ -713,6 +729,7 @@ enum Place {
     Screen(Screen),
     Match(matching::Page),
     JobSearches(job_searches::Page),
+    Companies(companies_screen::Page),
 }
 
 /// The place for a link: the service layer gives its links as paths ("setup#cv", "match/12"),
@@ -728,6 +745,10 @@ fn place_for(path: &str) -> Option<Place> {
         "devices" => Place::Screen(Screen::Devices),
         "job_scan" => Place::JobSearches(job_searches::Page::List),
         "job_scan/create" => Place::JobSearches(job_searches::Page::Form(0)),
+        "companies" => Place::Companies(companies_screen::Page::List),
+        _ if page.starts_with("companies/") => Place::Companies(companies_screen::Page::Form(
+            page.strip_prefix("companies/")?.parse().ok()?,
+        )),
         "" | "match" => Place::Match(matching::Page::Overview),
         _ => Place::Match(matching::Page::Saved(page.strip_prefix("match/")?.parse().ok()?)),
     })
@@ -754,6 +775,11 @@ fn go_to(shell: &mut Shell, place: Place) -> Task<Message> {
             Screen::JobSearches,
             Some(Message::JobSearches(job_searches::Msg::Go(page))),
         ),
+        Place::Companies(companies_screen::Page::List) => (Screen::Companies, None),
+        Place::Companies(page) => (
+            Screen::Companies,
+            Some(Message::Companies(companies_screen::Msg::Go(page))),
+        ),
     };
     let shown = handle(shell, Message::Show(screen));
     match page {
@@ -775,6 +801,7 @@ fn view(shell: &Shell) -> Element<'_, Message> {
         Screen::Setup => setup_screen::view(&shell.setup).map(Message::Setup),
         Screen::JoblogExtension => extension_screen::view(&shell.extension, &shell.context).map(Message::Extension),
         Screen::Devices => devices_screen::view(&shell.devices, not_listening(&shell.context)).map(Message::Devices),
+        Screen::Companies => companies_screen::view(&shell.companies).map(Message::Companies),
     };
     let mut page = Column::new().spacing(GAP).max_width(PAGE_MAX_WIDTH);
     if let Some(said) = &shell.said {
@@ -911,6 +938,7 @@ fn sidebar(shell: &Shell) -> Element<'static, Message> {
         nav_item("Models", Screen::LocalModel, current),
         nav_item("Taxonomy", Screen::Taxonomy, current),
         nav_item("Job searches", Screen::JobSearches, current),
+        nav_item("Companies", Screen::Companies, current),
         nav_item("Task manager", Screen::TaskManager, current),
         nav_item("Setup", Screen::Setup, current),
         nav_item(settings, Screen::Settings, current),

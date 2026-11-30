@@ -5,6 +5,7 @@
 use sqlx::SqlitePool;
 
 use super::job_search_rules::{self, MAX_ERROR, MAX_FIELD, MAX_URL};
+use crate::companies::company_model;
 use crate::matches::score_cursor::{self, NO_SCORE};
 
 /// Post statuses (scanned_job_posts.status).
@@ -199,6 +200,7 @@ async fn skipped_sites(db: &SqlitePool, id: i64) -> sqlx::Result<Vec<String>> {
 /// lifted. Returns the search's id.
 pub async fn save(db: &SqlitePool, id: i64, fields: &SearchFields, now: i64) -> sqlx::Result<i64> {
     let mut tx = crate::db::write_transaction(db).await?;
+    let default_before = company_model::default_search(&mut tx).await?;
     let (remote_ok, active) = (i64::from(fields.remote_ok), i64::from(fields.active));
     let id = if id == 0 {
         sqlx::query!(
@@ -253,6 +255,7 @@ pub async fn save(db: &SqlitePool, id: i64, fields: &SearchFields, now: i64) -> 
         .execute(&mut *tx)
         .await?;
     }
+    company_model::default_search_changed(&mut tx, default_before).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -260,9 +263,14 @@ pub async fn save(db: &SqlitePool, id: i64, fields: &SearchFields, now: i64) -> 
 /// Deletes a search, with its sites, scans and found posts; false when there's none. The saved
 /// matches stay.
 pub async fn delete_search(db: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let mut tx = crate::db::write_transaction(db).await?;
+    let default_before = company_model::default_search(&mut tx).await?;
+    company_model::search_deleted(&mut tx, id).await?;
     let done = sqlx::query!(r#"DELETE FROM job_searches WHERE id = ?1"#, id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    company_model::default_search_changed(&mut tx, default_before).await?;
+    tx.commit().await?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -779,6 +787,32 @@ pub async fn active_count(db: &SqlitePool) -> sqlx::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deleting_a_companys_search_reads_its_page_afresh_for_the_next() {
+        use crate::companies::company_model::{self as companies, Checked, CompanyFields};
+        let db = crate::db::open_in_memory().await.expect("db");
+        let older = save(&db, 0, &fields("Older"), 1).await.expect("older");
+        save(&db, 0, &fields("Newer"), 2).await.expect("newer");
+        let company = CompanyFields {
+            name: "Ephort".to_string(),
+            page_url: "https://ephort.dk/karriere".to_string(),
+            status: companies::FOLLOWING.to_string(),
+            job_search_id: Some(older),
+            ..CompanyFields::default()
+        };
+        let id = companies::save(&db, 0, &company, 3).await.expect("company");
+        let found = Checked {
+            page_hash: Some("abc".to_string()),
+            changed: false,
+            error: String::new(),
+        };
+        companies::checked(&db, id, &found, 4).await.expect("checked");
+        assert!(delete_search(&db, older).await.expect("deleted"));
+        let moved = companies::find(&db, id).await.expect("read").expect("there");
+        assert_eq!(moved.job_search_id, None);
+        assert_eq!((moved.page_hash.as_str(), moved.checked_at), ("", None));
+    }
     use crate::db;
 
     fn fields(name: &str) -> SearchFields {

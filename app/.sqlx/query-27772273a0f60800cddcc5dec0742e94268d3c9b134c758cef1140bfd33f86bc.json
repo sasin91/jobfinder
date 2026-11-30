@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE followed_companies SET page_hash = '', checked_at = NULL WHERE job_search_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "27772273a0f60800cddcc5dec0742e94268d3c9b134c758cef1140bfd33f86bc"
+}

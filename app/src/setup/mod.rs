@@ -6,7 +6,8 @@
 //!    else an OpenAI or Claude key (model_advice). The steps themselves are the Local model and
 //!    Language models screens, which come back here while the setup isn't finished.
 //! 3. The CV, read into the profile (profile_fill), which needs the model.
-//! 4. Jobs and individual sources, using the shared search service.
+//! 4. Jobs and individual sources, using the shared search service, and companies to follow
+//!    (companies::company_service), optional.
 //! 5. A bounded first scan, or an explicit skip.
 //! 6. Manual scanning or an automatic schedule, then explicit completion.
 //!

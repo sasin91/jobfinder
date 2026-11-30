@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO job_searches (id, name, keywords, created_at, updated_at) VALUES (8, 'z', 'y', 5, 5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "21b4ee858006af99a5629afc406e0348422e750aca6fe4dd63f14fb5a73e6cb5"
+}
