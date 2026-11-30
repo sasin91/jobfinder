@@ -218,12 +218,13 @@ pub async fn read_post(url: &str, readers: Readers<'_>) -> Finding {
     let resolved = job_sites::jobindex::post_link(url);
     let fetch_url = resolved.as_deref().unwrap_or(url);
     match page_reader::get_or_status(fetch_url, &page_reader::PAGE).await {
-        Ok(Got::Page(fetched)) => match page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url) {
-            Ok(page) => match crate::companies::company_check::inline_opening(url) {
-                Some(title) => judge_opening(&title, &page.text),
-                None => judge_page(url, &fetched.url, &page.text),
+        // An opening on a career page is looked for on the whole page, as it was found there.
+        Ok(Got::Page(fetched)) => match crate::companies::company_check::inline_opening(url) {
+            Some(title) => judge_opening(&title, &page_reader::whole_text(&fetched.body, &fetched.content_type)),
+            None => match page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url) {
+                Ok(page) => judge_page(url, &fetched.url, &page.text),
+                Err(why) => Finding::Unknown(why),
             },
-            Err(why) => Finding::Unknown(why),
         },
         Ok(Got::Status { status, .. }) if GONE_STATUSES.contains(&status) => Finding::Closed(Closed::Gone),
         Ok(Got::Status { status, .. }) => Finding::Unknown(format!("The page answered HTTP {status}.")),

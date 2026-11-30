@@ -212,9 +212,21 @@ pub async fn read(url: &str, readers: Readers<'_>) -> Result<Page, String> {
         Some(Err(why)) => crate::log_line!("page_reader: {url}: the site's own reader failed, reading the page: {why}"),
         None => {}
     }
+    let opening = crate::companies::company_check::inline_opening(url).is_some();
     let resolved = crate::job_sites::jobindex::post_link(url);
     let url = resolved.as_deref().unwrap_or(url);
     let mut fetched = get(url, &PAGE).await?;
+    // An opening written out on a career page is read from the whole page, every article of it,
+    // as it was found there (company_check), not from the page's first article.
+    if opening {
+        let text = whole_text(&fetched.body, &fetched.content_type);
+        if !is_too_short(&text) {
+            let title = to_text(&fetched.body, &fetched.content_type, &fetched.url)
+                .map(|page| page.title)
+                .unwrap_or_default();
+            return Ok(Page::of(fetched.url, PageText { title, text }));
+        }
+    }
     if crate::job_sites::jobindex::is_teaser(&fetched.url)
         && let Some(full) = crate::job_sites::jobindex::post_link(&fetched.url)
     {
