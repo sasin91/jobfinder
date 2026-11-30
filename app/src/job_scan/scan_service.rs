@@ -796,11 +796,10 @@ async fn search_posts(
         crate::log_line!("job_scan: forgetting search {}'s old steps failed: {e}", search.id);
     }
     let sources = sources(search, web.is_some());
-    // The followed companies' openings come first: they were asked for by name.
-    let mut listed = followed_companies(context, search, timeline).await;
-    let from_sites = read_sites(context, &sources.read, search, timeline).await;
-    listed.posts.extend(from_sites.posts);
-    listed.problems.extend(from_sites.problems);
+    // The followed companies' openings come first, and are all added: they were asked for by
+    // name, and their career page isn't asked about again until it changes.
+    let mut companies = followed_companies(context, search, timeline).await;
+    let mut listed = read_sites(context, &sources.read, search, timeline).await;
     if let (Some(llm), true) = (web, sources.web) {
         match web_posts(context, llm, search, &[], timeline).await {
             Ok(found) => {
@@ -813,11 +812,12 @@ async fn search_posts(
     }
     let now = chrono::Utc::now().timestamp();
     let mut new_posts = Vec::new();
-    listed
-        .posts
-        .retain(|post| !on_skipped_site(&post.url, &search.skipped_sites));
-    for post in &listed.posts {
-        if new_posts.len() >= POSTS_PER_SCAN {
+    let kept = |post: &ListedPost| !on_skipped_site(&post.url, &search.skipped_sites);
+    companies.posts.retain(kept);
+    listed.posts.retain(kept);
+    let company_posts = companies.posts.len();
+    for (index, post) in companies.posts.iter().chain(&listed.posts).enumerate() {
+        if index >= company_posts && new_posts.len() >= POSTS_PER_SCAN {
             break;
         }
         let post = NewPost {
@@ -831,7 +831,7 @@ async fn search_posts(
             .map_err(|e| e.to_string())?;
         new_posts.extend(added);
     }
-    let posts_found = listed.posts.len() as i64;
+    let posts_found = (company_posts + listed.posts.len()) as i64;
     let started = timeline.start(run_steps::POSTS);
     timeline
         .keep(started, &posts_text(posts_found, new_posts.len()), false, &[])

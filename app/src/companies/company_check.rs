@@ -215,15 +215,25 @@ fn listed_openings(answer: &Value, company: &Company, links: &[Link]) -> Vec<Lis
                 .iter()
                 .any(|link| job_search_rules::normal_url(&link.url) == normal)
     };
+    let page = job_search_rules::normal_url(&company.page_url);
     let mut posts: Vec<ListedPost> = Vec::new();
     for opening in answer["openings"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let url = opening["url"].as_str().unwrap_or("").trim();
         let title = opening["title"].as_str().unwrap_or("").trim();
-        if title.is_empty() || !known(url) || posts.iter().any(|post| post.url == url) {
+        if title.is_empty() || !known(url) {
+            continue;
+        }
+        // Each opening written out on the career page itself has a link of its own.
+        let url = if job_search_rules::normal_url(url) == page {
+            inline_link(&company.page_url, title)
+        } else {
+            url.to_string()
+        };
+        if posts.iter().any(|post| post.url == url) {
             continue;
         }
         posts.push(ListedPost {
-            url: url.to_string(),
+            url,
             title: title.to_string(),
             company: company.name.clone(),
             location: String::new(),
@@ -233,6 +243,23 @@ fn listed_openings(answer: &Value, company: &Company, links: &[Link]) -> Vec<Lis
         }
     }
     posts
+}
+
+/// The query parameter that tells openings written out on one career page apart.
+const OPENING_PARAMETER: &str = "jobfinder_opening";
+
+/// The link of an opening written out on the career page at page_url, without a page of its
+/// own: the career page with the opening's title as a parameter, so each opening is a post of
+/// its own (the post's url_hash), and one published later under another title is new. A site
+/// ignores a parameter it doesn't know, so the link still opens the career page.
+fn inline_link(page_url: &str, title: &str) -> String {
+    let Ok(mut url) = url::Url::parse(page_url) else {
+        return page_url.to_string();
+    };
+    url.set_fragment(None);
+    url.query_pairs_mut()
+        .append_pair(OPENING_PARAMETER, &title.to_lowercase());
+    url.to_string()
 }
 
 /// The answer asked about a career page: its openings, each with its title and link.
@@ -297,20 +324,26 @@ async fn check_linkedin(context: &Context, company: &Company, found: &mut Compan
             .push((format!("{} on LinkedIn: skipped: {paused}", company.name), false));
         return Ok(());
     }
-    let jobs = linkedin_company::jobs(browser, &company.linkedin_url, &company.name).await?;
-    let updates = linkedin_company::hiring_updates(browser, &company.linkedin_url, &company.name).await?;
-    found.steps.push((
-        format!(
-            "{} on LinkedIn: {} job posts, {} updates saying they're hiring.",
-            company.name,
-            jobs.len(),
-            updates.len()
-        ),
-        false,
-    ));
-    found.posts.extend(jobs);
-    found.posts.extend(updates);
-    Ok(())
+    // The Jobs tab and the updates are read apart: what one found is kept when the other fails.
+    let jobs = linkedin_company::jobs(browser, &company.linkedin_url, &company.name).await;
+    let updates = linkedin_company::hiring_updates(browser, &company.linkedin_url, &company.name).await;
+    let mut failed = Vec::new();
+    for (what, read) in [("job posts", jobs), ("updates saying they're hiring", updates)] {
+        match read {
+            Ok(posts) => {
+                found
+                    .steps
+                    .push((format!("{} on LinkedIn: {} {what}.", company.name, posts.len()), false));
+                found.posts.extend(posts);
+            }
+            Err(why) => failed.push(format!("its {what} couldn't be read: {why}")),
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join(" "))
+    }
 }
 
 #[cfg(test)]
@@ -367,7 +400,26 @@ mod tests {
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[0].title, "PHP-udvikler");
         assert_eq!(posts[0].company, "Ephort");
-        assert_eq!(posts[1].url, "https://ephort.dk/karriere/");
+        assert_eq!(posts[1].url, "https://ephort.dk/karriere?jobfinder_opening=kok");
+    }
+
+    #[test]
+    fn openings_written_out_on_the_page_are_posts_of_their_own() {
+        let answer = json!({"openings": [
+            {"title": "Kok", "url": "https://ephort.dk/karriere"},
+            {"title": "Tjener", "url": "https://ephort.dk/karriere"},
+            {"title": "kok", "url": "https://ephort.dk/karriere"},
+        ]});
+        let posts = listed_openings(&answer, &ephort(), &[]);
+        let urls: Vec<&str> = posts.iter().map(|post| post.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://ephort.dk/karriere?jobfinder_opening=kok",
+                "https://ephort.dk/karriere?jobfinder_opening=tjener",
+            ]
+        );
+        assert_ne!(job_search_rules::url_hash(urls[0]), job_search_rules::url_hash(urls[1]));
     }
 
     #[test]
