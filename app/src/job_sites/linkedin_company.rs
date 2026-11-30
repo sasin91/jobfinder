@@ -240,14 +240,21 @@ pub fn update_page(location: &str, html: &str) -> Seen<PageText> {
         return same_ask(asked);
     }
     let page = Html::parse_document(html);
-    let text = page
-        .select(&UPDATE)
-        .next()
-        .map(|update| update_text(update).unwrap_or_else(|| page_reader::part_text(update)))
-        .unwrap_or_default();
-    if text.chars().count() < MIN_POST_TEXT / 2 {
+    let Some(update) = page.select(&UPDATE).next() else {
         return Seen::NotYet;
-    }
+    };
+    // The update's own text box, once it shows, is the whole update however short; without
+    // it, the update's text counts only once there is enough of it to be more than a frame.
+    let text = match update_text(update) {
+        Some(text) => text,
+        None => {
+            let text = page_reader::part_text(update);
+            if text.chars().count() < MIN_POST_TEXT / 2 {
+                return Seen::NotYet;
+            }
+            text
+        }
+    };
     Seen::Shown(PageText {
         title: first_line(&text),
         text,
@@ -265,6 +272,21 @@ mod tests {
             company: String::new(),
             location: String::new(),
         }
+    }
+
+    #[test]
+    fn a_short_update_is_read_once_its_text_shows() {
+        let url = "https://www.linkedin.com/feed/update/urn:li:activity:7/";
+        let loading = r#"<div data-urn="urn:li:activity:7"><span>Webto</span></div>"#;
+        assert!(matches!(update_page(url, loading), Seen::NotYet));
+        let shown = r#"<div data-urn="urn:li:activity:7"><div class="update-components-text">We're hiring a PHP developer! Apply now: https://webto.dk/job</div></div>"#;
+        let Seen::Shown(page) = update_page(url, shown) else {
+            panic!("a short update with its text is shown");
+        };
+        assert_eq!(
+            page.title,
+            "We're hiring a PHP developer! Apply now: https://webto.dk/job"
+        );
     }
 
     #[test]
