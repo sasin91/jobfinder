@@ -9,7 +9,7 @@ use super::matching::{self, Page};
 use super::style;
 use super::widgets::{CARD_PADDING, rows, section, section_title};
 use super::{GAP, Message};
-use crate::dashboard::{Health, ListCount, StatusRow};
+use crate::dashboard::{Dashboard, Health, ListCount, StatusRow};
 use crate::matches::saved_match_row::SavedMatchRow;
 
 /// A stat tile's height, the same for each, so a label that wraps doesn't make one taller.
@@ -47,17 +47,14 @@ pub fn view(overview: Option<&Result<super::Overview, String>>) -> Element<'_, M
             status_row(&dashboard.privacy),
             container(
                 column![
-                    text(format!(
-                        "Setup: {} of {} essentials configured",
-                        dashboard.setup_complete, dashboard.setup_total
-                    ))
-                    .font(style::semibold())
-                    .size(style::BODY_SIZE),
+                    text(setup_line(dashboard))
+                        .font(style::semibold())
+                        .size(style::BODY_SIZE),
                     progress_bar(0.0..=dashboard.setup_total as f32, dashboard.setup_complete as f32),
                     text("Three AI uses, your profile, an active job search, and a scheduled or manual scan choice.")
                         .size(style::CAPTION_SIZE)
                         .style(style::secondary),
-                    button(text("Continue setup"))
+                    button(text(setup_button_label(dashboard.setup_finished)))
                         .style(style::standard_button)
                         .on_press(open("setup")),
                 ]
@@ -120,6 +117,29 @@ fn heading<'a>(title: &'a str, under: Element<'a, Message>) -> Element<'a, Messa
     ]
     .align_y(Center)
     .into()
+}
+
+/// "Setup: 4 of 6 essentials configured" while setup is unfinished; once Finish setup was
+/// pressed, "Setup finished: 6 of 6 essentials configured".
+fn setup_line(dashboard: &Dashboard) -> String {
+    let state = if dashboard.setup_finished {
+        "Setup finished"
+    } else {
+        "Setup"
+    };
+    format!(
+        "{state}: {} of {} essentials configured",
+        dashboard.setup_complete, dashboard.setup_total
+    )
+}
+
+/// Setup's button: continue it until Finish setup was pressed, then review it.
+fn setup_button_label(setup_finished: bool) -> &'static str {
+    if setup_finished {
+        "Review setup"
+    } else {
+        "Continue setup"
+    }
 }
 
 /// Goes to one of the Match screen's pages.
