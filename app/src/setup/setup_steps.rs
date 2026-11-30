@@ -25,6 +25,9 @@ pub struct SearchStep {
     pub progress: super::progress::Progress,
     pub profile_text: Option<String>,
     pub source_status: Vec<String>,
+    /// The companies followed (career pages, LinkedIn pages and leads), as the Companies
+    /// screen shows them.
+    pub companies: Vec<crate::companies::company_card::CompanyCard>,
 }
 
 pub async fn search_step(context: &Context) -> Result<SearchStep, ServiceError> {
@@ -61,6 +64,7 @@ pub async fn search_step(context: &Context) -> Result<SearchStep, ServiceError> 
         scan_problem: scan_service::scan_problem(context).await?,
         progress: super::progress::read(context.db()).await?,
         profile_text: profile::text_for_user(context.db()).await?,
+        companies: crate::companies::company_service::cards(context).await?,
         source_status: crate::job_sites::JobSite::SIGNED_IN
             .iter()
             .map(|site| {

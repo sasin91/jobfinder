@@ -681,6 +681,7 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         Message::Setup(setup_screen::Msg::Finish) => return Task::done(Message::Show(Screen::Match)),
         Message::Setup(setup_screen::Msg::Later) => return Task::done(Message::Show(Screen::Match)),
         Message::Setup(setup_screen::Msg::ShowSearches) => return Task::done(Message::Show(Screen::JobSearches)),
+        Message::Setup(setup_screen::Msg::ShowCompanies) => return Task::done(Message::Show(Screen::Companies)),
         Message::Setup(msg) => {
             let runner = shell.runner();
             return setup_screen::update(&mut shell.setup, msg, &runner).map(Message::Setup);
