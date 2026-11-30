@@ -745,14 +745,11 @@ fn companies_part<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> El
     ]
     .spacing(8);
     for company in &step.companies {
-        let link = company
-            .links
-            .first()
-            .map_or("No link: a lead", |(_, link)| link.as_str());
-        part = part.push(widgets::caption(format!(
-            "{} · {} · {link}",
-            company.name, company.chip
-        )));
+        let line = match company.links.first() {
+            Some((_, link)) => format!("{} · {} · {link}", company.name, company.chip),
+            None => format!("{} · {}", company.name, company.chip),
+        };
+        part = part.push(widgets::caption(line));
     }
     part = part
         .push(widgets::field(
