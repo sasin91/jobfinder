@@ -13,6 +13,7 @@ use crate::llama::{
     hardware::Inventory,
     llama_server::LlamaServer,
     model_choice::{self, Fit},
+    registry,
 };
 use crate::llm::{LLAMA_CPP, LOCAL, Llm, LlmException};
 use crate::service_error::{ErrorKind, ServiceError};
@@ -20,6 +21,10 @@ use futures_util::future::BoxFuture;
 use std::sync::Arc;
 
 pub struct LlamaCpp;
+
+/// Tasks run once per application, where the Local AI registry's best pick for the card is
+/// recommended over the small bake-off model (registry::best_for_writing).
+const WRITING_TASKS: &[&str] = &[task_model::APPLICATION_TASK.name, task_model::RESUME_TASK.name];
 
 impl ModelRuntime for LlamaCpp {
     fn provider(&self) -> &'static str {
@@ -61,6 +66,18 @@ impl ModelRuntime for LlamaCpp {
             };
         };
         let inventory = server.inventory();
+        let card_usable = inventory.gpu.is_some();
+        if WRITING_TASKS.contains(&task.name)
+            && let Some(pick) = registry::best_for_writing(&inventory, card_usable)
+        {
+            let model = pick.recipe.as_catalog_model();
+            let fit = model_choice::fit(&model.as_gguf(&server.models_folder()), &inventory, card_usable);
+            return Recommendation {
+                model: Some(pick.recipe.file),
+                why: "Writing is done once per application, so the strongest model tested on graphics cards like yours is worth the wait. Reading and matching keep a small, fast model.",
+                fit: format!("{} · {}", fit.label(), pick.evidence()),
+            };
+        }
         let fit = |file| {
             catalog::find(file)
                 .map(|m| model_choice::fit(&m.as_gguf(&server.models_folder()), &inventory, inventory.gpu.is_some()))

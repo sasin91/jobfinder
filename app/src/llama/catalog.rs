@@ -14,6 +14,8 @@ const GB: u64 = 1_000_000_000;
 pub struct CatalogModel {
     /// The Hugging Face repository.
     pub repo: &'static str,
+    /// The repository's commit or branch the file is downloaded from.
+    pub revision: &'static str,
     /// The file in it, which is also its name in the models folder.
     pub file: &'static str,
     /// What the wizard calls it.
@@ -30,7 +32,10 @@ pub struct CatalogModel {
 impl CatalogModel {
     /// Where it downloads from.
     pub fn url(&self) -> String {
-        format!("https://huggingface.co/{}/resolve/main/{}", self.repo, self.file)
+        format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            self.repo, self.revision, self.file
+        )
     }
 
     /// As the weighing sees it before it is downloaded.
@@ -56,6 +61,7 @@ pub const GRANITE_4_1_3B: &str = "granite-4.1-3b-Q4_K_M.gguf";
 pub const MODELS: [CatalogModel; 8] = [
     CatalogModel {
         repo: "Qwen/Qwen3-1.7B-GGUF",
+        revision: "main",
         file: "Qwen3-1.7B-Q8_0.gguf",
         label: "Qwen3 1.7B: small and quick, for a computer without a graphics card",
         // 1.83 GB.
@@ -65,6 +71,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "ibm-granite/granite-4.1-3b-GGUF",
+        revision: "main",
         file: GRANITE_4_1_3B,
         label: "IBM Granite 4.1 3B: compact candidate for application form answers",
         bytes: 2_099_501_664,
@@ -73,6 +80,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "Qwen/Qwen3-4B-GGUF",
+        revision: "main",
         file: QWEN3_4B,
         label: "Qwen3 4B: compact baseline for CV reading and matching",
         // 2.5 GB.
@@ -82,6 +90,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "unsloth/gemma-4-E4B-it-GGUF",
+        revision: "main",
         file: GEMMA_4_E4B,
         label: "Gemma 4 E4B: candidate for reading Danish job posts",
         // 4.98 GB.
@@ -91,6 +100,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "Qwen/Qwen3-8B-GGUF",
+        revision: "main",
         file: "Qwen3-8B-Q4_K_M.gguf",
         label: "Qwen3 8B: bigger and slower than Qwen3 4B, and no better in the bake-off",
         // 5.03 GB.
@@ -100,6 +110,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "mradermacher/munin-qwen3.5-9B-GGUF",
+        revision: "main",
         file: "munin-qwen3.5-9B.Q4_K_M.gguf",
         label: "Munin Qwen3.5 9B: Danish-tuned writing candidate; needs more memory",
         // 5.78 GB.
@@ -109,6 +120,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "ConwayResearch/Underdog-Saluki-27B-1.0",
+        revision: "main",
         file: "Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
         label: "Underdog Saluki 27B IQ2: candidate for judging matches",
         bytes: 7_898_369_152,
@@ -117,6 +129,7 @@ pub const MODELS: [CatalogModel; 8] = [
     },
     CatalogModel {
         repo: "Qwen/Qwen3-14B-GGUF",
+        revision: "main",
         file: "Qwen3-14B-Q4_K_M.gguf",
         label: "Qwen3 14B: larger alternative; evaluate before switching",
         // 9.0 GB.
@@ -141,8 +154,14 @@ pub fn is_good_enough(model: &CatalogModel) -> bool {
 }
 
 /// The catalog model with this file name.
-pub fn find(file: &str) -> Option<&'static CatalogModel> {
-    MODELS.iter().find(|model| model.file == file)
+/// The catalog's model with this file name, or a model the Local AI registry tested on a
+/// graphics card (registry::catalog_models).
+pub fn find(file: &str) -> Option<CatalogModel> {
+    MODELS
+        .iter()
+        .copied()
+        .find(|model| model.file == file)
+        .or_else(|| super::registry::catalog_models().find(|model| model.file == file))
 }
 
 #[cfg(test)]

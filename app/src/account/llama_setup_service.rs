@@ -9,9 +9,10 @@ use super::account_model;
 use crate::context::Context;
 use crate::llama::catalog::{self, CatalogModel};
 use crate::llama::download::{self, Build, Progress};
-use crate::llama::hardware;
+use crate::llama::hardware::{self, Inventory};
 use crate::llama::llama_server::LlamaServer;
 use crate::llama::model_choice::{self, Fit};
+use crate::llama::registry;
 use crate::llm::LLAMA_CPP;
 use crate::service_error::{ErrorKind, ServiceError};
 use crate::setup;
@@ -125,7 +126,7 @@ pub fn download_model(context: &Arc<Context>, file: &str) -> Result<(), ServiceE
         .ok_or_else(|| ServiceError::new(ErrorKind::Invalid, format!("{file} isn't one of the models offered.")))?;
     start_download(context, model.file, move |context: Arc<Context>| async move {
         let server = server_of(&context).map_err(|e| e.message)?;
-        download::download_model(model, &server.models_folder(), &server.downloads).await
+        download::download_model(&model, &server.models_folder(), &server.downloads).await
     })
 }
 
@@ -158,7 +159,7 @@ pub async fn download_if_missing(context: &Context, file: &str) -> Result<(), Se
         .run(
             WorkKind::Download,
             model.file.to_string(),
-            download::download_model(model, &server.models_folder(), &server.downloads),
+            download::download_model(&model, &server.models_folder(), &server.downloads),
         )
         .await
         .unwrap_or_else(|Stopped| Err(Stopped::SAID.to_string()));
@@ -312,7 +313,51 @@ fn catalog_rows(server: &LlamaServer, card_usable: bool) -> Vec<CatalogRow> {
             }
         })
         .collect();
-    recommend_a_good_one(rows)
+    let mut rows = recommend_a_good_one(rows);
+    rows.extend(registry_rows(
+        &inventory,
+        card_usable,
+        &models_folder,
+        &downloaded,
+        &rows,
+    ));
+    rows
+}
+
+/// The Local AI registry's short list for this card, and its pick for writing, as rows a task
+/// can be given: never recommended as every task's model, and their fit says where they were
+/// measured.
+fn registry_rows(
+    inventory: &Inventory,
+    card_usable: bool,
+    models_folder: &std::path::Path,
+    downloaded: &[String],
+    listed: &[CatalogRow],
+) -> Vec<CatalogRow> {
+    let mut picks = registry::shortlist(inventory, card_usable);
+    if let Some(best) = registry::best_for_writing(inventory, card_usable)
+        && !picks.iter().any(|pick| pick.recipe.file == best.recipe.file)
+    {
+        picks.push(best);
+    }
+    picks
+        .into_iter()
+        .filter(|pick| !listed.iter().any(|row| row.file == pick.recipe.file))
+        .map(|pick| {
+            let model = pick.recipe.as_catalog_model();
+            let fit = model_choice::fit(&model.as_gguf(models_folder), inventory, card_usable);
+            CatalogRow {
+                file: model.file,
+                label: model.label,
+                size: hardware::gigabytes(model.bytes),
+                fit: format!("{} · {}", fit.label(), pick.evidence()),
+                too_big: fit == Fit::TooBig,
+                recommended: false,
+                downloaded: downloaded.iter().any(|name| name == model.file),
+                good_enough: false,
+            }
+        })
+        .collect()
 }
 
 /// Moves the recommendation to the smallest good-enough model (the catalog lists the smallest
@@ -334,7 +379,8 @@ fn recommend_a_good_one(mut rows: Vec<CatalogRow>) -> Vec<CatalogRow> {
 /// Whether row is a model every task can run on, good enough for the AI match, that runs on this
 /// computer at all.
 fn runs_well_enough_anywhere(row: &CatalogRow) -> bool {
-    !row.too_big && catalog::find(row.file).is_some_and(|model| model.fits_every_task && catalog::is_good_enough(model))
+    !row.too_big
+        && catalog::find(row.file).is_some_and(|model| model.fits_every_task && catalog::is_good_enough(&model))
 }
 
 /// Whether a model of layers with this fit has at least MIN_CARD_SHARE_PERCENT of them on the
@@ -479,12 +525,22 @@ mod tests {
         let server = LlamaServer::new(&folder, inventory);
         let page = view_of(&server);
         assert_eq!(page.recommended.as_ref().map(|row| row.file), Some(catalog::QWEN3_4B));
-        let offered: Vec<&str> = page.to_download.iter().map(|row| row.file).collect();
+        let (own, registry): (Vec<_>, Vec<_>) = page
+            .to_download
+            .iter()
+            .partition(|row| catalog::MODELS.iter().any(|model| model.file == row.file));
         assert_eq!(
-            offered.len(),
+            own.len(),
             catalog::MODELS.len(),
-            "every model fits a 7.9 GB card one way or another: {offered:?}"
+            "every model fits a 7.9 GB card one way or another"
         );
+        // The registry hasn't tested an RX 7600, so its short list comes from a similar 8 GB
+        // card, and says so; none of it is every task's model.
+        assert!(!registry.is_empty());
+        for row in registry {
+            assert!(row.fit.contains("Tested on a similar card"), "{}", row.fit);
+            assert!(!row.recommended && !row.too_big);
+        }
         assert!(page.downloaded.is_empty());
         assert_eq!(page.build_label, Build::Vulkan.label());
         assert_eq!(page.card_problem, None);
