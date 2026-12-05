@@ -21,10 +21,21 @@ pub fn playing_for(app_id: u32) -> Option<Playing> {
 /// without one.
 #[cfg(any(target_os = "linux", test))]
 pub fn running_app_id(vdf: &str) -> Option<u32> {
+    vdf_u32(vdf, "RunningAppID")
+}
+
+/// The SteamPID in a registry.vdf's text (`"SteamPID" "48989"`), or None without one.
+#[cfg(any(target_os = "linux", test))]
+pub fn steam_pid(vdf: &str) -> Option<u32> {
+    vdf_u32(vdf, "SteamPID")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn vdf_u32(vdf: &str, key: &str) -> Option<u32> {
     vdf.lines().find_map(|line| {
         let mut quoted = line.split('"').skip(1).step_by(2);
         let name = quoted.next()?;
-        if !name.eq_ignore_ascii_case("RunningAppID") {
+        if !name.eq_ignore_ascii_case(key) {
             return None;
         }
         quoted.next()?.trim().parse().ok()
@@ -38,6 +49,19 @@ mod tests {
     /// A trimmed registry.vdf as Steam on Linux writes it.
     const REGISTRY_VDF: &str = r#""Registry"
 {
+	"HKLM"
+	{
+		"Software"
+		{
+			"Valve"
+			{
+				"Steam"
+				{
+					"SteamPID"		"48989"
+				}
+			}
+		}
+	}
 	"HKCU"
 	{
 		"Software"
@@ -58,8 +82,10 @@ mod tests {
     #[test]
     fn the_running_game_is_read_from_registry_vdf() {
         assert_eq!(running_app_id(REGISTRY_VDF), Some(570));
+        assert_eq!(steam_pid(REGISTRY_VDF), Some(48_989));
         assert_eq!(running_app_id(&REGISTRY_VDF.replace("\"570\"", "\"0\"")), Some(0));
         assert_eq!(running_app_id("\"Registry\"\n{\n}"), None);
+        assert_eq!(steam_pid("\"Registry\"\n{\n}"), None);
     }
 
     #[test]
