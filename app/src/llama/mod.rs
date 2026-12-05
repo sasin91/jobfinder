@@ -21,6 +21,7 @@ pub mod llama_server;
 pub mod model_choice;
 pub mod model_gate;
 pub mod models_folder;
+pub mod registry;
 
 /// The llama folder's name next to the database.
 pub const FOLDER: &str = "llama";

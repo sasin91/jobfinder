@@ -30,6 +30,7 @@ use super::hardware::Inventory;
 use super::model_choice::{self, Fit};
 use super::model_gate::{Entry, ModelGate, Ticket};
 use super::models_folder;
+use super::registry::Launch;
 
 /// The llama.cpp program in the llama folder.
 #[cfg(windows)]
@@ -341,7 +342,27 @@ impl LlamaServer {
         Some(stopped.endpoint.model)
     }
 
+    /// Starts llama-server with model as the Local AI registry ran it on this card; when that
+    /// fails (an older llama-server without those options), once more without.
     async fn spawn(&self, server: &Path, model: &GgufFile, fit: Fit) -> Result<Running, String> {
+        let launch = super::registry::launch(&model.name, &self.inventory());
+        if launch == Launch::default() {
+            return self.spawn_with(server, model, fit, &launch).await;
+        }
+        match self.spawn_with(server, model, fit, &launch).await {
+            Ok(running) => Ok(running),
+            Err(why) => {
+                crate::log_line!(
+                    "llama: {} didn't start with the Local AI registry's settings ({}); starting it without them. {why}",
+                    model.name,
+                    launch.arguments.join(" ")
+                );
+                self.spawn_with(server, model, fit, &Launch::default()).await
+            }
+        }
+    }
+
+    async fn spawn_with(&self, server: &Path, model: &GgufFile, fit: Fit, launch: &Launch) -> Result<Running, String> {
         let port = free_port().map_err(|e| format!("No free port for llama-server: {e}"))?;
         let log_path = self.folder.join(LOG_FILE);
         let log = File::create(&log_path).map_err(|e| format!("Couldn't write {}: {e}", log_path.display()))?;
@@ -360,9 +381,16 @@ impl LlamaServer {
                 command.env("LD_LIBRARY_PATH", path);
             }
         }
+        // The user's own environment wins over the registry's.
+        for (key, value) in &launch.env {
+            if std::env::var_os(key).is_none() {
+                command.env(key, value);
+            }
+        }
         let mut child = crate::no_window::in_background(&mut command)
             .current_dir(&self.folder)
             .args(server_arguments(model, &alias, port, fit, background_threads()))
+            .args(&launch.arguments)
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log_too)

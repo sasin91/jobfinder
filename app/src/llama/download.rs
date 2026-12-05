@@ -483,7 +483,7 @@ pub async fn download_model(model: &CatalogModel, models_folder: &Path, download
 
 /// Downloads the distinct missing models within a single preparation turn.
 pub(crate) async fn download_models(
-    models: &[&CatalogModel],
+    models: &[CatalogModel],
     folder: &Path,
     downloads: &Downloads,
 ) -> Result<(), String> {

@@ -71,6 +71,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0021_followed_companies",
         include_str!("../migrations/0021_followed_companies.sql"),
     ),
+    (
+        "0022_writing_preferences",
+        include_str!("../migrations/0022_writing_preferences.sql"),
+    ),
 ];
 
 /// How long a write waits for another connection's write to finish, in milliseconds.

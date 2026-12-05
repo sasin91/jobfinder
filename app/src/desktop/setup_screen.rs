@@ -153,6 +153,7 @@ pub enum Msg {
     ShowLanguageModels,
     /// For the shell: go to Local model.
     ShowLocalModel,
+    ShowWritingWizard,
     /// For the shell: go to the Match screen.
     Finish,
     /// What another screen's work came to, said here (a key saved during setup).
@@ -511,6 +512,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::Tell(said) => state.said = Some((Health::Ready, said)),
         Msg::ShowLanguageModels
         | Msg::ShowLocalModel
+        | Msg::ShowWritingWizard
         | Msg::Finish
         | Msg::Later
         | Msg::ShowSearches
@@ -542,7 +544,14 @@ pub fn view(state: &State) -> Element<'_, Msg> {
         }
         Some(Ok(steps)) => steps,
     };
-    let labels = ["Storage", "Models", "Your CV", "Jobs & sites", "First scan", "Schedule"];
+    let labels = [
+        "Storage",
+        "Models",
+        "CV & voice",
+        "Jobs & sites",
+        "First scan",
+        "Schedule",
+    ];
     let models_configured = local_model::configured(&state.models);
     let done = [
         true,
@@ -587,7 +596,14 @@ pub fn view(state: &State) -> Element<'_, Msg> {
             widgets::message_bar(Health::Attention, crate::dashboard::PRIVACY_GUIDANCE),
             local_model::setup_view(&state.models).map(Msg::Models),
         ].spacing(12).into()),
-        2 => step("Import and review your CV", done[2], cv_step(&steps.cv, state)),
+        2 => step("Import and review your CV", done[2], column![
+            cv_step(&steps.cv, state),
+            widgets::divider(),
+            widgets::note("Optional. Give JobFinder examples of your voice for applications and tailored résumés."),
+            button("Learn your writing style")
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy).then_some(Msg::ShowWritingWizard)),
+        ].spacing(12).into()),
         3 => step("Define your jobs and choose sites", done[3], search_step(&steps.search, state)),
         4 => step("Try your first scan", done[4], first_scan(&steps.search, state)),
         _ => step("Choose when to check for jobs", done[5], column![

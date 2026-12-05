@@ -13,6 +13,7 @@ use crate::llama::{
     hardware::Inventory,
     llama_server::LlamaServer,
     model_choice::{self, Fit},
+    registry,
 };
 use crate::llm::{LLAMA_CPP, LOCAL, Llm, LlmException};
 use crate::service_error::{ErrorKind, ServiceError};
@@ -20,6 +21,10 @@ use futures_util::future::BoxFuture;
 use std::sync::Arc;
 
 pub struct LlamaCpp;
+
+/// Tasks run once per application, where the Local AI registry's best pick for the card is
+/// recommended over the small bake-off model (registry::best_for_writing).
+const WRITING_TASKS: &[&str] = &[task_model::APPLICATION_TASK.name, task_model::RESUME_TASK.name];
 
 impl ModelRuntime for LlamaCpp {
     fn provider(&self) -> &'static str {
@@ -61,6 +66,18 @@ impl ModelRuntime for LlamaCpp {
             };
         };
         let inventory = server.inventory();
+        let card_usable = inventory.gpu.is_some();
+        if WRITING_TASKS.contains(&task.name)
+            && let Some(pick) = registry::best_for_writing(&inventory, card_usable)
+        {
+            let model = pick.recipe.as_catalog_model();
+            let fit = model_choice::fit(&model.as_gguf(&server.models_folder()), &inventory, card_usable);
+            return Recommendation {
+                model: Some(pick.recipe.file),
+                why: "Writing is done once per application, so the strongest model tested on graphics cards like yours is worth the wait. Reading and matching keep a small, fast model.",
+                fit: format!("{} · {}", fit.label(), pick.evidence()),
+            };
+        }
         let fit = |file| {
             catalog::find(file)
                 .map(|m| model_choice::fit(&m.as_gguf(&server.models_folder()), &inventory, inventory.gpu.is_some()))
@@ -159,7 +176,7 @@ impl ModelRuntime for LlamaCpp {
                 .as_ref()
                 .and_then(|s| std::fs::read_to_string(s.folder().join("runtime-release.txt")).ok())
                 .unwrap_or_else(|| "External or unversioned runtime".into()),
-            available: context.llama.as_ref().is_some_and(|s| s.server_path().is_some()),
+            available: context.llama.as_ref().is_some_and(|server| runtime_available(server)),
         }
     }
 
@@ -203,6 +220,10 @@ fn validate_llama_choice(server: &LlamaServer, file: &str) -> Result<(), Service
     Ok(())
 }
 
+fn runtime_available(server: &LlamaServer) -> bool {
+    server.server_path().is_some() && server.card_usable().is_ok()
+}
+
 async fn prepare_llama_models(server: &LlamaServer, files: &BTreeSet<String>) -> Result<(), ServiceError> {
     for file in files {
         validate_llama_choice(server, file)?;
@@ -228,7 +249,7 @@ async fn prepare_llama_models(server: &LlamaServer, files: &BTreeSet<String>) ->
         .map(|m| download::remaining_bytes(&m.url(), &folder.join(m.file), m.bytes))
         .sum();
     download::ensure_space(&folder, remaining).map_err(|e| ServiceError::failed("models/storage", e))?;
-    if server.server_path().is_none() {
+    if !runtime_available(server) {
         download::download_server(server.folder(), &server.inventory(), &server.downloads)
             .await
             .map_err(|e| ServiceError::failed("models/runtime", e))?;
@@ -237,4 +258,32 @@ async fn prepare_llama_models(server: &LlamaServer, files: &BTreeSet<String>) ->
     download::download_models(&missing, &folder, &server.downloads)
         .await
         .map_err(|e| ServiceError::failed("models/download", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llama::hardware::{Gpu, GpuVendor};
+    use crate::llama::llama_server::SERVER_FILE;
+
+    #[test]
+    fn cpu_only_runtime_needs_replacement_on_amd() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(SERVER_FILE), []).unwrap();
+        let server = LlamaServer::new(
+            folder.path(),
+            Inventory {
+                gpu: Some(Gpu {
+                    name: "AMD graphics".into(),
+                    vendor: GpuVendor::Amd,
+                    vram_bytes: 0,
+                }),
+                ..Inventory::default()
+            },
+        );
+
+        assert!(!runtime_available(&server));
+        std::fs::write(folder.path().join("libggml-vulkan.so"), []).unwrap();
+        assert!(runtime_available(&server));
+    }
 }
