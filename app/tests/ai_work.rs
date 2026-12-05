@@ -502,3 +502,56 @@ async fn an_unrelated_field_leadership_role_never_matches_a_tech_lead() {
             .contains("different field")
     );
 }
+
+/// A stand-in whose letters open like every other one, and whose second try (asked to open
+/// better) answers with retry: an HTTP status and body.
+async fn generic_letter_model(retry: (u16, Value)) -> String {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let retry = retry.clone();
+            async move {
+                let user = body["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                let (status, answer) = if user.contains("A letter you wrote for this post opened with") {
+                    retry
+                } else {
+                    (200, json!({ "post_language": "English", "written_language": "English", "employer_needs": "x", "standout": [], "opening": "",
+                                  "application": "Dear Firma\n\nI am writing to apply for the PHP role." }))
+                };
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    axum::Json(json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": answer.to_string(), "refusal": null } }]
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    address
+}
+
+#[tokio::test]
+async fn a_failed_or_empty_opening_retry_keeps_the_first_letter() {
+    let empty = json!({ "post_language": "English", "written_language": "English", "employer_needs": "x", "standout": [], "opening": "", "application": "" });
+    for retry in [(400, json!({ "error": { "message": "bad request" } })), (200, empty)] {
+        let db = db::open_in_memory().await.unwrap();
+        db.execute(sqlx::raw_sql(SEED)).await.unwrap();
+        let vault = KeyVault::with_key_in_memory();
+        let base_url = generic_letter_model(retry.clone()).await;
+        account_model::save(&db, &vault, "local", "stand-in", &base_url, "")
+            .await
+            .unwrap();
+        let context = Arc::new(Context::new(db, TAXONOMY.clone(), vault));
+        let written = write(&context, "", APPLICATION).await;
+        assert_eq!(
+            box_of(&written.boxes, APPLICATION).text,
+            "Dear Firma\n\nI am writing to apply for the PHP role.",
+            "{retry:?}"
+        );
+    }
+}

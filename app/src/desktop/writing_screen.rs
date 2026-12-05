@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use iced::widget::{Column, button, column, row, text, text_editor};
 use iced::{Element, Task};
 use serde_json::json;
@@ -43,7 +41,9 @@ pub struct State {
     saving: bool,
     loaded: bool,
     status: String,
-    model: Option<Arc<KeyedLlm>>,
+    /// Who the samples go to, as the user reviewed it. Only the name is kept: a loaded local
+    /// model holds a ticket that keeps other tasks from switching models until it is dropped.
+    model: Option<String>,
     step: Step,
 }
 
@@ -77,8 +77,10 @@ pub enum Msg {
     Learn,
     Loaded(u64, Result<[String; 3], String>),
     Saved(u64, usize, Result<String, String>),
-    Prepared(u64, Result<Arc<KeyedLlm>, String>),
-    Learned(u64, Result<String, String>),
+    Prepared(u64, Result<String, String>),
+    /// The style profile, or why not and, when the writing model changed since the user
+    /// reviewed it, the model to review now.
+    Learned(u64, Result<String, (String, Option<String>)>),
 }
 
 pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -188,13 +190,13 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             state.busy = true;
             state.status = "Loading the application-writing model…".into();
             return runner.run(
-                |context| async move { llm_key::llm(&context, task_model::writing(APPLICATION)).await },
-                move |answer| {
-                    Msg::Prepared(
-                        session,
-                        answer.and_then(|result| result.map(Arc::new).map_err(|e| e.to_string())),
-                    )
+                // Loaded to start it and name it, then dropped while the user reviews.
+                |context| async move {
+                    llm_key::llm(&context, task_model::writing(APPLICATION))
+                        .await
+                        .map(|model| model.written_by)
                 },
+                move |answer| Msg::Prepared(session, answer.and_then(|result| result.map_err(|e| e.to_string()))),
             );
         }
         Msg::Prepared(id, result) if id == session => {
@@ -208,7 +210,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             }
         }
         Msg::Learn if !state.busy => {
-            let Some(model) = state.model.take() else {
+            let Some(reviewed) = state.model.clone() else {
                 return Task::none();
             };
             let samples: Vec<String> = state
@@ -219,14 +221,27 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 .collect();
             if samples.is_empty() || samples.iter().map(|sample| sample.chars().count()).sum::<usize>() > 8000 {
                 state.status = "Enter up to 8,000 characters of your own words.".into();
-                state.model = Some(model);
                 return Task::none();
             }
             state.busy = true;
             state.status = "Learning your writing style…".into();
             return runner.run(
-                move |_| async move { learn(&model, samples).await },
-                move |answer| Msg::Learned(session, answer.and_then(|result| result)),
+                move |context| async move {
+                    let model = llm_key::llm(&context, task_model::writing(APPLICATION))
+                        .await
+                        .map_err(|e| (e.to_string(), None))?;
+                    if model.written_by != reviewed {
+                        return Err((
+                            format!(
+                                "The writing model is now {}. Review it before learning.",
+                                model.written_by
+                            ),
+                            Some(model.written_by),
+                        ));
+                    }
+                    learn(&model, samples).await.map_err(|why| (why, None))
+                },
+                move |answer| Msg::Learned(session, answer.map_err(|why| (why, None)).and_then(|result| result)),
             );
         }
         Msg::Learned(id, result) if id == session => {
@@ -237,7 +252,12 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     state.step = Step::Review;
                     state.status = "Review the style profile and save it when it sounds like you.".into();
                 }
-                Err(error) => state.status = error,
+                Err((error, changed)) => {
+                    if changed.is_some() {
+                        state.model = changed;
+                    }
+                    state.status = error;
+                }
             }
         }
         _ => {}
@@ -345,7 +365,7 @@ pub fn wizard(state: &State) -> Element<'_, Msg> {
         Step::Model => {
             let action = if let Some(model) = &state.model {
                 column![
-                    text(format!("Learning will send these samples to {}.", model.written_by)),
+                    text(format!("Learning will send these samples to {model}.")),
                     button("Learn my style").on_press_maybe((!state.busy).then_some(Msg::Learn)),
                 ]
             } else {

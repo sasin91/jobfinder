@@ -230,11 +230,11 @@ Write in written_language: the job post's own language (post_language) when the 
         .llm
         .structured(&system, &user, &schema, Effort::Medium, APPLICATION_TOKENS)
         .await?;
-    // One more try when the letter opens like every other one; the second is kept either way,
-    // as a generic opening is still better than no letter.
+    // One more try when the letter opens like every other one. The retry only improves the
+    // opening, so the first letter stays when it fails or comes back empty.
     let generic = generic_opening(answer["application"].as_str().unwrap_or("")).map(opening_correction);
     if default_prompt && let Some(correction) = generic {
-        answer = llm
+        let retry = llm
             .llm
             .structured(
                 &system,
@@ -243,7 +243,12 @@ Write in written_language: the job post's own language (post_language) when the 
                 Effort::Medium,
                 APPLICATION_TOKENS,
             )
-            .await?;
+            .await;
+        match retry {
+            Ok(better) if !better["application"].as_str().unwrap_or("").trim().is_empty() => answer = better,
+            Ok(_) => crate::log_line!("writer: the opening retry returned no application; keeping the first."),
+            Err(why) => crate::log_line!("writer: the opening retry failed; keeping the first. {}", why.message),
+        }
     }
     let text = answer["application"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
