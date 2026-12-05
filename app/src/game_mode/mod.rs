@@ -7,27 +7,28 @@
 //! - The app in front is one the Xbox Game Bar knows as a game (its list in
 //!   HKCU\System\GameConfigStore\Children, the one Windows' Game Mode goes by). This catches
 //!   the borderless windowed games the first misses.
-//! - The app in front is in a folder the Epic Games launcher or Battle.net installed a game in
-//!   (launchers): neither says which game runs, as Steam does.
+//! - A program is in a folder a launcher installed a game in (launchers): on Windows, Epic Games
+//!   and Battle.net (when in front); on Linux, native Epic Games Launcher v2 and Heroic/Legendary
+//!   (Epic, GOG, Amazon Games), matched against running processes in /proc.
+//! - Steam runs a game: its RunningAppID (Windows' registry, or ~/.steam/registry.vdf on Linux).
+//! - On Linux, Feral's gamemode (ClientCount on the session D-Bus), or a gaming wrapper/overlay
+//!   (gamescope, Lutris's lutris-wrapper, or MangoHud mapped into a DRM-using process).
 //! - A program keeps the graphics card's 3D engine busy, a quarter or more since the last look,
 //!   in front or behind the window the user switched to (gpu): any game, by what it does rather
-//!   than its name (Windows only).
-//! - Steam runs a game: its RunningAppID (Windows' registry, or ~/.steam/registry.vdf).
-//! - Feral's gamemode runs a game (its ClientCount on the session D-Bus), which games started
-//!   with `gamemoderun` (Steam's launch option `gamemoderun %command%`) ask for on Linux.
+//!   than its name (PDH GPU Engine counters on Windows; DRM fdinfo counters on Linux).
 //!
 //! Windows' Game Mode itself can't be asked from outside: HasExpandedResources answers for the
 //! calling process only.
 //!
 //! The automatic answer is kept for LOOK_AGAIN_AFTER (GameMode, one per Context), so calls of a
-//! scan don't each read the registry or D-Bus. While a game runs, work that would run on this
-//! computer runs on the user's cloud key (stand_in); without one the job scan waits until the
-//! game ends (wait_until_over). The models let go of the graphics card as soon as no call needs
-//! them (idle).
+//! scan don't each read the registry, /proc or D-Bus. While a game runs, work that would run on
+//! this computer runs on the user's cloud key (stand_in); without one the job scan waits until
+//! the game ends (wait_until_over). The models let go of the graphics card as soon as no call
+//! needs them (idle).
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod gpu;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod launchers;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -59,7 +60,7 @@ pub enum Playing {
     KnownGame {
         program: String,
     },
-    /// The app in front is a game this launcher installed (launchers).
+    /// A game this launcher installed is running (launchers).
     LauncherGame {
         launcher: &'static str,
         game: String,
@@ -77,6 +78,11 @@ pub enum Playing {
     GameMode {
         games: i32,
     },
+    /// A Linux gaming wrapper or overlay runs (gamescope, Lutris, MangoHud).
+    GameWrapper {
+        wrapper: &'static str,
+        program: Option<String>,
+    },
 }
 
 impl fmt::Display for Playing {
@@ -85,13 +91,18 @@ impl fmt::Display for Playing {
             Playing::Manual => f.write_str("manual game mode is on"),
             Playing::FullScreen => f.write_str("a full-screen app or game runs"),
             Playing::KnownGame { program } => write!(f, "the game {program} is in front"),
-            Playing::LauncherGame { launcher, game } => write!(f, "{game} ({launcher}) is in front"),
+            Playing::LauncherGame { launcher, game } => write!(f, "{game} ({launcher}) runs"),
             Playing::GpuHeavy { program, share } => {
                 write!(f, "{program} keeps the graphics card busy ({share} %)")
             }
             Playing::Steam { app_id } => write!(f, "Steam runs a game (app {app_id})"),
             Playing::GameMode { games: 1 } => f.write_str("gamemode runs a game"),
             Playing::GameMode { games } => write!(f, "gamemode runs {games} games"),
+            Playing::GameWrapper {
+                wrapper,
+                program: Some(program),
+            } => write!(f, "{program} runs under {wrapper}"),
+            Playing::GameWrapper { wrapper, program: None } => write!(f, "{wrapper} runs a game"),
         }
     }
 }
@@ -117,12 +128,15 @@ struct Watch {
 #[cfg(windows)]
 use windows::GpuWatch;
 
-/// No GPU counters per process off Windows (gpu).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+use linux::GpuWatch;
+
+/// No GPU counters per process off Windows and Linux (gpu).
+#[cfg(not(any(windows, target_os = "linux")))]
 #[derive(Default)]
 struct GpuWatch;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl GpuWatch {
     fn heavy_app(&mut self) -> Result<Option<Playing>, String> {
         Ok(None)
@@ -215,7 +229,12 @@ const SIGNALS: [Signal; 4] = [
 ];
 
 #[cfg(target_os = "linux")]
-const SIGNALS: [Signal; 2] = [linux::steam_game, linux::feral_game_mode];
+const SIGNALS: [Signal; 4] = [
+    linux::steam_game,
+    linux::feral_game_mode,
+    linux::launcher_game,
+    linux::wrapper_game,
+];
 
 #[cfg(not(any(windows, target_os = "linux")))]
 const SIGNALS: [Signal; 0] = [];
@@ -357,8 +376,23 @@ mod tests {
             launcher: "Epic Games",
             game: "Fortnite".to_string(),
         };
-        assert_eq!(fortnite.to_string(), "Fortnite (Epic Games) is in front");
+        assert_eq!(fortnite.to_string(), "Fortnite (Epic Games) runs");
         assert_eq!(Playing::GameMode { games: 1 }.to_string(), "gamemode runs a game");
         assert_eq!(Playing::GameMode { games: 3 }.to_string(), "gamemode runs 3 games");
+        assert_eq!(
+            capitalized(&Playing::GameWrapper {
+                wrapper: "gamescope",
+                program: None,
+            }),
+            "Gamescope runs a game"
+        );
+        assert_eq!(
+            Playing::GameWrapper {
+                wrapper: "MangoHud",
+                program: Some("FortniteClient-Win64-Shipping.exe".to_string()),
+            }
+            .to_string(),
+            "FortniteClient-Win64-Shipping.exe runs under MangoHud"
+        );
     }
 }
