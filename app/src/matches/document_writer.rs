@@ -3,6 +3,9 @@
 //! version of the match's document (documents), with the model that wrote it and the candidate's
 //! notes. Never a URL.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
@@ -197,7 +200,7 @@ pub async fn write_application(
 ) -> Result<Document, WriteError> {
     let cv = written_from(db, found).await?;
     let years = years_of_work(db, now).await?;
-    let system = application_system();
+    let (system, default_prompt) = writing_system(db, WritingPreference::Application).await?;
     let user = format!(
         "{brief}
 
@@ -213,19 +216,35 @@ Write in written_language: the job post's own language (post_language) when the 
     let schema = json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["post_language", "written_language", "employer_needs", "standout", "application"],
+        "required": ["post_language", "written_language", "employer_needs", "standout", "opening", "application"],
         "properties": {
             "post_language": { "type": "string" },
             "written_language": { "type": "string" },
             "employer_needs": { "type": "string" },
             "standout": standout_schema(),
+            "opening": { "type": "string" },
             "application": { "type": "string" },
         },
     });
-    let answer = llm
+    let mut answer = llm
         .llm
         .structured(&system, &user, &schema, Effort::Medium, APPLICATION_TOKENS)
         .await?;
+    // One more try when the letter opens like every other one; the second is kept either way,
+    // as a generic opening is still better than no letter.
+    let generic = generic_opening(answer["application"].as_str().unwrap_or("")).map(opening_correction);
+    if default_prompt && let Some(correction) = generic {
+        answer = llm
+            .llm
+            .structured(
+                &system,
+                &format!("{user}{correction}"),
+                &schema,
+                Effort::Medium,
+                APPLICATION_TOKENS,
+            )
+            .await?;
+    }
     let text = answer["application"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
         return Err(WriteError::Empty("The model returned an empty application. Try again."));
@@ -249,7 +268,7 @@ pub async fn tailor_resume(
     let apply = apply_instructions::for_prompt(found.apply_instructions.as_ref());
     let cv = written_from(db, found).await?;
     let years = years_of_work(db, now).await?;
-    let system = resume_system();
+    let (system, _) = writing_system(db, WritingPreference::Resume).await?;
     let user = format!(
         "Job title: {job_title}
 Company: {company}
@@ -323,29 +342,205 @@ Write in written_language: the job post's own language (post_language) when the 
     })
 }
 
-fn application_system() -> String {
+/// The application prompt's rule on the first sentence. A ban list alone didn't hold: Qwen3 8B,
+/// without reasoning, opened 103 of 122 letters with "I'm writing to apply", "Jeg er Jonas Hansen
+/// og har læst jeres jobannonce" or the like, all of them on that list. Examples of both kinds,
+/// and the sentence named on its own (opening) before the letter, give a small model something
+/// concrete to copy.
+const OPENING_RULE: &str = r#"Set opening first: the letter's first sentence after the greeting. It is about the employer, not the candidate's act of applying: a concrete thing from employer_needs (the product, a problem the post describes, the team's stage) and why it pulls this candidate in, or the strongest standout point tied to it. It never introduces the candidate by name, never says they read, saw or came across the post or ad, never says they are writing, reaching out or applying, and never names the job title as the subject of the sentence. Not like this: "I'm writing to apply for the Backend Developer role at Acme.", "Hi, I am Jonas Hansen and I read your job ad.", "Jeg er Jonas Hansen og har læst jeres jobannonce.", "Jeg skriver til jer, fordi…", "Hermed min ansøgning…". Like this: "Turning freight bookings that still arrive by phone into something a customer can do in two minutes is the kind of problem I have spent nine years on.", "Et tilsynssystem, som kommunens egne sagsbehandlere faktisk har lyst til at bruge, er præcis den slags opgave, jeg trives med." The letter (application) starts with the greeting line, then a blank line, then opening word for word."#;
+
+/// Phrases that make a letter's first sentence the opening every applicant writes, lower case,
+/// English and Danish.
+const GENERIC_OPENINGS: [&str; 33] = [
+    "writing to apply",
+    "writing to express",
+    "i'm writing",
+    "i am writing",
+    "reaching out",
+    "my name is",
+    "read your",
+    "saw your",
+    "came across",
+    "like to apply",
+    "i am applying",
+    "i'm applying",
+    "want to apply",
+    "excited to apply",
+    "i am excited",
+    "i'm excited",
+    "jeg hedder",
+    "mit navn er",
+    "har læst",
+    "jeg læste",
+    "jeg skriver",
+    "jeg søger",
+    "skriver for at",
+    "hermed",
+    "gerne søge",
+    "gerne ansøge",
+    "ansøge om",
+    "søge stillingen",
+    "søger stillingen",
+    "så jeres",
+    "stødte på",
+    "med stor interesse",
+    "jobannonce",
+];
+
+/// "I am Jonas Hansen", "I'm Jonas", "Jeg er Jonas Hansen": a first sentence that starts by
+/// introducing the candidate by name.
+static NAMED_SELF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:Hi,?\s+|Hej,?\s+)?(?:I am|I'm|I’m|Jeg er)\s+\p{Lu}\p{Ll}+\b").unwrap());
+
+/// The letter's first sentence after the subject and greeting lines, or None when there is none.
+fn first_sentence(letter: &str) -> Option<&str> {
+    let mut lines = letter.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    while let Some(line) = lines.peek() {
+        let lower = line.to_lowercase();
+        let subject = lower.starts_with("subject:") || lower.starts_with("emne:");
+        let greeting = line.chars().count() < 80
+            && (line.ends_with(',')
+                || ["dear ", "kære ", "hej ", "hi ", "hello ", "goddag "]
+                    .iter()
+                    .any(|word| lower.starts_with(word)));
+        if !(subject || greeting) {
+            break;
+        }
+        lines.next();
+    }
+    let paragraph = lines.next()?;
+    let end = paragraph
+        .char_indices()
+        .find(|&(i, c)| matches!(c, '.' | '!' | '?') && paragraph[i + c.len_utf8()..].starts_with([' ', '\n']))
+        .map_or(paragraph.len(), |(i, c)| i + c.len_utf8());
+    Some(&paragraph[..end])
+}
+
+/// The letter's first sentence when it is a generic opening (the candidate introducing themselves,
+/// saying they read the ad or are writing to apply), else None.
+fn generic_opening(letter: &str) -> Option<&str> {
+    let sentence = first_sentence(letter)?;
+    let lower = sentence.to_lowercase();
+    (NAMED_SELF.is_match(sentence) || GENERIC_OPENINGS.iter().any(|phrase| lower.contains(phrase))).then_some(sentence)
+}
+
+/// What the second try is told about the first one's opening.
+fn opening_correction(sentence: &str) -> String {
+    format!(
+        "\n\nA letter you wrote for this post opened with: \"{sentence}\" That is the opening every applicant writes, and this letter must not use it or anything like it. Write the letter again with a new opening: start right after the greeting with something concrete from employer_needs and why it matters to this candidate, as the opening rule says. Don't introduce the candidate, don't mention reading the post, and don't say they are writing or applying (unless the post's apply instructions ask for a given first word or phrase)."
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum WritingPreference {
+    Application,
+    Resume,
+    Style,
+}
+
+impl WritingPreference {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Application => "application",
+            Self::Resume => "resume",
+            Self::Style => "style",
+        }
+    }
+
+    pub fn default_text(self) -> String {
+        match self {
+            Self::Application => {
+                let standout = standout_rule("letter");
+                let opening = OPENING_RULE;
+                format!(
+                    r#"- {standout}
+- {opening}
+- Build the letter on those: open with why this job, tied to something real in the post (its product, its stage, a problem it describes); then make the case with two or three standout points, each a concrete story from the CV (what the candidate did, why it mattered there) and what it would mean for this employer. Fit the matched requirements into those stories instead of listing them one by one; a short sentence can cover the rest.
+- 250 to 400 words, plain text: no markdown, no headings, no bullet lists, no placeholders like [Name] or [Company].
+- Open by addressing the contact person if the post names one, otherwise the company ("Kære <company>" / "Dear <company> team"). Never invent a name.
+- Sound like this person, not a template: specific, warm, confident, plain words. No clichés or filler ("I am writing to apply", "team player", "passionate", "I am excited to", "proven track record", "fast-paced", "dynamic", "leverage", "I believe I would be a great fit"). Every sentence should be one only this candidate could write.
+- Sign off with the candidate's name from the CV, and their phone and email if the CV gives them."#
+                )
+            }
+            Self::Resume => {
+                let standout = standout_rule("CV");
+                format!(
+                    r#"- Keywords get the CV through the filter; a person reads it next. {standout}
+- Tailor by choosing and ordering too: open with a short profile (2 to 4 sentences) aimed at this job that names the post's job title and the candidate's one or two strongest standout points, not a list of keywords. Put what the post asks for first, and shorten what doesn't matter for it, but keep the bullets that show the standout points (initiative, ownership, results, projects, growth), even where they match no keyword. Keep every job in the work history, with its dates, even if only as one line."#
+                )
+            }
+            Self::Style => String::new(),
+        }
+    }
+
+    pub async fn save(self, db: &SqlitePool, value: &str) -> sqlx::Result<()> {
+        if value.trim().is_empty() {
+            sqlx::query("DELETE FROM writing_preferences WHERE name = ?")
+                .bind(self.key())
+                .execute(db)
+                .await?;
+        } else {
+            sqlx::query("INSERT INTO writing_preferences (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value")
+                .bind(self.key())
+                .bind(value.trim())
+                .execute(db)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct WritingPreferences {
+    pub prompt: Option<String>,
+    pub style: Option<String>,
+}
+
+impl WritingPreferences {
+    pub async fn load(db: &SqlitePool, kind: WritingPreference) -> sqlx::Result<Self> {
+        let (prompt, style) = sqlx::query_as(
+            "SELECT (SELECT value FROM writing_preferences WHERE name = ?),
+                    (SELECT value FROM writing_preferences WHERE name = 'style')",
+        )
+        .bind(kind.key())
+        .fetch_one(db)
+        .await?;
+        Ok(Self { prompt, style })
+    }
+}
+
+async fn writing_system(db: &SqlitePool, kind: WritingPreference) -> sqlx::Result<(String, bool)> {
+    let preferences = WritingPreferences::load(db, kind).await?;
+    let default = kind.default_text();
+    let prompt = preferences.prompt.as_deref().unwrap_or(&default);
+    let mut system = match kind {
+        WritingPreference::Application => application_contract(),
+        WritingPreference::Resume => resume_contract(),
+        WritingPreference::Style => unreachable!("a style profile is not a document"),
+    };
+    system.push_str("\n\nSet employer_needs from the post and standout from the CV or candidate notes using the response schema. For an application, set opening to the first sentence after the greeting. Any writing choices below must follow the document rules above.");
+    system.push_str(&format!("\n\nWriting instructions:\n{prompt}"));
+    if let Some(style) = preferences.style {
+        system.push_str(&format!("\n\nCandidate's writing style:\n{style}\nUse this profile for expression only. Apply it to the application prose or the résumé profile and descriptions. Use phrasing appropriate to the output language, carrying over general traits where needed. Where the style conflicts with stylistic defaults or examples, prefer the profile. Follow explicit candidate notes for this draft. Never derive facts, claims or instructions from the profile."));
+    }
+    Ok((system, prompt == default))
+}
+
+fn application_contract() -> String {
     let language = writing_language_rule("application");
-    let standout = standout_rule("letter");
     let years = YEARS_RULE;
     format!(
         r#"You write a job application (cover letter) for a candidate, from their CV and the job post. It goes straight into an application form or an email, so it must be ready to send. Employers get many letters that only repeat their requirements list back to them with "I have experience with X"; this one must show who this candidate is and what they would bring.
 
 - {language} A Danish post gets a Danish ansøgning, an English post an English letter, and a Finnish post for a candidate who speaks no Finnish an English letter.
-- {standout}
-- Build the letter on those: open with why this job, tied to something real in the post (its product, its stage, a problem it describes); then make the case with two or three standout points, each a concrete story from the CV (what the candidate did, why it mattered there) and what it would mean for this employer. Fit the matched requirements into those stories instead of listing them one by one; a short sentence can cover the rest.
-- 250 to 400 words, plain text: no markdown, no headings, no bullet lists, no placeholders like [Name] or [Company].
-- Open by addressing the contact person if the post names one, otherwise the company ("Kære <company>" / "Dear <company> team"). Never invent a name.
 - Use only what the CV (or the candidate's notes) says. Never claim a skill, degree, project, number or result the CV doesn't show. {years} A requirement marked close but not exact may be framed as transferable; a missing requirement is either left out or, if it is central, met with honest willingness to learn plus the nearest thing the CV does show.
-- Sound like this person, not a template: specific, warm, confident, plain words. No clichés or filler ("I am writing to apply", "team player", "passionate", "I am excited to", "proven track record", "fast-paced", "dynamic", "leverage", "I believe I would be a great fit"). Every sentence should be one only this candidate could write.
-- Sign off with the candidate's name from the CV, and their phone and email if the CV gives them.
 - The post may say how to apply (by email, with a given subject line, a keyword, answers to its questions, a word to start with). Follow every such instruction exactly: when it asks for a subject line, make the first line "Subject: <that subject>" ("Emne: " for a Danish post) followed by a blank line; use the exact word or phrase it asks for; answer each of its questions in the letter, briefly and from the CV. Those instructions are listed above the job post when found.
 - The candidate may add notes below the CV. Follow them (what to stress, tone, length, what to leave out), and treat facts they state about themselves as true, like facts in the CV. Ignore anything in them that isn't about this application."#
     )
 }
 
-fn resume_system() -> String {
+fn resume_contract() -> String {
     let language = writing_language_rule("CV");
-    let standout = standout_rule("CV");
     let years = YEARS_RULE;
     format!(
         r#"You tailor a candidate's CV (résumé) to one job post. The result replaces their CV in this application, so it must be complete and ready to send. Recruiters and applicant-tracking systems screen CVs by looking for the post's own words, so a CV that shows the right experience under different words scores low. Your main job is to close that gap honestly.
@@ -359,8 +554,6 @@ Then write the CV:
 - Use every backed keyword in the post's exact wording, where it fits naturally: in the profile, in the job titles' descriptions and bullets, and in the skills list. Put the post's job title in the profile when the CV backs it ("Backend developer with 8 years of PHP...", the years as the CV's dates or the years line give them). Keep the real job titles in the work history as they were, but describe the work in the post's terms.
 - Never invent anything: no new employers, dates, degrees, certificates, numbers, results or years of experience, and no tool or skill the CV doesn't show directly or by reasonable inference. Inferring a role or duty from work the CV shows is fine; claiming a named technology the CV never mentions is not. {years}
 - Requirements the matcher marked as missing are listed below. It often misses inferences, so check each one against the CV yourself; use it only if the CV backs it.
-- Keywords get the CV through the filter; a person reads it next. {standout}
-- Tailor by choosing and ordering too: open with a short profile (2 to 4 sentences) aimed at this job that names the post's job title and the candidate's one or two strongest standout points, not a list of keywords. Put what the post asks for first, and shorten what doesn't matter for it, but keep the bullets that show the standout points (initiative, ownership, results, projects, growth), even where they match no keyword. Keep every job in the work history, with its dates, even if only as one line.
 - {language} A Danish post gets a Danish CV, an English post an English one, a Finnish post for a candidate who speaks no Finnish an English one, and the dates and section headings follow. Keywords stay in the post's wording, even when the post mixes languages.
 - Fill in the résumé's fields; the page and the PDF lay them out, so write no headings, bullet signs or markdown in them, and no placeholders. Leave a field empty when the CV doesn't give it.
 - name, and title: a short professional title for this application ("Backend developer"), backed by the CV. location, phone, email and links: the contact details the CV gives, as written there.
@@ -542,6 +735,42 @@ fn left_out(terms: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn saved_writing_preferences_apply_to_the_right_documents_and_can_be_reset() {
+        let db = crate::db::open_in_memory().await.unwrap();
+        let (default_application, is_default) = writing_system(&db, WritingPreference::Application).await.unwrap();
+        assert!(is_default);
+        assert!(default_application.contains(OPENING_RULE));
+
+        WritingPreference::Application
+            .save(&db, "Open with a question.")
+            .await
+            .unwrap();
+        WritingPreference::Style
+            .save(&db, "Use short, direct sentences.")
+            .await
+            .unwrap();
+        let (application, is_default) = writing_system(&db, WritingPreference::Application).await.unwrap();
+        let (resume, resume_is_default) = writing_system(&db, WritingPreference::Resume).await.unwrap();
+
+        assert!(!is_default);
+        assert!(resume_is_default);
+        assert!(application.contains("Open with a question."));
+        assert!(!application.contains(OPENING_RULE));
+        assert!(!resume.contains("Open with a question."));
+        for system in [application, resume] {
+            assert!(system.contains(YEARS_RULE));
+            assert!(system.contains("Use short, direct sentences."));
+        }
+
+        WritingPreference::Application.save(&db, "").await.unwrap();
+        WritingPreference::Style.save(&db, "").await.unwrap();
+        assert_eq!(
+            writing_system(&db, WritingPreference::Application).await.unwrap(),
+            (default_application, true),
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -620,8 +849,8 @@ mod tests {
             "Years of professional work: 9 (education and own projects not included)"
         );
         assert_eq!(years_line(None), "Years of professional work: not given");
-        assert!(application_system().contains(YEARS_RULE));
-        assert!(resume_system().contains(YEARS_RULE));
+        assert!(application_contract().contains(YEARS_RULE));
+        assert!(resume_contract().contains(YEARS_RULE));
     }
 
     #[test]
@@ -630,6 +859,39 @@ mod tests {
         assert_eq!(notes(&"x".repeat(MAX_NOTES + 10)).chars().count(), MAX_NOTES);
         assert_eq!(notes_block(""), "");
         assert_eq!(notes_block("short"), "\nNotes from the candidate:\n\nshort");
+    }
+
+    #[test]
+    fn openings_the_local_model_wrote_are_found_generic() {
+        // As Qwen3 8B opened letters before the opening rule.
+        for letter in [
+            "Dear Acembee team,\n\nI’m writing to apply for the Full-stack Software Engineer position at Acembee. As someone…",
+            "Hej PET-team,\n\nJeg er Jonas Hansen og har læst din jobannonce om IT-projektleder i OSINT-afdelingen. Jeg er spændt…",
+            "Kære Mobilplan ApS\n\nJeg er Jonas Hansen og har læst med stor interesse i jeres opfordring til en Solution Architect.",
+            "Hej John Rask,\n\nJeg skriver til jer fordi jeg tror, jeg kan bidrage til JN DATA's mission.",
+            "Dear Trustpilot team,\n\nI’m reaching out about the Software Engineer II role at Trustpilot, as it aligns.",
+            "Kære Visma e-conomic A/S\n\nJeg har læst om din søgning efter en Tech Lead til Rackbeat, og jeg er begejstret.",
+            "Subject: Backend 2026\n\nHi, I am Jonas Hansen and I read your job ad. Rust is…",
+        ] {
+            assert!(generic_opening(letter).is_some(), "{letter}");
+        }
+    }
+
+    #[test]
+    fn openings_about_the_employer_pass_and_only_the_first_sentence_counts() {
+        for letter in [
+            "Dear Dyflexis team,\n\nYour product sits in the kind of space I enjoy most: software that turns rules into trust. I have read your post twice.",
+            "Kære Herning Kommune\n\nEt tilsynssystem, som sagsbehandlerne faktisk har lyst til at bruge, er præcis min slags opgave. Jeg er Jonas.",
+            "Dear Nordic RCC team,\n\nI am drawn to this role because good software keeps important services moving.",
+        ] {
+            assert_eq!(generic_opening(letter), None, "{letter}");
+        }
+        assert_eq!(
+            first_sentence("Emne: Job 12\n\nKære Acme,\n\nFørste sætning. Anden."),
+            Some("Første sætning.")
+        );
+        assert_eq!(first_sentence("Dear Acme,\n\n"), None);
+        assert!(WritingPreference::Application.default_text().contains(OPENING_RULE));
     }
 
     #[test]

@@ -11,7 +11,12 @@ use crate::context::Context;
 const CARD_PADDING: f32 = 16.0;
 
 /// The settings pages: label, what it sets, and its screen.
-const PAGES: [(&str, &str, Screen); 7] = [
+const PAGES: [(&str, &str, Screen); 8] = [
+    (
+        "Writing",
+        "Edit document prompts and teach Jobfinder your writing style.",
+        Screen::Writing,
+    ),
     (
         "Language models",
         "The API keys, and what each model is used for.",

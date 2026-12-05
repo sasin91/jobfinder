@@ -33,6 +33,7 @@ mod task_manager;
 mod taxonomy_screen;
 mod updates;
 mod widgets;
+mod writing_screen;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -92,6 +93,8 @@ pub enum Screen {
     JobSearches,
     TaskManager,
     Settings,
+    Writing,
+    WritingWizard,
     Taxonomy,
     Setup,
     JoblogExtension,
@@ -138,6 +141,7 @@ pub struct Shell {
     setup: setup_screen::State,
     extension: extension_screen::State,
     devices: devices_screen::State,
+    writing: writing_screen::State,
     companies: companies_screen::State,
     notifications: notification_drawer::State,
     updates: updates::State,
@@ -174,6 +178,7 @@ pub enum Message {
     Setup(setup_screen::Msg),
     Extension(extension_screen::Msg),
     Devices(devices_screen::Msg),
+    Writing(writing_screen::Msg),
     Companies(companies_screen::Msg),
     Notifications(notification_drawer::Msg),
     Update(updates::Msg),
@@ -236,6 +241,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         setup: setup_screen::State::default(),
         extension: extension_screen::State::default(),
         devices: devices_screen::State::default(),
+        writing: writing_screen::State::default(),
         companies: companies_screen::State::default(),
         notifications: notification_drawer::State::default(),
         updates: updates::State::default(),
@@ -521,6 +527,9 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         }
         Message::GameDetected(playing) => shell.detected_game = playing,
         Message::Show(screen) => {
+            if matches!(shell.screen, Screen::Writing | Screen::WritingWizard) && screen != shell.screen {
+                shell.writing.hide();
+            }
             shell.screen = screen;
             shell.said = None;
             shell.task_manager.hide();
@@ -552,6 +561,9 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
                 Screen::Companies => {
                     shell.companies.show_list();
                     return Task::done(Message::Companies(companies_screen::Msg::Load));
+                }
+                Screen::Writing | Screen::WritingWizard => {
+                    return Task::done(Message::Writing(writing_screen::Msg::Load));
                 }
                 Screen::Settings => {}
             }
@@ -677,6 +689,9 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         Message::Setup(setup_screen::Msg::ShowLanguageModels) => {
             return Task::done(Message::Show(Screen::LanguageModels));
         }
+        Message::Setup(setup_screen::Msg::ShowWritingWizard) => {
+            return Task::done(Message::Show(Screen::WritingWizard));
+        }
         Message::Setup(setup_screen::Msg::ShowLocalModel) => return Task::done(Message::Show(Screen::LocalModel)),
         Message::Setup(setup_screen::Msg::Finish) => return Task::done(Message::Show(Screen::Match)),
         Message::Setup(setup_screen::Msg::Later) => return Task::done(Message::Show(Screen::Match)),
@@ -687,6 +702,16 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
             return setup_screen::update(&mut shell.setup, msg, &runner).map(Message::Setup);
         }
         Message::Extension(msg) => return extension_screen::update(&mut shell.extension, msg).map(Message::Extension),
+        Message::Writing(writing_screen::Msg::OpenWizard) => return Task::done(Message::Show(Screen::WritingWizard)),
+        Message::Writing(writing_screen::Msg::CloseWizard) => return Task::done(Message::Back),
+        Message::Writing(msg)
+            if matches!(shell.screen, Screen::Writing | Screen::WritingWizard)
+                || matches!(msg, writing_screen::Msg::Saved(..)) =>
+        {
+            let runner = shell.runner();
+            return writing_screen::update(&mut shell.writing, msg, &runner).map(Message::Writing);
+        }
+        Message::Writing(_) => {}
         Message::Devices(msg) => {
             let runner = shell.runner();
             return devices_screen::update(&mut shell.devices, msg, &runner).map(Message::Devices);
@@ -796,6 +821,8 @@ fn view(shell: &Shell) -> Element<'_, Message> {
         Screen::LocalModel => local_model::view(&shell.setup.models).map(Message::LocalModel),
         Screen::JobSearches => job_searches::view(&shell.job_searches).map(Message::JobSearches),
         Screen::TaskManager => task_manager::view(&shell.task_manager).map(Message::TaskManager),
+        Screen::WritingWizard => writing_screen::wizard(&shell.writing).map(Message::Writing),
+        Screen::Writing => writing_screen::view(&shell.writing).map(Message::Writing),
         Screen::Settings => settings_screen::view(&shell.context, &shell.updates),
         Screen::Taxonomy => taxonomy_screen::view(&shell.taxonomy).map(Message::Taxonomy),
         Screen::Setup => setup_screen::view(&shell.setup).map(Message::Setup),
@@ -1030,7 +1057,7 @@ fn nav_item(label: &'static str, screen: Screen, current: Screen) -> Element<'st
 
 /// The screens without a sidebar entry, opened from Settings, which stays marked for them.
 fn opened_from_settings(screen: Screen) -> bool {
-    matches!(screen, Screen::JoblogExtension | Screen::Devices)
+    matches!(screen, Screen::JoblogExtension | Screen::Devices | Screen::Writing)
 }
 
 /// Why the device server isn't listening, when it couldn't start.
@@ -1167,6 +1194,18 @@ mod tests {
         // Nothing before the first place: it stays.
         let _ = update(&mut shell, Message::Back);
         assert_eq!(place_shown(&shell), Place::Match(matching::Page::Overview));
+    }
+
+    #[test]
+    fn leaving_the_writing_wizard_returns_to_setup_or_writing_settings() {
+        let (mut shell, _runtime) = shell_for_test();
+        for entry in [Screen::Setup, Screen::Writing] {
+            let _ = update(&mut shell, Message::Show(entry));
+            let _ = update(&mut shell, Message::Show(Screen::WritingWizard));
+            assert_eq!(place_shown(&shell), Place::Screen(Screen::WritingWizard));
+            let _ = update(&mut shell, Message::Back);
+            assert_eq!(place_shown(&shell), Place::Screen(entry));
+        }
     }
 
     #[test]
