@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 
 use super::download::Downloads;
 use super::gguf::{self, GgufFile};
-use super::hardware::Inventory;
+use super::hardware::{AvailableMemory, Inventory};
 use super::model_choice::{self, Fit};
 use super::model_gate::{Entry, ModelGate, Ticket};
 use super::models_folder;
@@ -136,6 +136,8 @@ pub struct LlamaServer {
     folder: PathBuf,
     #[cfg(test)]
     find_on_path: fn(&str) -> Option<PathBuf>,
+    #[cfg(test)]
+    available_memory: fn() -> AvailableMemory,
     /// Where the models are (models_folder::read), changed by move_models.
     models_folder: std::sync::RwLock<PathBuf>,
     inventory: std::sync::RwLock<Inventory>,
@@ -158,6 +160,8 @@ impl LlamaServer {
         LlamaServer {
             #[cfg(test)]
             find_on_path: on_path,
+            #[cfg(test)]
+            available_memory: AvailableMemory::detect,
             models_folder: std::sync::RwLock::new(models_folder::read(&folder)),
             folder,
             inventory: std::sync::RwLock::new(inventory),
@@ -322,6 +326,8 @@ impl LlamaServer {
         if let Some(mut previous) = running.take() {
             stop(&mut previous).await;
         }
+        let available = self.read_available_memory().await;
+        let fit = model_choice::verify_available(model, &self.inventory(), fit, available, card)?;
         let started = self.spawn(&server, model, fit).await?;
         let endpoint = started.endpoint.clone();
         *running = Some(started);
@@ -340,6 +346,14 @@ impl LlamaServer {
         let mut stopped = running.take()?;
         stop(&mut stopped).await;
         Some(stopped.endpoint.model)
+    }
+
+    async fn read_available_memory(&self) -> AvailableMemory {
+        #[cfg(test)]
+        let detect = self.available_memory;
+        #[cfg(not(test))]
+        let detect = AvailableMemory::detect;
+        tokio::task::spawn_blocking(detect).await.unwrap_or_default()
     }
 
     /// Starts llama-server with model as the Local AI registry ran it on this card; when that
@@ -752,5 +766,34 @@ mod tests {
         let server = LlamaServer::new(&folder, amd);
         assert_eq!(server.card_usable(), Ok(true));
         assert_eq!(server.overview().card_problem, None);
+    }
+
+    #[tokio::test]
+    async fn start_refuses_to_spawn_when_live_vram_is_too_low() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join(MODELS_FOLDER);
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(dir.path().join(SERVER_FILE), []).unwrap();
+        std::fs::write(dir.path().join("libggml-vulkan.so"), []).unwrap();
+        // Sparse 4.7 GB file so it fits statically on an 8 GB GPU without using disk blocks.
+        let model_file = File::create(models_dir.join("qwen3-8b-q4.gguf")).unwrap();
+        model_file.set_len(47 * GIB / 10).unwrap();
+
+        let amd = Inventory {
+            memory_bytes: 32 * GIB,
+            gpu: Some(crate::llama::hardware::Gpu {
+                name: "AMD Radeon RX 7600".to_string(),
+                vendor: crate::llama::hardware::GpuVendor::Amd,
+                vram_bytes: 8 * GIB,
+            }),
+        };
+        let mut server = LlamaServer::new(dir.path(), amd);
+        server.available_memory = || AvailableMemory {
+            memory_bytes: Some(16 * GIB),
+            vram_bytes: Some(GIB),
+        };
+        let why = server.start("").await.unwrap_err();
+        assert!(why.contains("Not enough free graphics memory"), "{why}");
+        assert_eq!(server.running_model(), None);
     }
 }

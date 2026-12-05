@@ -44,6 +44,26 @@ pub struct Gpu {
     pub vram_bytes: u64,
 }
 
+/// Memory currently free to allocate on this computer, read just before starting a local model.
+/// `None` means the platform or driver didn't report a live figure, so static inventory is used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AvailableMemory {
+    /// Currently available system memory (Linux `MemAvailable`, Windows `ullAvailPhys`).
+    pub memory_bytes: Option<u64>,
+    /// Currently free dedicated VRAM on the biggest graphics card.
+    pub vram_bytes: Option<u64>,
+}
+
+impl AvailableMemory {
+    /// Live free memory on this computer right now.
+    pub fn detect() -> Self {
+        AvailableMemory {
+            memory_bytes: platform::available_memory_bytes(),
+            vram_bytes: platform::available_vram_bytes(),
+        }
+    }
+}
+
 /// The computer's memory and its biggest graphics card, if it has one with memory of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
@@ -91,16 +111,28 @@ mod platform {
     use super::{Gpu, GpuVendor};
 
     pub fn memory_bytes() -> u64 {
+        memory_status().map_or(0, |status| status.ullTotalPhys)
+    }
+
+    pub fn available_memory_bytes() -> Option<u64> {
+        memory_status().map(|status| status.ullAvailPhys)
+    }
+
+    pub fn available_vram_bytes() -> Option<u64> {
+        None
+    }
+
+    fn memory_status() -> Option<MEMORYSTATUSEX> {
         let mut status = MEMORYSTATUSEX {
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
         // SAFETY: status is a MEMORYSTATUSEX with its dwLength set, as the call requires.
         match unsafe { GlobalMemoryStatusEx(&mut status) } {
-            Ok(()) => status.ullTotalPhys,
+            Ok(()) => Some(status),
             Err(e) => {
                 crate::log_line!("llama: this computer's memory couldn't be read: {e}");
-                0
+                None
             }
         }
     }
@@ -154,15 +186,30 @@ mod platform {
 
     /// MemTotal from /proc/meminfo, 0 where there is none.
     pub fn memory_bytes() -> u64 {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|meminfo| {
-                meminfo
-                    .lines()
-                    .find_map(|line| line.strip_prefix("MemTotal:"))
-                    .and_then(|kib| kib.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            })
-            .map_or(0, |kib| kib * KIB)
+        read_meminfo_field("MemTotal:").unwrap_or(0)
+    }
+
+    /// MemAvailable from /proc/meminfo, None where there is none.
+    pub fn available_memory_bytes() -> Option<u64> {
+        read_meminfo_field("MemAvailable:")
+    }
+
+    /// Live free VRAM on the biggest graphics card, None when unavailable (e.g. shared memory).
+    pub fn available_vram_bytes() -> Option<u64> {
+        crate::llama::linux_hardware::available_vram(std::path::Path::new("/sys/class/drm"))
+    }
+
+    fn read_meminfo_field(field: &str) -> Option<u64> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_bytes(&meminfo, field)
+    }
+
+    pub(super) fn parse_meminfo_bytes(meminfo: &str, field: &str) -> Option<u64> {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|kib| kib.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .and_then(|kib| kib.checked_mul(KIB))
     }
 
     /// DRM covers native Linux; nvidia-smi also covers WSL's GPU exposure.
@@ -205,5 +252,23 @@ mod tests {
         assert_eq!(GpuVendor::from_pci_id(0x1002), GpuVendor::Amd);
         assert_eq!(GpuVendor::from_pci_id(0x8086), GpuVendor::Intel);
         assert_eq!(GpuVendor::from_pci_id(0x1414), GpuVendor::Other);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn meminfo_reads_total_and_available_memory() {
+        let sample = "MemTotal:       32768000 kB\nMemFree:         1024000 kB\nMemAvailable:   14680064 kB\n";
+        assert_eq!(
+            platform::parse_meminfo_bytes(sample, "MemTotal:"),
+            Some(32_768_000 * 1024)
+        );
+        assert_eq!(
+            platform::parse_meminfo_bytes(sample, "MemAvailable:"),
+            Some(14_680_064 * 1024)
+        );
+        assert_eq!(platform::parse_meminfo_bytes(sample, "Missing:"), None);
+        // Live reading on Linux should always report available system memory.
+        let live = AvailableMemory::detect();
+        assert!(live.memory_bytes.is_some_and(|bytes| bytes > 0));
     }
 }

@@ -9,14 +9,22 @@
 use std::path::Path;
 
 use super::gguf::GgufFile;
-use super::hardware::{GIB, GpuVendor, Inventory};
+use super::hardware::{AvailableMemory, GIB, GpuVendor, Inventory, gigabytes};
 
 /// Room a model needs beyond its file: the KV cache of CONTEXT_TOKENS and llama.cpp's compute
 /// buffers, as an 8B-class model at f16 takes them.
 pub const CONTEXT_HEADROOM_BYTES: u64 = 2 * GIB;
 
-/// Graphics memory left for Windows' desktop and the browser.
+/// Graphics memory left for Windows' desktop and the browser when weighing total VRAM.
 pub const DESKTOP_VRAM_BYTES: u64 = GIB;
+
+/// Safety cushion left free on top of live reported free VRAM (which already excludes the desktop
+/// and other running apps), so starting llama-server doesn't evict the compositor or a game.
+pub const LIVE_VRAM_RESERVE_BYTES: u64 = GIB / 4;
+
+/// Safety cushion left free on top of live available system RAM, so starting llama-server doesn't
+/// push the system into OOM or heavy swapping.
+pub const LIVE_MEMORY_RESERVE_BYTES: u64 = GIB;
 
 /// The share of the computer's memory a split model may take, in percent.
 pub const MEMORY_SHARE_PERCENT: u64 = 50;
@@ -129,6 +137,10 @@ fn needed(model: &GgufFile) -> u64 {
 pub fn fit(model: &GgufFile, inventory: &Inventory, card_usable: bool) -> Fit {
     let vram = if card_usable { usable_vram(inventory) } else { 0 };
     let memory = usable_memory(inventory);
+    fit_with_budget(model, vram, memory)
+}
+
+fn fit_with_budget(model: &GgufFile, vram: u64, memory: u64) -> Fit {
     let needed = needed(model);
     if vram > 0 && needed <= vram {
         return Fit::Gpu;
@@ -141,6 +153,78 @@ pub fn fit(model: &GgufFile, inventory: &Inventory, card_usable: bool) -> Fit {
         // No layers on the card: it all has to fit in memory alone.
         _ if needed <= memory => Fit::Memory,
         _ => Fit::TooBig,
+    }
+}
+
+/// Checks whether `model` (which fits the computer's total `inventory` as `planned_fit`) has
+/// enough live `available` memory right now to allocate without starving other apps or thrashing
+/// memory. Returns the effective `Fit` to launch with, or an explanation when free memory is too
+/// low.
+pub fn verify_available(
+    model: &GgufFile,
+    inventory: &Inventory,
+    planned_fit: Fit,
+    available: AvailableMemory,
+    card_usable: bool,
+) -> Result<Fit, String> {
+    let required = needed(model);
+    if let Some(avail_mem) = available.memory_bytes
+        && avail_mem < LIVE_MEMORY_RESERVE_BYTES
+    {
+        return Err(format!(
+            "Not enough free system memory to start {} right now (needs {}; {} RAM available). Close other apps and try again.",
+            model.name,
+            gigabytes(required),
+            gigabytes(avail_mem)
+        ));
+    }
+
+    let static_vram = if card_usable { usable_vram(inventory) } else { 0 };
+    let static_memory = usable_memory(inventory);
+
+    let vram = if card_usable {
+        available.vram_bytes.map_or(static_vram, |free| {
+            free.saturating_sub(LIVE_VRAM_RESERVE_BYTES).min(static_vram)
+        })
+    } else {
+        0
+    };
+    let memory = available.memory_bytes.map_or(static_memory, |avail| {
+        avail.saturating_sub(LIVE_MEMORY_RESERVE_BYTES).min(static_memory)
+    });
+
+    let live_fit = fit_with_budget(model, vram, memory);
+    if live_fit == Fit::TooBig {
+        return Err(format!(
+            "Not enough free memory to start {} right now (needs {}; {}). Close other memory-heavy apps and try again.",
+            model.name,
+            gigabytes(required),
+            describe_available(available, card_usable)
+        ));
+    }
+    if matches!(planned_fit, Fit::Gpu | Fit::Split { .. }) && live_fit == Fit::Memory {
+        return Err(format!(
+            "Not enough free graphics memory to start {} right now (needs {}; {}). Wait for other GPU apps to finish and try again.",
+            model.name,
+            gigabytes(required),
+            describe_available(available, card_usable)
+        ));
+    }
+    Ok(live_fit)
+}
+
+fn describe_available(available: AvailableMemory, card_usable: bool) -> String {
+    let mut parts = Vec::new();
+    if card_usable && let Some(vram) = available.vram_bytes {
+        parts.push(format!("{} VRAM", gigabytes(vram)));
+    }
+    if let Some(memory) = available.memory_bytes {
+        parts.push(format!("{} RAM", gigabytes(memory)));
+    }
+    if parts.is_empty() {
+        "free memory unknown".to_string()
+    } else {
+        format!("{} available", parts.join(" and "))
     }
 }
 
@@ -292,5 +376,57 @@ mod tests {
         );
         assert_eq!(card_usable(&computer(16, GpuVendor::Intel, 2), &[]), Ok(false));
         assert_eq!(card_usable(&Inventory::default(), &[CUDA]), Ok(false));
+    }
+
+    #[test]
+    fn verify_available_allows_healthy_headroom_and_blocks_starved_vram_or_ram() {
+        let pc = computer(32, GpuVendor::Amd, 8);
+        let qwen = model("qwen3-8b-q4.gguf", 47, 36);
+        let planned = fit(&qwen, &pc, true);
+        assert_eq!(planned, Fit::Gpu);
+
+        // Typical Linux desktop: 6.7 GB VRAM free and 14 GB RAM available fits cleanly.
+        let desktop = AvailableMemory {
+            memory_bytes: Some(14 * GIB),
+            vram_bytes: Some(67 * GIB / 10),
+        };
+        assert!(matches!(
+            verify_available(&qwen, &pc, planned, desktop, true),
+            Ok(Fit::Gpu | Fit::Split { .. })
+        ));
+
+        // Unknown live readings fall back to the static plan without false rejections.
+        assert_eq!(
+            verify_available(&qwen, &pc, planned, AvailableMemory::default(), true),
+            Ok(Fit::Gpu)
+        );
+
+        // Another GPU app holding 6.5 GB of the 8 GB card leaves too little VRAM for GPU layers.
+        let vram_starved = AvailableMemory {
+            memory_bytes: Some(14 * GIB),
+            vram_bytes: Some(15 * GIB / 10),
+        };
+        let why = verify_available(&qwen, &pc, planned, vram_starved, true).unwrap_err();
+        assert!(why.contains("Not enough free graphics memory"), "{why}");
+        assert!(why.contains("1.5 GB VRAM"), "{why}");
+
+        // Critically low RAM blocks even when VRAM is open.
+        let ram_starved = AvailableMemory {
+            memory_bytes: Some(GIB / 2),
+            vram_bytes: Some(7 * GIB),
+        };
+        let why = verify_available(&qwen, &pc, planned, ram_starved, true).unwrap_err();
+        assert!(why.contains("Not enough free system memory"), "{why}");
+
+        // A CPU-only machine blocks when available RAM can't hold the model.
+        let cpu_only = computer(16, GpuVendor::Intel, 0);
+        let cpu_fit = fit(&qwen, &cpu_only, false);
+        assert_eq!(cpu_fit, Fit::Memory);
+        let low_ram = AvailableMemory {
+            memory_bytes: Some(4 * GIB),
+            vram_bytes: None,
+        };
+        let why = verify_available(&qwen, &cpu_only, cpu_fit, low_ram, false).unwrap_err();
+        assert!(why.contains("Not enough free memory"), "{why}");
     }
 }
