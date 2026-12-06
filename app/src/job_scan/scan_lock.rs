@@ -165,7 +165,7 @@ pub fn forget_requests(context: &Context) {
 /// this scan to stop (running_work); when the pause file shows up or goes away, pauses this scan
 /// or lets it go on. Only a change of the pause file does, so a pause from this program's own
 /// task manager stays.
-pub async fn heed_requests(context: &Context) -> std::convert::Infallible {
+pub async fn heed_requests(context: &Context, scheduled: bool) -> std::convert::Infallible {
     use crate::task_manager::running_work;
     let stop = stop_file(&context.database.path);
     let mut pause_seen = false;
@@ -176,6 +176,9 @@ pub async fn heed_requests(context: &Context) -> std::convert::Infallible {
         {
             let _ = std::fs::remove_file(path);
             crate::log_line!("job_scan: another JobFinder's task manager asked this scan to stop.");
+            running_work::stop_this();
+        }
+        if scheduled && super::scan_status::snoozed(context.db()).await.unwrap_or(false) {
             running_work::stop_this();
         }
         let pause = pause_asked(context);

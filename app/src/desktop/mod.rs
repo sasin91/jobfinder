@@ -987,7 +987,7 @@ fn game_mode_button(manual: bool, detected: bool) -> Element<'static, Message> {
         ),
         (false, false) => (
             "Enable game mode",
-            "Free GPU memory when JobFinder’s local model is idle. Job scans use a saved cloud key or wait until game mode ends.",
+            "Free GPU memory when JobFinder’s local model is idle. Job scans wait unless you choose a standby provider in Language models.",
         ),
     };
     let control = button(text(label).size(style::BODY_SIZE))

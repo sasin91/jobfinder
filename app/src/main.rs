@@ -56,8 +56,11 @@ const GONE_FLAG_WITH_VALUE: &str = "--tailscale-name";
 const USAGE: &str = "usage: jobfinder [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder scan [--database <file>]
        jobfinder cleanup [--database <file>]
+       jobfinder scan-status [--database <file>]
+       jobfinder scan-snooze [--database <file>]
        jobfinder read-pdf   (a PDF on stdin, its text on stdout; the app runs it)
 
+Use scan --scheduled for a timer or scan --manual for an interactive run.
 JobFinder uses one local SQLite database. --database overrides the saved location for this run.";
 
 fn main() -> ExitCode {
@@ -69,6 +72,7 @@ fn main() -> ExitCode {
         }
         Some("scan") => run_scan(&args[1..]),
         Some("cleanup") => run_cleanup(&args[1..]),
+        Some("scan-status" | "scan-snooze") => scan_control(&args[0], &args[1..]),
         #[cfg(windows)]
         Some(jobfinder::app_update::FINISH_UPDATE) => match jobfinder::app_update::finish_windows_update() {
             Ok(()) => ExitCode::SUCCESS,
@@ -202,13 +206,67 @@ fn hide_own_console() {
 #[cfg(not(windows))]
 fn hide_own_console() {}
 
+/// Lightweight widget commands: use the existing database and never initialize model services.
+fn scan_control(command: &str, args: &[String]) -> ExitCode {
+    use jobfinder::job_scan::scan_status;
+    use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+    let Some(path) = database_arg(args) else {
+        return ExitCode::FAILURE;
+    };
+    let Some(rt) = runtime() else { return ExitCode::FAILURE };
+    let update = command == "scan-snooze";
+    let result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async {
+        let options = SqliteConnectOptions::new().filename(&path).read_only(!update);
+        let db = SqlitePool::connect_with(options).await?;
+        if update {
+            scan_status::snooze(&db).await?;
+        }
+        println!("{}", serde_json::to_string(&scan_status::snapshot(&db, &path).await?)?);
+        Ok(())
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Scan status unavailable: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `jobfinder scan`: the job scan (job_scan::scan_service::scan), the same scan as the
 /// dashboard's Scan now. It fails (which Task Scheduler shows as the last run result) when it
 /// couldn't scan at all; a search or post that failed is said and kept with it.
 fn run_scan(args: &[String]) -> ExitCode {
+    let (scheduled, args) = match args.split_first() {
+        Some((flag, rest)) if flag == "--scheduled" => (Some(true), rest),
+        Some((flag, rest)) if flag == "--manual" => (Some(false), rest),
+        _ => (None, args),
+    };
+    // Existing Linux timers used plain `scan`; distinguish their systemd unit from a shell.
+    #[cfg(target_os = "linux")]
+    let scheduled = Some(scheduled.unwrap_or_else(|| {
+        std::fs::read_to_string("/proc/self/cgroup")
+            .is_ok_and(|groups| groups.lines().any(|g| g.ends_with("/jobfinder-scan.service")))
+    }));
     let Some(database) = database_arg(args) else {
         return ExitCode::FAILURE;
     };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    if scheduled == Some(true) && database.is_file() {
+        match runtime.block_on(jobfinder::job_scan::scan_status::snoozed_file(&database)) {
+            Ok(true) => {
+                println!("Scheduled scans are snoozed.");
+                return ExitCode::SUCCESS;
+            }
+            Ok(false) => (),
+            Err(error) => {
+                eprintln!("Could not check scheduled scan snooze: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let moved = from_recruiter::move_data_folder(&database);
     open_log(database.parent().unwrap_or(std::path::Path::new(".")));
     if let Err(why) = said_move(moved) {
@@ -223,9 +281,6 @@ fn run_scan(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-    let Some(runtime) = runtime() else {
-        return ExitCode::FAILURE;
-    };
     let context = match app_context(runtime.handle(), &database, None, None) {
         Ok(context) => context,
         Err(why) => {
@@ -233,7 +288,7 @@ fn run_scan(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let started = runtime.block_on(scheduled_or_by_hand(&context));
+    let started = runtime.block_on(scheduled_or_by_hand(&context, scheduled));
     match runtime.block_on(scan_service::scan(Arc::new(context), started)) {
         Ok(report) => {
             jobfinder::say!("{}", report.summary());
@@ -248,15 +303,23 @@ fn run_scan(args: &[String]) -> ExitCode {
 
 /// Who `jobfinder scan` runs for: the schedule while its task is registered (the task runs it),
 /// so a search scanned by hand since the schedule's last scan waits for its next; else by hand.
-async fn scheduled_or_by_hand(context: &Context) -> scan_service::Started {
+async fn scheduled_or_by_hand(context: &Context, scheduled: Option<bool>) -> scan_service::Started {
+    if scheduled == Some(false) {
+        return scan_service::Started::ByHand;
+    }
     match context.scan_schedule.interval_hours().await {
         Ok(Some(every_hours)) => scan_service::Started::BySchedule { every_hours },
+        Ok(None) if scheduled == Some(true) => scan_service::Started::BySchedule { every_hours: 1 },
         Ok(None) => scan_service::Started::ByHand,
         Err(why) => {
             jobfinder::log_line!(
                 "The job scan's schedule couldn't be read ({why}), so searches scanned within the hour are skipped."
             );
-            scan_service::Started::ByHand
+            if scheduled == Some(true) {
+                scan_service::Started::BySchedule { every_hours: 1 }
+            } else {
+                scan_service::Started::ByHand
+            }
         }
     }
 }
@@ -649,6 +712,7 @@ fn app_context(
         Taxonomy::load()
     });
     let mut context = Context::new(db, Arc::new(taxonomy), KeyVault::of_database(database));
+    context.game_mode.share_manual_mode(database);
     context.database = DatabaseFile {
         path: db::shown_path(database),
         made_now,

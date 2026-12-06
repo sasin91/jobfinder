@@ -42,7 +42,7 @@ const MAX_EXCHANGE_SHOWN: usize = 12_000;
 const STEP_INDENT: f32 = 20.0;
 /// The width of a step's time and of how long it took.
 const STEP_TIME_WIDTH: f32 = 64.0;
-/// The width kept for a step's "Show the conversation", so every step's text lines up.
+/// The width kept for a step's "Show call details", so every step's text lines up.
 const STEP_BUTTON_WIDTH: f32 = 170.0;
 /// A form's text, its "1" for a ticked box.
 const TICKED: &str = "1";
@@ -843,9 +843,9 @@ fn step_row<'a>(state: &'a State, step: &'a TimelineStep) -> Element<'a, Msg> {
     let opened = state.opened.get(&step.id);
     let toggle: Element<'a, Msg> = if step.asked_model {
         let label = if opened.is_some() {
-            "Hide the conversation"
+            "Hide call details"
         } else {
-            "Show the conversation"
+            "Show call details"
         };
         button(text(label).size(style::CAPTION_SIZE))
             .padding([4.0, 10.0])
@@ -860,12 +860,12 @@ fn step_row<'a>(state: &'a State, step: &'a TimelineStep) -> Element<'a, Msg> {
         return line.into();
     };
     let conversation: Element<'a, Msg> = match opened {
-        None => widgets::caption("Reading the conversation…"),
+        None => widgets::caption("Reading call details…"),
         Some(Err(why)) => widgets::message_bar(Health::Attention, why.as_str()),
         Some(Ok(exchange)) => column![
-            widgets::caption("Asked"),
+            widgets::caption("Provider / earlier request"),
             exchange_text(&exchange.asked),
-            widgets::caption("Answered"),
+            widgets::caption("Outcome / earlier response"),
             exchange_text(&exchange.answered),
         ]
         .spacing(4)

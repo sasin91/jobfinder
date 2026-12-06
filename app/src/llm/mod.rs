@@ -146,7 +146,7 @@ impl Llm {
         effort: Effort,
         max_tokens: u32,
     ) -> Result<Value, LlmException> {
-        let call = transcript::call(system, user);
+        let call = self.record_call().await;
         let asking = async {
             match &self.adapter {
                 Adapter::Openai(openai) => openai.structured(system, user, schema, effort, max_tokens).await,
@@ -154,7 +154,7 @@ impl Llm {
             }
         };
         let answer = self.listed(asking).await;
-        call.answered(|| answer_text(answer.as_ref()));
+        call.finished(answer.is_ok());
         answer
     }
 
@@ -170,7 +170,7 @@ impl Llm {
         country: &str,
         effort: Effort,
     ) -> Result<WebSearchAnswer, LlmException> {
-        let call = transcript::call(system, user);
+        let call = self.record_call().await;
         let asking = async {
             match &self.adapter {
                 Adapter::Openai(openai) => openai.web_search(system, user, schema, domains, country, effort).await,
@@ -180,8 +180,28 @@ impl Llm {
             }
         };
         let answer = self.listed(asking).await;
-        call.answered(|| answer_text(answer.as_ref().map(|found| &found.answer)));
+        call.finished(answer.is_ok());
         answer
+    }
+
+    async fn record_call(&self) -> transcript::Call {
+        let provider = match &self.adapter {
+            Adapter::Anthropic(_) => "Anthropic",
+            Adapter::Openai(adapter) if adapter.name == "OpenAI" => "OpenAI",
+            Adapter::Openai(_) if self.server_in_use.is_some() => "JobFinder local model",
+            Adapter::Openai(_) => "OpenAI-compatible server",
+        };
+        if let Some(db) = crate::task_scope::read(|s| s.scan.clone()).flatten() {
+            if let Err(e) = sqlx::query("UPDATE scan_preferences SET last_provider=? WHERE id=1")
+                .bind(provider)
+                .execute(&db)
+                .await
+            {
+                crate::log_line!("job_scan: could not record provider: {e}");
+            }
+            crate::log_line!("job_scan: model call using {provider}");
+        }
+        transcript::call(provider)
     }
 
     /// A call, listed in the task manager while it waits for its answer; stopped there, it fails
@@ -198,14 +218,6 @@ impl Llm {
             Adapter::Openai(openai) => &openai.model,
             Adapter::Anthropic(anthropic) => &anthropic.model,
         }
-    }
-}
-
-/// An answer as the transcript keeps it: its JSON, pretty, or the error.
-fn answer_text(answer: Result<&Value, &LlmException>) -> String {
-    match answer {
-        Ok(json) => serde_json::to_string_pretty(json).unwrap_or_default(),
-        Err(e) => format!("Failed: {}", e.message),
     }
 }
 

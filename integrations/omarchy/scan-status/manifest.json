@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "jobfinder.scan",
+  "name": "JobFinder scan status",
+  "version": "1.0.0",
+  "kinds": ["bar-widget"],
+  "entryPoints": {"barWidget": "ScanWidget.qml"},
+  "barWidget": {"displayName": "JobFinder", "category": "Status", "defaultSection": "tray", "allowMultiple": false}
+}

@@ -1,4 +1,4 @@
-//! What the model was asked and answered while a piece of work ran, for the job scan's timeline
+//! Provider, outcome and elapsed time of model calls for the scan timeline
 //! (job_scan::run_steps): every structured() and web_search() call inside recording() is kept,
 //! with how long it took.
 //!
@@ -18,9 +18,9 @@ use crate::task_scope;
 /// One call to the model: what it was asked and what it answered (or why it failed).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exchange {
-    /// The instructions and the question, as sent.
+    /// Provider label (older database rows can contain prompts).
     pub asked: String,
-    /// The answer as JSON text, or the error.
+    /// Outcome (older database rows can contain responses).
     pub answered: String,
     pub took_ms: i64,
 }
@@ -64,24 +64,24 @@ pub struct Call {
     started: Instant,
 }
 
-/// Starts keeping a call, when this task records: the instructions, then the question.
-pub fn call(system: &str, user: &str) -> Call {
+/// Keep only provider metadata. Model inputs and outputs never enter a new recording.
+pub fn call(provider: &str) -> Call {
     Call {
-        asked: is_recording().then(|| format!("{system}\n\n{user}")),
+        asked: is_recording().then(|| provider.to_owned()),
         started: Instant::now(),
     }
 }
 
 impl Call {
     /// Keeps the call with its answer (JSON or the error).
-    pub fn answered(self, answered: impl FnOnce() -> String) {
+    pub fn finished(self, success: bool) {
         let Some(asked) = self.asked else {
             return;
         };
         let took_ms = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let exchange = Exchange {
             asked,
-            answered: answered(),
+            answered: if success { "Completed" } else { "Failed" }.into(),
             took_ms,
         };
         keep(vec![exchange]);
@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     fn ask(question: &str) {
-        call("system", question).answered(|| format!("answer to {question}"));
+        call(question).finished(true);
     }
 
     #[tokio::test]
@@ -108,8 +108,8 @@ mod tests {
         })
         .await;
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].asked, "system\n\none");
-        assert_eq!(calls[1].answered, "answer to two");
+        assert_eq!(calls[0].asked, "one");
+        assert_eq!(calls[1].answered, "Completed");
         assert!(!is_recording());
     }
 }

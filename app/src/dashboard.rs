@@ -129,7 +129,13 @@ pub async fn dashboard(context: &Context) -> Result<Dashboard, String> {
     ];
     let attention = rows.iter().filter(|row| row.health == Health::Attention).count();
     Ok(Dashboard {
-        privacy: privacy_row(&saved),
+        privacy: privacy_row(
+            &saved,
+            crate::game_mode::stand_in::selected(context.db())
+                .await
+                .map_err(database)?
+                .is_some(),
+        ),
         setup_complete: setup_checks.iter().filter(|ready| **ready).count(),
         setup_total: setup_checks.len(),
         setup_finished: progress.completed,
@@ -145,9 +151,9 @@ pub async fn dashboard(context: &Context) -> Result<Dashboard, String> {
 }
 
 /// Shared guidance shown before choosing a provider or importing a CV.
-pub const PRIVACY_GUIDANCE: &str = "Using OpenAI, Anthropic or another hosted provider sends your CV text and relevant profile details to that provider when AI tasks run. For best privacy, use models running on your own computer for every task. Remove saved cloud keys to prevent game mode from using them as a fallback. A remote model server also receives your data.";
+pub const PRIVACY_GUIDANCE: &str = "Using OpenAI, Anthropic or another hosted provider sends your CV text and relevant profile details to that provider when AI tasks run. For best privacy, use models running on your own computer for every task. Language models → Under gaming controls cloud standby. A remote model server also receives your data.";
 
-fn privacy_row(saved: &[crate::account::account_model::Saved]) -> StatusRow {
+fn privacy_row(saved: &[crate::account::account_model::Saved], standby: bool) -> StatusRow {
     use crate::llm::{ANTHROPIC, LLAMA_CPP, LOCAL, OPENAI};
     let active: Vec<_> = saved.iter().filter(|key| key.uses.any()).collect();
     let local = |key: &crate::account::account_model::Saved| {
@@ -169,10 +175,10 @@ fn privacy_row(saved: &[crate::account::account_model::Saved]) -> StatusRow {
             Health::Attention,
             "External AI configured. Your CV text and profile details are sent to the selected provider or remote server when those tasks run.",
         )
-    } else if fallback {
+    } else if standby && fallback {
         (
             Health::Attention,
-            "Local AI with cloud fallback. Game mode can send your CV and profile details to a saved cloud provider. Remove cloud keys for local-only AI.",
+            "Local AI with cloud fallback. Game mode can send your CV and profile details to a saved cloud provider. Choose Wait quietly under gaming for local-only AI.",
         )
     } else {
         (
@@ -437,28 +443,35 @@ mod tests {
                 job_evaluation: true,
             },
         };
-        assert_eq!(privacy_row(&[]).health, Health::Neutral);
-        assert_eq!(privacy_row(&[key.clone()]).health, Health::Ready);
+        assert_eq!(privacy_row(&[], true).health, Health::Neutral);
+        assert_eq!(privacy_row(&[key.clone()], true).health, Health::Ready);
         let mut cloud = key.clone();
         cloud.provider = OPENAI.into();
         cloud.uses = Default::default();
-        assert_eq!(privacy_row(&[key.clone(), cloud.clone()]).health, Health::Attention);
+        assert_eq!(privacy_row(&[key.clone(), cloud.clone()], false).health, Health::Ready);
+        assert_eq!(
+            privacy_row(&[key.clone(), cloud.clone()], true).health,
+            Health::Attention
+        );
         cloud.provider = ANTHROPIC.into();
-        assert_eq!(privacy_row(&[key.clone(), cloud.clone()]).health, Health::Attention);
-        assert_eq!(privacy_row(&[cloud.clone()]).health, Health::Neutral);
+        assert_eq!(
+            privacy_row(&[key.clone(), cloud.clone()], true).health,
+            Health::Attention
+        );
+        assert_eq!(privacy_row(&[cloud.clone()], true).health, Health::Neutral);
         cloud.uses.resume = true;
-        assert_eq!(privacy_row(&[key.clone(), cloud]).health, Health::Attention);
+        assert_eq!(privacy_row(&[key.clone(), cloud], true).health, Health::Attention);
         key.provider = LOCAL.into();
         for endpoint in ["http://localhost:1234", "http://127.0.0.1:11434", "http://[::1]:1234"] {
             key.base_url = endpoint.into();
-            assert_eq!(privacy_row(&[key.clone()]).health, Health::Ready);
+            assert_eq!(privacy_row(&[key.clone()], true).health, Health::Ready);
         }
         for endpoint in ["http://192.168.1.2:1234", "https://127.example.com", "invalid", ""] {
             key.base_url = endpoint.into();
-            assert_eq!(privacy_row(&[key.clone()]).health, Health::Attention);
+            assert_eq!(privacy_row(&[key.clone()], true).health, Health::Attention);
         }
         key.provider = OPENAI.into();
-        assert_eq!(privacy_row(&[key]).health, Health::Attention);
+        assert_eq!(privacy_row(&[key], true).health, Health::Attention);
     }
 
     #[test]

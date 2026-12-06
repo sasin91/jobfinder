@@ -16,7 +16,7 @@ use crate::account::account_service::{self, AccountView, KeyForm, SaveKey};
 use crate::account::saved_key::{KeyChoice, KeyUse, SavedKey};
 use crate::account::task_model_row::TaskModelRow;
 use crate::dashboard::Health;
-use crate::game_mode::stand_in::WhilePlaying;
+use crate::game_mode::stand_in;
 use crate::llm::{LLAMA_CPP, LOCAL};
 
 /// A field's width in the key form.
@@ -88,6 +88,7 @@ pub enum Msg {
     Saved(Result<Arc<SaveKey>, String>),
     /// The key picked for the use at the index (account_model::USES); saved at once.
     PickUse(usize, Choice),
+    Gaming(Choice),
     /// The model file picked for the task row at the index; saved at once.
     PickTaskModel(usize, String),
     /// The model name typed for the task row at the index.
@@ -185,6 +186,13 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         } => {
             state.said = Some((Health::Attention, why));
             state.busy = false;
+        }
+        Msg::Gaming(choice) => {
+            state.busy = true;
+            return runner.run(
+                move |context| async move { stand_in::choose(&context, &choice.value).await },
+                said(true),
+            );
         }
         Msg::PickUse(index, choice) => {
             let Some(slot) = state.uses.get_mut(index) else {
@@ -395,9 +403,7 @@ pub fn view(state: &State) -> Element<'_, Msg> {
     if !view.key_uses.is_empty() {
         screen = screen.push(widgets::section("What the AI runs on", runs_on_card(view, state)));
     }
-    if let Some(while_playing) = &view.while_playing {
-        screen = screen.push(widgets::section("While you play", while_playing_card(while_playing)));
-    }
+    screen = screen.push(widgets::section("Under gaming", while_playing_card(view, state.busy)));
     if view.saved.is_empty() || state.adding_key {
         screen = screen.push(widgets::section("Add a key", key_form(view, state)));
     }
@@ -405,14 +411,39 @@ pub fn view(state: &State) -> Element<'_, Msg> {
 }
 
 /// What happens to the AI's work while a game runs, with the keys saved.
-fn while_playing_card(while_playing: &WhilePlaying) -> Element<'_, Msg> {
-    let what = match &while_playing.cloud_key {
-        Some(cloud_key) => format!(
-            "While a game runs, the model on this computer lets go of the graphics card, and the AI's work (a job scan's posts too) goes to your {cloud_key} key, on its own model. Once the game ends, it runs here again."
-        ),
-        None => "While a game runs, a job scan waits until it ends. With an OpenAI or Claude key, the work would go to that key meanwhile.".to_string(),
+fn while_playing_card(view: &AccountView, busy: bool) -> Element<'_, Msg> {
+    let wait = Choice {
+        value: String::new(),
+        label: "Wait quietly".into(),
     };
-    widgets::card(container(widgets::caption(what)).padding(CARD_PADDING).into())
+    let mut choices = vec![wait.clone()];
+    choices.extend(
+        view.saved
+            .iter()
+            .filter(|key| !key.unreadable && matches!(key.provider_value.as_str(), "openai" | "anthropic"))
+            .map(|key| Choice {
+                value: key.provider_value.clone(),
+                label: key.provider.clone(),
+            }),
+    );
+    let selected = choices
+        .iter()
+        .find(|choice| Some(&choice.value) == view.while_playing.as_ref())
+        .cloned()
+        .unwrap_or(wait);
+    let unavailable = view.while_playing.is_some() && selected.value.is_empty();
+    let mut body = column![widgets::caption(
+        "While gaming, job and CV input may go to the provider you select here. API usage can cost money."
+    )];
+    if busy {
+        body = body.push(text(selected.label));
+    } else {
+        body = body.push(pick_list(choices, Some(selected), Msg::Gaming));
+    }
+    if unavailable {
+        body = body.push(widgets::caption("Your selected key is unavailable. Work will wait."));
+    }
+    widgets::card(container(body.spacing(GAP)).padding(CARD_PADDING).into())
 }
 
 /// Which model to run the AI on, while no key is saved (model_advice).

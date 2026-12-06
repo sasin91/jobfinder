@@ -30,14 +30,11 @@ use super::job_search_rules;
 use super::run_steps::{self, NewStep};
 use super::scan_lock;
 use super::search_service;
-use crate::account::account_model::{self, APPLICATION, JOB_EVALUATION, RESUME};
+use crate::account::account_model::{APPLICATION, JOB_EVALUATION, RESUME};
 use crate::account::task_model;
 use crate::companies::{company_check, company_model, company_service};
 use crate::context::Context;
-use crate::game_mode::{
-    self,
-    stand_in::{self, StandIn},
-};
+use crate::game_mode::stand_in;
 use crate::job_sites::signed_in::SignedInBrowser;
 use crate::job_sites::{JobSite, ListedPost};
 use crate::llm::transcript::{self, Exchange};
@@ -369,7 +366,9 @@ pub async fn scan(context: Arc<Context>, started: Started) -> Result<ScanReport,
             Err(ServiceError::new(ErrorKind::Failed, STOPPED_SCAN))
         }
     };
-    notifications::tell_all(&context, scan_notices::scan_ended(&scanned)).await;
+    if !matches!(&scanned, Ok(report) if report.stopped.as_deref() == Some("Scheduled scans are snoozed.")) {
+        notifications::tell_all(&context, scan_notices::scan_ended(&scanned)).await;
+    }
     scanned
 }
 
@@ -380,15 +379,37 @@ async fn scan_holding_lock(context: Arc<Context>, started: Started) -> Result<Sc
     };
     // Asked before this scan held the lock: meant for one that ended already.
     scan_lock::forget_requests(&context);
-    tokio::select! {
-        scanned = scan_then_check_open(&context, started) => scanned,
-        never = scan_lock::heed_requests(&context) => match never {},
+    let scheduled = matches!(started, Started::BySchedule { .. });
+    let origin = if scheduled { "scheduled" } else { "manual" };
+    // Serialize admission with the CLI's snooze update. A snooze just after admission
+    // is picked up by the scheduled owner's existing cooperative stop watcher.
+    let admitted = sqlx::query("UPDATE scan_preferences SET origin=?, started_at=unixepoch(), last_provider=NULL WHERE id=1 AND (NOT ? OR snooze_until <= unixepoch())")
+        .bind(origin).bind(scheduled).execute(context.db()).await?.rows_affected();
+    if admitted == 0 {
+        return Ok(ScanReport {
+            stopped: Some("Scheduled scans are snoozed.".into()),
+            ..Default::default()
+        });
     }
+    let result = tokio::select! {
+        scanned = crate::task_scope::with_scan(context.db().clone(), scan_then_check_open(&context, started)) => scanned,
+        never = scan_lock::heed_requests(&context, scheduled) => match never {},
+    };
+    sqlx::query("UPDATE scan_preferences SET origin=NULL, started_at=NULL, last_provider=NULL WHERE id=1")
+        .execute(context.db())
+        .await?;
+    result
 }
 
 /// The scan, then the still-open check of the saved matches (still_open), unless the scan
 /// stopped before it was done. What the check couldn't do is one of the scan's problems.
 async fn scan_then_check_open(context: &Arc<Context>, started: Started) -> Result<ScanReport, ServiceError> {
+    if let Err(why) = wait_for_gaming(context, BUSY_GIVE_UP.min(started.time_limit())).await {
+        return Ok(ScanReport {
+            stopped: Some(why),
+            ..Default::default()
+        });
+    }
     let mut report = Box::pin(scan_searches(context, started)).await?;
     if report.stopped.is_none() && started != Started::Setup {
         match Box::pin(still_open::check(context, still_open::PAUSE_BETWEEN_READS)).await {
@@ -419,11 +440,7 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
     }
     // The model only searches when it searches the web; every post is matched on it too
     // (match_service), which asks for it there.
-    let web = if searches_the_web(&context).await? {
-        Some(llm_key::llm(&context, &task_model::READ_JOB).await?.llm)
-    } else {
-        None
-    };
+    let web = searches_the_web(&context).await?;
     // Read when the first post needs it: a scan that finds nothing to match costs no call for it.
     let mut matching = Matching::new(started);
     let mut report = ScanReport::default();
@@ -457,7 +474,7 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
         let Some(search) = model::find(db, search_id).await? else {
             continue;
         };
-        let found = match search_posts(&context, web.as_ref(), &search, run_id).await {
+        let found = match search_posts(&context, web, &search, run_id).await {
             Ok(found) => found,
             Err(why) => {
                 report.problems.push(format!("{}: {why}", search.name));
@@ -487,8 +504,7 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
 struct Matching {
     cv: Option<ProfileCv>,
     started_one: bool,
-    /// The cloud key stands in for the game under way (said once per game).
-    in_the_cloud: bool,
+
     clock: running_work::Clock,
     time_limit: Duration,
 }
@@ -498,7 +514,7 @@ impl Matching {
         Matching {
             cv: None,
             started_one: false,
-            in_the_cloud: false,
+
             clock: running_work::Clock::start(),
             time_limit: started.time_limit(),
         }
@@ -562,55 +578,12 @@ impl Matching {
         }
         self.started_one = true;
         let give_up_after = BUSY_GIVE_UP.min(self.time_left()?);
-        if !self.goes_on_in_the_cloud(context).await {
-            self.wait_until_game_over(context, give_up_after).await?;
-        }
+        wait_for_gaming(context, give_up_after).await?;
         running_work::until_resumed().await;
         if running_work::stop_asked() {
             return stopped();
         }
         self.time_left().map(|_| ())
-    }
-
-    /// Waits while a game runs, for at most give_up_after; the time the scan is paused doesn't
-    /// count toward it. Err says why the scan stops: asked to stop, or the game went on.
-    async fn wait_until_game_over(&self, context: &Context, give_up_after: Duration) -> Result<(), String> {
-        let waited = running_work::Clock::start();
-        loop {
-            let left = give_up_after.saturating_sub(waited.ran());
-            let over = tokio::select! {
-                over = context.game_mode.wait_until_over(left) => over,
-                () = running_work::until_stop_asked() => return Err(STOPPED_SCAN.to_string()),
-            };
-            match over {
-                Ok(()) => return Ok(()),
-                Err(why) if waited.ran() >= give_up_after => return Err(why),
-                // Paused meanwhile: wait to be resumed, then the rest of the time.
-                Err(_) => running_work::until_resumed().await,
-            }
-        }
-    }
-
-    /// Whether a game runs and the cloud key stands in (stand_in), so the scan
-    /// needn't wait; said once per game. When that can't be told (logged), the scan waits.
-    async fn goes_on_in_the_cloud(&mut self, context: &Context) -> bool {
-        let stand_in = stand_in::now(context).await.unwrap_or_else(|e| {
-            crate::log_line!("job_scan: the cloud key for games couldn't be looked up: {}", e.message);
-            None
-        });
-        let Some(StandIn { key, playing }) = stand_in else {
-            self.in_the_cloud = false;
-            return false;
-        };
-        if !self.in_the_cloud {
-            crate::say!(
-                "job_scan: {}, so the scan goes on with your {} key.",
-                game_mode::capitalized(&playing),
-                account_model::provider_label(&key.provider)
-            );
-        }
-        self.in_the_cloud = true;
-        true
     }
 
     /// The scan's time left, or Err (out_of_time) when there is none.
@@ -620,6 +593,14 @@ impl Matching {
             _ => Err(out_of_time(self.time_limit)),
         }
     }
+}
+
+async fn wait_for_gaming(context: &Context, limit: Duration) -> Result<(), String> {
+    running_work::timeout_unpaused(limit, stand_in::wait(context))
+        .await
+        .map_err(|_| "Gaming continued until the scan time limit.".to_string())?
+        .map(|_| ())
+        .map_err(|e| e.message)
 }
 
 /// What a post whose match ran past POST_TIME_LIMIT says.
@@ -782,7 +763,7 @@ struct Listed {
 /// failed when nothing could be searched.
 async fn search_posts(
     context: &Context,
-    web: Option<&crate::llm::Llm>,
+    web: bool,
     search: &model::JobSearch,
     run_id: i64,
 ) -> Result<SearchFound, String> {
@@ -795,15 +776,15 @@ async fn search_posts(
     if let Err(e) = run_steps::forget_old(db, search.id).await {
         crate::log_line!("job_scan: forgetting search {}'s old steps failed: {e}", search.id);
     }
-    let sources = sources(search, web.is_some());
+    let sources = sources(search, web);
     let now = chrono::Utc::now().timestamp();
     // The followed companies' openings come first, and are all added, each company's as soon as
     // it is checked: they were asked for by name, and their career page isn't asked about again
     // until it changes, so a scan stopped later must not lose them.
     let companies = followed_companies(context, search, run_id, timeline).await?;
     let mut listed = read_sites(context, &sources.read, search, timeline).await;
-    if let (Some(llm), true) = (web, sources.web) {
-        match web_posts(context, llm, search, &[], timeline).await {
+    if web && sources.web {
+        match web_posts(context, search, &[], timeline).await {
             Ok(found) => {
                 listed.posts.extend(found.posts);
                 listed.input_tokens = found.input_tokens;
@@ -1061,7 +1042,6 @@ fn taking_turns(lists: Vec<Vec<ListedPost>>) -> Vec<ListedPost> {
 /// Asks the model, searching the web (on domains, [] for any), for new posts that fit search.
 async fn web_posts(
     context: &Context,
-    llm: &crate::llm::Llm,
     search: &model::JobSearch,
     domains: &[String],
     timeline: Timeline<'_>,
@@ -1072,6 +1052,13 @@ async fn web_posts(
     let (system, user) = scan_prompt(search, domains, &recent);
     let sites: Vec<&str> = domains.iter().map(String::as_str).collect();
     let started = timeline.start(run_steps::WEB);
+    let llm = llm_key::llm(context, &task_model::READ_JOB)
+        .await
+        .map_err(|e| e.message)?
+        .llm;
+    if !matches!(llm.adapter, crate::llm::Adapter::Openai(_)) {
+        return Ok(Listed::default());
+    }
     let (answer, calls) =
         transcript::recording(llm.web_search(&system, &user, &posts_schema(), &sites, SEARCH_COUNTRY, Effort::Low))
             .await;
@@ -1081,7 +1068,7 @@ async fn web_posts(
         crate::log_line!(
             "job_scan: searching the web for search {} failed: {}",
             search.id,
-            e.details()
+            e.message
         );
         format!("Searching the web failed: {}", e.message)
     })?;

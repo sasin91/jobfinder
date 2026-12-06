@@ -130,7 +130,7 @@ pub async fn tell(context: &Context, notice: Notice) {
     if let Err(e) = notification_model::add(context.db(), &notice, now).await {
         crate::log_line!("notifications: \"{}\" couldn't be kept for the bell: {e}", notice.title);
     }
-    if notice.pops_up && context.toasts.raised {
+    if notice.pops_up && context.toasts.raised && !context.game_mode.running() {
         raise(&notice, context.toasts.clicked()).await;
     }
 }

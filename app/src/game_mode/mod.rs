@@ -21,9 +21,8 @@
 //! calling process only.
 //!
 //! The automatic answer is kept for LOOK_AGAIN_AFTER (GameMode, one per Context), so calls of a
-//! scan don't each read the registry, /proc or D-Bus. While a game runs, work that would run on
-//! this computer runs on the user's cloud key (stand_in); without one the job scan waits until
-//! the game ends (wait_until_over). The models let go of the graphics card as soon as no call
+//! scan don't each read the registry, /proc or D-Bus. During gaming, stand_in waits unless
+//! the user has explicitly selected a saved gaming provider. The models let go of the graphics card as soon as no call
 //! needs them (idle).
 
 #[cfg(any(windows, target_os = "linux", test))]
@@ -107,6 +106,8 @@ impl fmt::Display for Playing {
     }
 }
 
+pub const MANUAL_SUFFIX: &str = ".gaming.lock";
+
 /// What one signal says: Some when a game runs, Err when it couldn't be asked.
 type Signal = fn() -> Result<Option<Playing>, String>;
 
@@ -115,6 +116,8 @@ type Signal = fn() -> Result<Option<Playing>, String>;
 pub struct GameMode {
     watch: Mutex<Watch>,
     manual: AtomicBool,
+    manual_file: Option<std::path::PathBuf>,
+    manual_hold: Mutex<Option<std::fs::File>>,
     detected: watch::Sender<Option<Playing>>,
 }
 
@@ -151,11 +154,49 @@ struct Look {
 }
 
 impl GameMode {
+    /// Keep the desktop's manual game mode visible to the headless scan. The OS
+    /// releases the lock if the desktop exits, including after a crash.
+    pub fn share_manual_mode(&mut self, database: &std::path::Path) {
+        let mut path = database.as_os_str().to_owned();
+        path.push(MANUAL_SUFFIX);
+        self.manual_file = Some(path.into());
+    }
+
+    fn another_window_is_playing(&self) -> bool {
+        self.manual_file
+            .as_ref()
+            .and_then(|path| std::fs::File::open(path).ok())
+            .is_some_and(|file| matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
     pub fn manual(&self) -> bool {
         self.manual.load(Ordering::Relaxed)
     }
 
     pub fn set_manual(&self, enabled: bool) {
+        let mut held = self
+            .manual_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if enabled && held.is_none() {
+            if let Some(path) = &self.manual_file {
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path)
+                    .and_then(|file| {
+                        file.try_lock().map_err(std::io::Error::from)?;
+                        Ok(file)
+                    }) {
+                    Ok(file) => *held = Some(file),
+                    Err(e) => crate::log_line!("Manual game mode could not be shared with scheduled scans: {e}"),
+                }
+            }
+        } else if !enabled {
+            *held = None;
+        }
         self.manual.store(enabled, Ordering::Relaxed);
     }
 
@@ -180,7 +221,11 @@ impl GameMode {
     /// LOOK_AGAIN_AFTER. A signal that couldn't be asked is logged and counts as saying nothing.
     pub fn why_running(&self) -> Option<Playing> {
         let detected = self.detect();
-        if self.manual() { Some(Playing::Manual) } else { detected }
+        if self.manual() || self.another_window_is_playing() {
+            Some(Playing::Manual)
+        } else {
+            detected
+        }
     }
 
     fn detect(&self) -> Option<Playing> {
@@ -293,6 +338,23 @@ pub fn capitalized(playing: &Playing) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn manual_gaming_is_visible_to_other_contexts_only_while_held() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("fixture.sqlite");
+        let mut desktop = GameMode::default();
+        let mut scheduled = GameMode::default();
+        desktop.share_manual_mode(&database);
+        scheduled.share_manual_mode(&database);
+        desktop.set_manual(true);
+        assert!(scheduled.another_window_is_playing());
+        desktop.set_manual(false);
+        assert!(!scheduled.another_window_is_playing());
+        desktop.set_manual(true);
+        drop(desktop);
+        assert!(!scheduled.another_window_is_playing());
+    }
 
     #[test]
     fn manual_mode_overrides_detection_until_disabled() {

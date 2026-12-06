@@ -26,7 +26,7 @@ pub struct Openai {
     pub model: String,
     pub base_url: String,
     /// What messages call the provider: OpenAI, or the local model.
-    name: &'static str,
+    pub(super) name: &'static str,
     client: reqwest::Client,
     pub(super) billing: Option<Billing>,
 }

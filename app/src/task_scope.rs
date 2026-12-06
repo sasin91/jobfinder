@@ -24,6 +24,7 @@ pub struct TaskScope {
     pub work: Option<WorkPlace>,
     /// Where this task's model calls are kept, while it records.
     pub recording: Option<Recording>,
+    pub scan: Option<sqlx::SqlitePool>,
 }
 
 /// What f answers about this task's scope; None outside one.
@@ -67,4 +68,17 @@ pub fn with_recording<F: Future>(recording: Recording, work: F) -> impl Future<O
 pub fn carried<F: Future>(work: F) -> impl Future<Output = F::Output> {
     let scope = current();
     SCOPE.scope(scope, Box::pin(work))
+}
+
+/// Marks calls made by the scan, including work spawned with carried().
+pub async fn with_scan<F: Future>(db: sqlx::SqlitePool, work: F) -> F::Output {
+    SCOPE
+        .scope(
+            TaskScope {
+                scan: Some(db),
+                ..current()
+            },
+            Box::pin(work),
+        )
+        .await
 }

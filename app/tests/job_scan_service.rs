@@ -148,3 +148,98 @@ async fn dismissing_a_found_post_rejects_its_match_and_rejecting_the_match_dismi
         .unwrap();
     assert_eq!(status().await, "dismissed");
 }
+
+#[tokio::test]
+async fn gaming_waits_for_consent_and_routes_only_to_the_selected_saved_key() {
+    use axum::{Json, Router, routing::post};
+    use jobfinder::account::task_model;
+    use jobfinder::game_mode::stand_in;
+    use jobfinder::llm::{Adapter, Effort};
+    use jobfinder::matches::llm_key;
+    use serde_json::json;
+    use std::time::Duration;
+    let context = context().await;
+    let db = context.db();
+    for provider in ["local", "openai", "anthropic"] {
+        account_model::save(
+            db,
+            &context.key_vault,
+            provider,
+            "fixture",
+            "http://127.0.0.1:9",
+            "synthetic",
+        )
+        .await
+        .unwrap();
+    }
+    account_model::save_uses(
+        db,
+        &account_model::UseChoices {
+            job_evaluation: Some("local".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    context.game_mode.set_manual(true);
+    let judge = || llm_key::llm(&context, &task_model::JUDGE);
+    assert!(tokio::time::timeout(Duration::from_millis(100), judge()).await.is_err());
+    // The actual scheduled scan waits at admission with both dormant keys.
+    let scheduled = || scan_service::scan(context.clone(), scan_service::Started::BySchedule { every_hours: 2 });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), scheduled())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            match_service::extract_job(&context, "Synthetic post")
+        )
+        .await
+        .is_err()
+    );
+    stand_in::choose(&context, "anthropic").await.unwrap();
+    // Consent lets a scheduled scan reach the next prerequisite, without sending a request.
+    assert!(scheduled().await.unwrap_err().message.contains("profile"));
+
+    let mut keyed = judge().await.unwrap();
+    assert_eq!(keyed.written_by, "anthropic/fixture");
+    let Adapter::Anthropic(adapter) = &mut keyed.llm.adapter else {
+        panic!("wrong provider")
+    };
+    // Only the selected adapter is allowed to send, to this loopback mock.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    adapter.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = Router::new().route(
+        "/v1/messages",
+        post(|| async { Json(json!({"content":[{"type":"text", "text":"{\"ok\":true}"}], "stop_reason":"end_turn"})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (answer, calls) = jobfinder::llm::transcript::recording(keyed.llm.structured(
+        "synthetic system",
+        "synthetic CV",
+        &json!({"type":"object"}),
+        Effort::Low,
+        64,
+    ))
+    .await;
+    assert_eq!(answer.unwrap(), json!({"ok":true}));
+    assert_eq!(calls[0].asked, "Anthropic");
+    assert_eq!(calls[0].answered, "Completed");
+    server.abort();
+    context.key_vault.delete(db, "anthropic").await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(100), judge()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), scheduled())
+            .await
+            .is_err()
+    );
+    account_model::delete_key(db, &context.key_vault, "anthropic")
+        .await
+        .unwrap();
+    assert!(stand_in::selected(db).await.unwrap().is_none());
+    assert!(tokio::time::timeout(Duration::from_millis(100), judge()).await.is_err());
+    stand_in::choose(&context, "openai").await.unwrap();
+    assert_eq!(judge().await.unwrap().written_by, "openai/fixture");
+}

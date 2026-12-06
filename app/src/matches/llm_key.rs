@@ -44,7 +44,8 @@ pub async fn llm(context: &Context, task: &Task) -> Result<KeyedLlm, ServiceErro
     let Some(key) = llm_settings(context, use_).await? else {
         return Err(ServiceError::need_key(missing_key_message(context, use_).await?));
     };
-    let key = match stand_in::for_key(context, &key).await? {
+    let standby = stand_in::wait(context).await?;
+    let key = match standby {
         Some(stand_in) => moved_while_gaming(context, task, stand_in).await,
         None => KeyFor {
             model: task_model_of(context, task, &key).await?,
