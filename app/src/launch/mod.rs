@@ -1,8 +1,9 @@
 mod omarchy;
+mod setup;
 mod tasks;
 
 use std::io::{self, IsTerminal, Write, stdout};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use jobfinder::job_scan::scan_status;
+use jobfinder::setup::progress;
 
 const INSTALL_QUESTION: &str = "Add JobFinder scan status to the Omarchy bar?";
 
@@ -47,11 +49,11 @@ pub(super) fn tui(args: &[String]) -> ExitCode {
         eprintln!("JobFinder's TUI needs an interactive terminal.");
         return ExitCode::FAILURE;
     }
-    let mut database_args = Vec::new();
+    let mut database = None;
     let mut port = None;
     for pair in args.chunks(2) {
         match pair {
-            [flag, _] if flag == "--database" && database_args.is_empty() => database_args.extend_from_slice(pair),
+            [flag, file] if flag == "--database" && database.is_none() => database = Some(PathBuf::from(file)),
             [flag, value] if flag == "--port" && port.is_none() => {
                 port = value.parse::<u16>().ok().filter(|port| *port != 0);
                 if port.is_none() {
@@ -65,12 +67,19 @@ pub(super) fn tui(args: &[String]) -> ExitCode {
             }
         }
     }
-    let Some(database) = super::database_arg(&database_args) else {
-        return ExitCode::FAILURE;
+    let use_saved_location = database.is_none();
+    let (database, remember) = match super::launch_database(database, setup::choose_database) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("JobFinder: {error}");
+            return ExitCode::FAILURE;
+        }
     };
     match terminal_app(
         &database,
-        database_args.is_empty(),
+        use_saved_location,
+        remember,
         port.unwrap_or(jobfinder::server::DEFAULT_PORT),
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -81,13 +90,21 @@ pub(super) fn tui(args: &[String]) -> ExitCode {
     }
 }
 
-fn terminal_app(database: &Path, use_saved_location: bool, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+fn terminal_app(
+    database: &Path,
+    use_saved_location: bool,
+    remember: bool,
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
     super::said_move(jobfinder::from_recruiter::move_data_folder(database))?;
     let _held = jobfinder::cleanup::hold(database, jobfinder::cleanup::Hold::Running)
         .map_err(|_| format!("JobFinder's cleanup is running on {}.", database.display()))?;
     let runtime = super::runtime().ok_or("The app's runtime couldn't start.")?;
     let pool = runtime.block_on(jobfinder::db::open(database))?;
     let database = std::fs::canonicalize(database)?;
+    if remember {
+        super::remember_database(&database)?;
+    }
     let database_name = jobfinder::db::shown_path(&database);
     let client = jobfinder::instance::live_task_client()?;
     let mut manual_scan: Option<Child> = None;
@@ -98,6 +115,9 @@ fn terminal_app(database: &Path, use_saved_location: bool, port: u16) -> Result<
     let mut offer = omarchy::available();
     let mut confirm = false;
     let mut message = String::new();
+    if !runtime.block_on(progress::read(&pool))?.completed && setup::run(&runtime, &database)? {
+        message = "Setup complete.".into();
+    }
     let mut screen = Screen::open()?;
     loop {
         if let Some(child) = &mut manual_scan
@@ -194,8 +214,22 @@ fn terminal_app(database: &Path, use_saved_location: bool, port: u16) -> Result<
                 task_offset = 0;
                 message.clear();
             }
-            KeyCode::Char('i') if offer => confirm = true,
             KeyCode::Char('s') => {
+                let (next, answer) = screen.suspend(|| setup::run(&runtime, &database))?;
+                screen = next;
+                message = match answer {
+                    Ok(true) => "Setup complete.".into(),
+                    Ok(false) => "Setup can be resumed later.".into(),
+                    Err(error) => error,
+                };
+            }
+            KeyCode::Char('j') => {
+                let (next, answer) = screen.suspend(|| runtime.block_on(setup::review_jobs(&pool)))?;
+                screen = next;
+                message = answer.err().unwrap_or_default();
+            }
+            KeyCode::Char('i') if offer => confirm = true,
+            KeyCode::Char('z') => {
                 runtime.block_on(scan_status::snooze(&pool))?;
                 message = "Scheduled scans snoozed for one hour.".into();
             }
@@ -265,6 +299,12 @@ impl Screen {
         Ok(screen)
     }
 
+    fn suspend<T>(self, action: impl FnOnce() -> T) -> io::Result<(Self, T)> {
+        drop(self);
+        let answer = action();
+        Ok((Self::open()?, answer))
+    }
+
     fn draw(
         &mut self,
         snapshot: &scan_status::Snapshot,
@@ -311,7 +351,9 @@ impl Screen {
             }
             queue!(
                 self.0,
-                Print("[s] Snooze scheduled scans for one hour\r\n[t] Task Manager\r\n[d] Open desktop app\r\n")
+                Print(
+                    "[z] Snooze scheduled scans for one hour\r\n[t] Task Manager\r\n[j] Saved matches\r\n[s] Setup\r\n[d] Open desktop app\r\n"
+                )
             )?;
             if offer {
                 queue!(self.0, Print("[i] Install Omarchy scan widget\r\n"))?;

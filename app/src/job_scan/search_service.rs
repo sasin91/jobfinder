@@ -186,6 +186,25 @@ pub struct SearchForm {
 }
 
 impl SearchForm {
+    pub fn site_enabled(&self, domain: &str) -> bool {
+        !self.skipped_sites.lines().any(|saved| same_site(saved, domain))
+    }
+
+    pub fn set_site_enabled(&mut self, domain: &str, enabled: bool) {
+        if self.site_enabled(domain) == enabled {
+            return;
+        }
+        let mut skipped: Vec<_> = self
+            .skipped_sites
+            .lines()
+            .filter(|saved| !same_site(saved, domain))
+            .collect();
+        if !enabled {
+            skipped.push(domain);
+        }
+        self.skipped_sites = skipped.join("\n");
+    }
+
     /// A new search's form.
     pub fn new_search() -> Self {
         SearchForm {
@@ -209,6 +228,10 @@ impl SearchForm {
             active: ticked(search.active),
         }
     }
+}
+
+fn same_site(saved: &str, domain: &str) -> bool {
+    saved == domain || JobSite::of(domain).is_some_and(|site| JobSite::of(saved) == Some(site))
 }
 
 /// What the form says is wrong, or the fields to save.
@@ -318,6 +341,19 @@ pub async fn has_profile(context: &Context) -> Result<bool, ServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_treats_the_two_indeed_domains_as_the_same_site() {
+        let mut form = SearchForm {
+            skipped_sites: "indeed.com\nexample.org".into(),
+            ..SearchForm::new_search()
+        };
+        assert!(!form.site_enabled(JobSite::Indeed.domain()));
+        form.set_site_enabled(JobSite::Indeed.domain(), true);
+        assert_eq!(form.skipped_sites, "example.org");
+        form.set_site_enabled(JobSite::Indeed.domain(), false);
+        assert!(!form.site_enabled("indeed.com"));
+    }
 
     #[test]
     fn the_form_says_whats_wrong_with_it() {

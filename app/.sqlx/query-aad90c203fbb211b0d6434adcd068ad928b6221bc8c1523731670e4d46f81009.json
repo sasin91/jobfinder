@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "-- A batch of a search's found posts, best first: the saved match's highest score, then newest;\n-- posts not matched yet come after the matched ones (score_cursor::NO_SCORE).\n-- ?1 the search, ?2 1 to list the dismissed posts too, ?3 what an unmatched post sorts as,\n-- ?4 ?5 ?6 the score, found_at and id of the post the batch comes after (all NULL for the first),\n-- ?7 how many.\nSELECT\n  p.id AS \"id!\",\n  p.url,\n  p.title,\n  p.company,\n  p.location,\n  p.status,\n  p.error,\n  p.found_at,\n  p.match_id,\n  m.score AS \"score?: f64\",\n  m.tag AS \"tag?\",\n  m.rejected_at,\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = p.match_id AND d.kind = 'application'\n  ) AS \"has_application!: bool\",\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = p.match_id AND d.kind = 'resume'\n  ) AS \"has_resume!: bool\",\n  (\n    SELECT i.text\n    FROM match_items i\n    WHERE i.match_id = m.id AND i.criterion IN ('location', 'language', 'level') AND i.verdict = 'missing'\n    ORDER BY i.sort_order\n    LIMIT 1\n  ) AS \"missed_disqualifier?: String\"\nFROM scanned_job_posts p\nLEFT JOIN matches m ON m.id = p.match_id\nWHERE p.job_search_id = ?1\n  AND (?2 = 1 OR p.status <> 'dismissed')\n  AND (?4 IS NULL OR (COALESCE(m.score, ?3), p.found_at, p.id) < (?4, ?5, ?6))\nORDER BY COALESCE(m.score, ?3) DESC, p.found_at DESC, p.id DESC\nLIMIT ?7\n",
+  "query": "-- A batch of a search's found posts, best first: the saved match's highest score, then newest;\n-- posts not matched yet come after the matched ones (score_cursor::NO_SCORE).\n-- ?1 the search, ?2 1 to list the dismissed posts too, ?3 what an unmatched post sorts as,\n-- ?4 ?5 ?6 the score, found_at and id of the post the batch comes after (all NULL for the first),\n-- ?7 how many.\nSELECT\n  p.id AS \"id!\",\n  p.url,\n  p.title,\n  p.company,\n  p.location,\n  p.status,\n  p.error,\n  p.found_at,\n  p.match_id,\n  m.score AS \"score?: f64\",\n  COALESCE(m.ranking_score, m.score, ?3) AS \"ranking_score!: f64\",\n  m.tag AS \"tag?\",\n  m.rejected_at,\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = p.match_id AND d.kind = 'application'\n  ) AS \"has_application!: bool\",\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = p.match_id AND d.kind = 'resume'\n  ) AS \"has_resume!: bool\",\n  (\n    SELECT i.text\n    FROM match_items i\n    WHERE i.match_id = m.id AND i.criterion IN ('location', 'language', 'level') AND i.verdict = 'missing'\n    ORDER BY i.sort_order\n    LIMIT 1\n  ) AS \"missed_disqualifier?: String\"\nFROM scanned_job_posts p\nLEFT JOIN matches m ON m.id = p.match_id\nWHERE p.job_search_id = ?1\n  AND (?2 = 1 OR p.status <> 'dismissed')\n  AND (?4 IS NULL OR (COALESCE(m.ranking_score, m.score, ?3), p.found_at, p.id) < (?4, ?5, ?6))\nORDER BY COALESCE(m.ranking_score, m.score, ?3) DESC, p.found_at DESC, p.id DESC\nLIMIT ?7\n",
   "describe": {
     "columns": [
       {
@@ -114,8 +114,14 @@
         }
       },
       {
-        "name": "tag?",
+        "name": "ranking_score!: f64",
         "ordinal": 10,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "tag?",
+        "ordinal": 11,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -126,7 +132,7 @@
       },
       {
         "name": "rejected_at",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -137,19 +143,19 @@
       },
       {
         "name": "has_application!: bool",
-        "ordinal": 12,
-        "type_info": "Null",
-        "origin": "Expression"
-      },
-      {
-        "name": "has_resume!: bool",
         "ordinal": 13,
         "type_info": "Null",
         "origin": "Expression"
       },
       {
-        "name": "missed_disqualifier?: String",
+        "name": "has_resume!: bool",
         "ordinal": 14,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "missed_disqualifier?: String",
+        "ordinal": 15,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -173,6 +179,7 @@
       false,
       true,
       false,
+      null,
       false,
       true,
       null,
@@ -180,5 +187,5 @@
       false
     ]
   },
-  "hash": "65d94312dac82d84f9d1e8e3c0f0d7765df748dd037e2a1be31cd1893783f4b8"
+  "hash": "aad90c203fbb211b0d6434adcd068ad928b6221bc8c1523731670e4d46f81009"
 }

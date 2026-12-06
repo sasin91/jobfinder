@@ -453,19 +453,11 @@ fn configured_plan(state: &State) -> Option<&model_plan::Overview> {
         return None;
     }
     let plan = state.view.as_ref()?.as_ref().ok()?.plan.as_ref()?;
-    plan.rows
-        .iter()
-        .all(|r| !r.provider.is_empty() || r.task.use_ == crate::account::account_model::APPLICATION)
-        .then_some(plan)
+    plan.configured().then_some(plan)
 }
 
 pub fn ready(state: &State) -> bool {
-    !working(state)
-        && configured_plan(state).is_some_and(|plan| {
-            plan.rows
-                .iter()
-                .all(|r| r.runtime.is_none() || (r.downloaded && r.runtime_available))
-        })
+    !working(state) && configured_plan(state).is_some_and(model_plan::Overview::ready)
 }
 
 pub fn preparation_status(state: &State) -> Option<(Health, String)> {

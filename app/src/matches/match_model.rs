@@ -13,6 +13,7 @@ use super::apply_instructions::{self, ApplyInstructions};
 use super::document_box::{APPLICATION, CV, RESUME};
 use super::match_score;
 use super::matcher::{Groups, Score, Verdicts};
+use super::ranking_priorities;
 use super::reject_reason::Rejection;
 use super::score_cursor;
 use super::tailored_resume::{ResumeEntry, TailoredResume};
@@ -221,6 +222,8 @@ pub struct ListedMatch {
     pub job_url: Option<String>,
     pub cv_name: String,
     pub score: f64,
+    #[serde(skip)]
+    ranking_score: f64,
     pub points: i64,
     pub max_points: i64,
     pub tag: String,
@@ -256,6 +259,7 @@ struct ListedRow {
     job_url: Option<String>,
     cv_name: String,
     score: f64,
+    ranking_score: f64,
     points: i64,
     max_points: i64,
     tag: String,
@@ -282,6 +286,7 @@ impl From<ListedRow> for ListedMatch {
             job_url: row.job_url,
             cv_name: row.cv_name,
             score: row.score,
+            ranking_score: row.ranking_score,
             points: row.points,
             max_points: row.max_points,
             tag: row.tag,
@@ -322,6 +327,10 @@ pub async fn save(
     let index = match_score::round_to(score.index, SCORE_DECIMALS);
     let feedback_note = score.feedback_note.as_deref();
     let mut tx = crate::db::write_transaction(db).await?;
+    let priorities = ranking_priorities::read(&mut tx).await?;
+    let priority_pattern = ranking_priorities::pattern(&priorities);
+    let ranking_score =
+        ranking_priorities::rank(priority_pattern.as_ref(), index, [&job_title, &company, new.job_text]);
     let id = sqlx::query_file!(
         "queries/match_model/save.sql",
         job_title,
@@ -334,7 +343,8 @@ pub async fn save(
         score.tag,
         now,
         deadline,
-        feedback_note
+        feedback_note,
+        ranking_score
     )
     .execute(&mut *tx)
     .await?
@@ -441,6 +451,52 @@ pub async fn best_first(db: &SqlitePool, limit: usize, after: &str, list: &str) 
     list_matches(db, limit, after, list, SortOrder::Best).await
 }
 
+#[derive(sqlx::FromRow)]
+pub struct ShortlistJob {
+    pub job_title: String,
+    pub company: String,
+    pub score: f64,
+    pub job_url: Option<String>,
+}
+
+/// The widget can read its shortlist before the app has opened and migrated the database.
+pub(crate) async fn shortlist_jobs_read_only(db: &SqlitePool, limit: usize) -> sqlx::Result<Vec<ShortlistJob>> {
+    let has_ranking_score: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info('matches') WHERE name = 'ranking_score')")
+            .fetch_one(db)
+            .await?;
+    if has_ranking_score {
+        return Ok(best_first(db, limit, "", SHORTLIST)
+            .await?
+            .rows
+            .into_iter()
+            .map(|job| ShortlistJob {
+                job_title: job.job_title,
+                company: job.company,
+                score: job.score,
+                job_url: job.job_url,
+            })
+            .collect());
+    }
+
+    // The pre-priorities shortlist from best_first.sql, using the original CV score.
+    sqlx::query_as(
+        "SELECT m.job_title, m.company, m.score, m.job_url
+         FROM matches m
+         LEFT JOIN match_integrations j ON j.match_id = m.id AND j.integration = ?1
+         WHERE m.rejected_at IS NULL AND m.closed_at IS NULL AND m.tag IN ('top', 'good')
+           AND (j.status IS NULL OR j.status NOT IN (SELECT value FROM json_each(?2)))
+           AND j.logged_at IS NULL
+         ORDER BY m.score DESC, m.created_at DESC, m.id DESC
+         LIMIT ?3",
+    )
+    .bind(JOBNET_JOBLOG)
+    .bind(applied_statuses_json())
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await
+}
+
 /// A batch in the selected order. The cursor must come from a batch in that same order.
 pub async fn list_matches(
     db: &SqlitePool,
@@ -468,7 +524,7 @@ pub(super) async fn search_matches(
     if rows.len() > limit {
         rows.truncate(limit);
         let last = rows.last().expect("limit rows");
-        next = Some(score_cursor::after(Some(last.score), last.created_at, last.id));
+        next = Some(score_cursor::after(Some(last.ranking_score), last.created_at, last.id));
     }
     let rejected: Vec<i64> = rows
         .iter()
@@ -1225,6 +1281,92 @@ mod tests {
         let (second, next) = ids(&db, "all", 2, &next.unwrap()).await;
         assert_eq!(second, [3, 5]);
         assert_eq!(ids(&db, "all", 2, &next.unwrap()).await, (vec![6], None));
+    }
+
+    #[tokio::test]
+    async fn priorities_rerank_existing_and_new_jobs_in_both_lists() {
+        let db = db::open_in_memory().await.unwrap();
+        db.execute(sqlx::raw_sql(
+            "INSERT INTO matches (id, job_title, job_text, score, points, max_points, tag, created_at)
+             VALUES (1, 'Developer', 'Experience with PhpStorm', 0.80, 80, 100, 'good', 10),
+                    (2, 'Backend engineer', 'Work with PHP', 0.77, 77, 100, 'good', 20);
+             INSERT INTO job_searches (id, name, keywords, created_at, updated_at)
+             VALUES (1, 'Engineering', 'engineer', 0, 0);
+             INSERT INTO scanned_job_posts (id, job_search_id, url, url_hash, status, match_id, found_at)
+             VALUES (1, 1, 'https://example.com/1', '1', 'matched', 1, 10),
+                    (2, 1, 'https://example.com/2', '2', 'matched', 2, 20),
+                    (3, 1, 'https://example.com/3', '3', 'new', NULL, 30);",
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ids(&db, "all", 10, "").await.0, [1, 2]);
+
+        let mut tx = db::write_transaction(&db).await.unwrap();
+        ranking_priorities::Priorities::checked("php")
+            .unwrap()
+            .save(&mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let first = best_first(&db, 1, "", "all").await.unwrap();
+        assert_eq!((first.rows[0].id, first.rows[0].score), (2, 0.77));
+        assert_eq!(ids(&db, "all", 1, first.next.as_deref().unwrap()).await.0, [1]);
+
+        use crate::job_scan::job_scan_model;
+        let posts = job_scan_model::posts(&db, 1, false, 1, "").await.unwrap();
+        assert_eq!((posts.rows[0].id, posts.rows[0].score), (2, Some(0.77)));
+        let posts = job_scan_model::posts(&db, 1, false, 2, posts.next.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(posts.rows.iter().map(|post| post.id).collect::<Vec<_>>(), [1, 3]);
+
+        let new_id = save(
+            &db,
+            NewMatch {
+                job: &Job {
+                    job_title: "PHP engineer".into(),
+                    ..Job::default()
+                },
+                job_url: "",
+                job_text: "Join our team",
+                cv_name: "CV",
+                cv_text: "My CV",
+            },
+            &Groups::new(),
+            &Verdicts::new(),
+            &Score {
+                rank: 79,
+                total: 100,
+                index: 0.79,
+                tag: "good".into(),
+                parts: Default::default(),
+                feedback_note: None,
+            },
+            30,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&db, "all", 10, "").await.0, [new_id, 2, 1]);
+        let widget = shortlist_jobs_read_only(&db, 2).await.unwrap();
+        assert_eq!(widget.iter().map(|job| job.score).collect::<Vec<_>>(), [0.79, 0.77]);
+        let oldest = list_matches(&db, 10, "", "all", SortOrder::Oldest).await.unwrap();
+        assert_eq!(oldest.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, new_id]);
+
+        let mut tx = db::write_transaction(&db).await.unwrap();
+        ranking_priorities::Priorities::checked("")
+            .unwrap()
+            .save(&mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(ids(&db, "all", 10, "").await.0, [1, new_id, 2]);
+
+        db.execute("ALTER TABLE matches DROP COLUMN ranking_score")
+            .await
+            .unwrap();
+        let widget = shortlist_jobs_read_only(&db, 2).await.unwrap();
+        assert_eq!(widget.iter().map(|job| job.score).collect::<Vec<_>>(), [0.80, 0.79]);
     }
 
     #[tokio::test]

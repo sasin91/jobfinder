@@ -200,7 +200,18 @@ async fn skipped_sites(db: &SqlitePool, id: i64) -> sqlx::Result<Vec<String>> {
 /// lifted. Returns the search's id.
 pub async fn save(db: &SqlitePool, id: i64, fields: &SearchFields, now: i64) -> sqlx::Result<i64> {
     let mut tx = crate::db::write_transaction(db).await?;
-    let default_before = company_model::default_search(&mut tx).await?;
+    let id = save_in(&mut tx, id, fields, now).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub(crate) async fn save_in(
+    tx: &mut sqlx::SqliteConnection,
+    id: i64,
+    fields: &SearchFields,
+    now: i64,
+) -> sqlx::Result<i64> {
+    let default_before = company_model::default_search(tx).await?;
     let (remote_ok, active) = (i64::from(fields.remote_ok), i64::from(fields.active));
     let id = if id == 0 {
         sqlx::query!(
@@ -255,8 +266,7 @@ pub async fn save(db: &SqlitePool, id: i64, fields: &SearchFields, now: i64) -> 
         .execute(&mut *tx)
         .await?;
     }
-    company_model::default_search_changed(&mut tx, default_before).await?;
-    tx.commit().await?;
+    company_model::default_search_changed(tx, default_before).await?;
     Ok(id)
 }
 
@@ -290,7 +300,7 @@ pub async fn posts(
     let dismissed = i64::from(dismissed);
     // One more than the batch, to tell whether another batch follows.
     let fetch = limit as i64 + 1;
-    let mut rows: Vec<FoundPost> = sqlx::query_file!(
+    let mut rows = sqlx::query_file!(
         "queries/job_scan_model/posts.sql",
         search_id,
         dismissed,
@@ -301,31 +311,33 @@ pub async fn posts(
         fetch
     )
     .fetch_all(db)
-    .await?
-    .into_iter()
-    .map(|row| FoundPost {
-        id: row.id,
-        url: row.url,
-        title: row.title,
-        company: row.company,
-        location: row.location,
-        status: row.status,
-        error: row.error,
-        found_at: row.found_at,
-        match_id: row.match_id,
-        score: row.score,
-        tag: row.tag,
-        has_application: row.has_application,
-        has_resume: row.has_resume,
-        missed_disqualifier: row.missed_disqualifier,
-    })
-    .collect();
-    let mut next = None;
-    if rows.len() > limit {
-        rows.truncate(limit);
-        let last = rows.last().expect("limit rows");
-        next = Some(score_cursor::after(last.score, last.found_at, last.id));
-    }
+    .await?;
+    let next = if rows.len() > limit && limit > 0 {
+        let last = &rows[limit - 1];
+        Some(score_cursor::after(Some(last.ranking_score), last.found_at, last.id))
+    } else {
+        None
+    };
+    rows.truncate(limit);
+    let rows = rows
+        .into_iter()
+        .map(|row| FoundPost {
+            id: row.id,
+            url: row.url,
+            title: row.title,
+            company: row.company,
+            location: row.location,
+            status: row.status,
+            error: row.error,
+            found_at: row.found_at,
+            match_id: row.match_id,
+            score: row.score,
+            tag: row.tag,
+            has_application: row.has_application,
+            has_resume: row.has_resume,
+            missed_disqualifier: row.missed_disqualifier,
+        })
+        .collect();
     Ok(PostBatch { rows, next })
 }
 

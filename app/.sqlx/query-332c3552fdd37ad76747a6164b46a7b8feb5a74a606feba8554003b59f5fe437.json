@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE matches SET ranking_score = NULL WHERE ranking_score IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "332c3552fdd37ad76747a6164b46a7b8feb5a74a606feba8554003b59f5fe437"
+}

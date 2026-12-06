@@ -16,6 +16,7 @@ SELECT
     WHERE md.match_id = m.id
   ), '') AS "cv_name!: String",
   m.score,
+  COALESCE(m.ranking_score, m.score) AS "ranking_score!: f64",
   m.points,
   m.max_points,
   m.tag,
@@ -78,10 +79,10 @@ WHERE CASE ?2
   AND (?6 IS NULL OR CASE ?8
     WHEN 1 THEN (m.created_at, m.id) < (?5, ?6)
     WHEN 2 THEN (m.created_at, m.id) > (?5, ?6)
-    ELSE (m.score, m.created_at, m.id) < (?4, ?5, ?6)
+    ELSE (COALESCE(m.ranking_score, m.score), m.created_at, m.id) < (?4, ?5, ?6)
   END)
 ORDER BY
-  CASE WHEN ?8 = 0 THEN m.score END DESC,
+  CASE WHEN ?8 = 0 THEN COALESCE(m.ranking_score, m.score) END DESC,
   CASE WHEN ?8 = 2 THEN m.created_at END ASC,
   CASE WHEN ?8 = 2 THEN m.id END ASC,
   m.created_at DESC,

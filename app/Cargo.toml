@@ -87,6 +87,7 @@ symphonia = { version = "0.5", default-features = false, features = ["aac", "iso
 rfd = "0.17"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 unicode-width = "0.2"
+rpassword = "7"
 
 # The memory and graphics card a llama.cpp model is weighed against (DXGI), the data key's DPAPI
 # wrapping (account::data_key), the job object

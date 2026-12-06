@@ -59,6 +59,20 @@ struct RuntimeModels {
 }
 
 impl Overview {
+    pub fn configured(&self) -> bool {
+        self.rows
+            .iter()
+            .all(|row| !row.provider.is_empty() || row.task.use_ == super::account_model::APPLICATION)
+    }
+
+    pub fn ready(&self) -> bool {
+        self.configured()
+            && self
+                .rows
+                .iter()
+                .all(|row| row.runtime.is_none() || (row.downloaded && row.runtime_available))
+    }
+
     fn local_models(&self) -> BTreeMap<&'static str, RuntimeModels> {
         let mut models: BTreeMap<_, RuntimeModels> = BTreeMap::new();
         for row in &self.rows {

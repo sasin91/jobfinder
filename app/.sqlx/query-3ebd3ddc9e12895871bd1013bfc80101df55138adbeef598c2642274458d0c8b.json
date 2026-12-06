@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "-- The user's newest saved matches not rejected, for the extension's history.\n-- ?1 the integration the Jobnet joblog is kept under, ?2 how many.\n-- Selects what best_first.sql selects, so both read into ListedRow.\nSELECT\n  m.id,\n  m.job_title,\n  m.company,\n  m.job_url,\n  COALESCE((\n    SELECT d.name\n    FROM match_documents md\n    JOIN documents d ON d.id = md.document_id AND d.kind = 'cv'\n    WHERE md.match_id = m.id\n  ), '') AS \"cv_name!: String\",\n  m.score,\n  m.points,\n  m.max_points,\n  m.tag,\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = m.id AND d.kind = 'application'\n  ) AS \"has_application: bool\",\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = m.id AND d.kind = 'resume'\n  ) AS \"has_resume: bool\",\n  m.created_at,\n  (\n    SELECT i.text\n    FROM match_items i\n    WHERE i.match_id = m.id AND i.criterion IN ('location', 'language', 'level') AND i.verdict = 'missing'\n    ORDER BY i.sort_order\n    LIMIT 1\n  ) AS missed_disqualifier,\n  j.status AS \"jobnet_status?\",\n  j.logged_at AS jobnet_logged_at,\n  j.logged_status AS \"jobnet_logged_status?\",\n  j.external_id AS \"jobnet_external_id?\",\n  m.rejected_at,\n  m.deadline,\n  m.closed_at,\n  m.closed_why\nFROM matches m\nLEFT JOIN match_integrations j ON j.match_id = m.id AND j.integration = ?1\nWHERE m.rejected_at IS NULL\nORDER BY m.created_at DESC, m.id DESC\nLIMIT ?2\n",
+  "query": "-- The user's newest saved matches not rejected, for the extension's history.\n-- ?1 the integration the Jobnet joblog is kept under, ?2 how many.\n-- Selects what best_first.sql selects, so both read into ListedRow.\nSELECT\n  m.id,\n  m.job_title,\n  m.company,\n  m.job_url,\n  COALESCE((\n    SELECT d.name\n    FROM match_documents md\n    JOIN documents d ON d.id = md.document_id AND d.kind = 'cv'\n    WHERE md.match_id = m.id\n  ), '') AS \"cv_name!: String\",\n  m.score,\n  m.score AS ranking_score,\n  m.points,\n  m.max_points,\n  m.tag,\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = m.id AND d.kind = 'application'\n  ) AS \"has_application: bool\",\n  EXISTS (\n    SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id\n    WHERE md.match_id = m.id AND d.kind = 'resume'\n  ) AS \"has_resume: bool\",\n  m.created_at,\n  (\n    SELECT i.text\n    FROM match_items i\n    WHERE i.match_id = m.id AND i.criterion IN ('location', 'language', 'level') AND i.verdict = 'missing'\n    ORDER BY i.sort_order\n    LIMIT 1\n  ) AS missed_disqualifier,\n  j.status AS \"jobnet_status?\",\n  j.logged_at AS jobnet_logged_at,\n  j.logged_status AS \"jobnet_logged_status?\",\n  j.external_id AS \"jobnet_external_id?\",\n  m.rejected_at,\n  m.deadline,\n  m.closed_at,\n  m.closed_why\nFROM matches m\nLEFT JOIN match_integrations j ON j.match_id = m.id AND j.integration = ?1\nWHERE m.rejected_at IS NULL\nORDER BY m.created_at DESC, m.id DESC\nLIMIT ?2\n",
   "describe": {
     "columns": [
       {
@@ -65,8 +65,19 @@
         }
       },
       {
-        "name": "points",
+        "name": "ranking_score",
         "ordinal": 6,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "score"
+          }
+        }
+      },
+      {
+        "name": "points",
+        "ordinal": 7,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -77,7 +88,7 @@
       },
       {
         "name": "max_points",
-        "ordinal": 7,
+        "ordinal": 8,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -88,7 +99,7 @@
       },
       {
         "name": "tag",
-        "ordinal": 8,
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -99,19 +110,19 @@
       },
       {
         "name": "has_application: bool",
-        "ordinal": 9,
-        "type_info": "Integer",
-        "origin": "Expression"
-      },
-      {
-        "name": "has_resume: bool",
         "ordinal": 10,
         "type_info": "Integer",
         "origin": "Expression"
       },
       {
-        "name": "created_at",
+        "name": "has_resume: bool",
         "ordinal": 11,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 12,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -122,7 +133,7 @@
       },
       {
         "name": "missed_disqualifier",
-        "ordinal": 12,
+        "ordinal": 13,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -133,7 +144,7 @@
       },
       {
         "name": "jobnet_status?",
-        "ordinal": 13,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -144,7 +155,7 @@
       },
       {
         "name": "jobnet_logged_at",
-        "ordinal": 14,
+        "ordinal": 15,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -155,7 +166,7 @@
       },
       {
         "name": "jobnet_logged_status?",
-        "ordinal": 15,
+        "ordinal": 16,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -166,7 +177,7 @@
       },
       {
         "name": "jobnet_external_id?",
-        "ordinal": 16,
+        "ordinal": 17,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -177,7 +188,7 @@
       },
       {
         "name": "rejected_at",
-        "ordinal": 17,
+        "ordinal": 18,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -188,7 +199,7 @@
       },
       {
         "name": "deadline",
-        "ordinal": 18,
+        "ordinal": 19,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -199,7 +210,7 @@
       },
       {
         "name": "closed_at",
-        "ordinal": 19,
+        "ordinal": 20,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -210,7 +221,7 @@
       },
       {
         "name": "closed_why",
-        "ordinal": 20,
+        "ordinal": 21,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -236,6 +247,7 @@
       false,
       false,
       false,
+      false,
       true,
       true,
       true,
@@ -247,5 +259,5 @@
       false
     ]
   },
-  "hash": "ef1b86775a1b6b60852af5a8781e8600ba836051586ba20e005a9ff0a2d41763"
+  "hash": "3ebd3ddc9e12895871bd1013bfc80101df55138adbeef598c2642274458d0c8b"
 }
