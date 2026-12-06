@@ -105,11 +105,14 @@ pub fn of_kind(rows: Vec<TaskRow>, kind: WorkKind) -> Vec<TaskRow> {
 /// Everything running now, the work first (each piece followed by the pieces under it), then
 /// what is kept loaded.
 pub async fn rows(context: &Context) -> Vec<TaskRow> {
-    let mut rows = Vec::new();
-    if let Some(row) = scan_elsewhere(context).await {
-        rows.push(row);
-    }
-    rows.extend(context.running.rows().into_iter().map(|row| TaskRow {
+    let mut rows: Vec<_> = scan_elsewhere(context).await.into_iter().collect();
+    rows.extend(local_rows(context));
+    rows
+}
+
+/// Tasks owned by this process, including its loaded models.
+pub(crate) fn local_rows(context: &Context) -> Vec<TaskRow> {
+    let mut rows: Vec<_> = context.running.rows().into_iter().map(|row| TaskRow {
         task: Task::Work(row.id),
         depth: row.depth,
         kind: row.kind.label(),
@@ -120,7 +123,7 @@ pub async fn rows(context: &Context) -> Vec<TaskRow> {
         stopping: row.stopping,
         pausable: row.depth == 0 && row.kind.pausable(),
         paused: row.paused,
-    }));
+    }).collect();
     if let Some(server) = context.llama.as_ref().and_then(|llama| llama.running_process()) {
         rows.push(TaskRow {
             task: Task::LocalModelServer,
@@ -232,6 +235,12 @@ pub async fn stop(context: &Context, task: Task) -> Result<String, ServiceError>
 pub async fn pause(context: &Context, task: Task, paused: bool) -> Result<String, ServiceError> {
     let said = match task {
         Task::Work(id) => {
+            let is_scan = context.running.rows().iter().any(|row| row.id == id && row.kind == WorkKind::Scan);
+            if is_scan {
+                scan_lock::ask_to_pause(context, paused).map_err(|error| {
+                    ServiceError::internal("task_manager", format!("The scan couldn't be asked to pause or go on: {error}"))
+                })?;
+            }
             if !context.running.pause(id, paused) {
                 return Err(ServiceError::new(ErrorKind::NotFound, "That finished already."));
             }

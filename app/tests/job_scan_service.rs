@@ -203,8 +203,18 @@ async fn gaming_waits_for_consent_and_routes_only_to_the_selected_saved_key() {
     // Consent lets a scheduled scan reach the next prerequisite, without sending a request.
     assert!(scheduled().await.unwrap_err().message.contains("profile"));
 
-    let mut keyed = judge().await.unwrap();
+    sqlx::query("UPDATE scan_preferences SET activity=json_object('phase', 'matching_post') WHERE id=1")
+        .execute(db).await.unwrap();
+    let mut keyed = jobfinder::task_scope::with_scan(db.clone(), judge()).await.unwrap();
     assert_eq!(keyed.written_by, "anthropic/fixture");
+    let status: String = sqlx::query_scalar("SELECT activity FROM scan_preferences WHERE id=1")
+        .fetch_one(db).await.unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["model"], json!({
+        "provider": "anthropic",
+        "name": "fixture",
+        "reason": "gaming_standby"
+    }));
     let Adapter::Anthropic(adapter) = &mut keyed.llm.adapter else {
         panic!("wrong provider")
     };

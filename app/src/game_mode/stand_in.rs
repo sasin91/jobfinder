@@ -48,18 +48,29 @@ pub async fn now(context: &Context) -> Result<Option<StandIn>, ServiceError> {
 /// Recheck both game detection and the saved preference while waiting. A snooze
 /// or task-manager stop wakes an in-flight scan through the normal stop signal.
 pub async fn wait(context: &Context) -> Result<Option<StandIn>, ServiceError> {
-    loop {
+    let mut reported_wait = false;
+    let result = loop {
         if !context.game_mode.running() {
-            return Ok(None);
+            break Ok(None);
         }
-        if let Some(chosen) = now(context).await? {
-            return Ok(Some(chosen));
+        match now(context).await {
+            Ok(Some(chosen)) => break Ok(Some(chosen)),
+            Err(error) => break Err(error),
+            Ok(None) => {}
+        }
+        if !reported_wait {
+            crate::job_scan::scan_status::waiting(true).await;
+            reported_wait = true;
         }
         tokio::select! {
             () = tokio::time::sleep(std::time::Duration::from_secs(2)) => (),
             () = crate::task_manager::running_work::until_stop_asked() => {
-                return Err(ServiceError::failed("gaming", "Stopped while waiting for gaming to end."));
+                break Err(ServiceError::failed("gaming", "Stopped while waiting for gaming to end."));
             }
         }
+    };
+    if reported_wait {
+        crate::job_scan::scan_status::waiting(false).await;
     }
+    result
 }

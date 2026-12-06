@@ -26,6 +26,9 @@ use crate::job_scan;
 /// The port the app listens on unless told otherwise, fixed so the Jobnet extension can find it.
 pub const DEFAULT_PORT: u16 = 8765;
 
+/// The loopback port of the optional systemd-activated browser service.
+pub const BROWSER_PORT: u16 = 18765;
+
 /// Bytes of JSON around a sent page's HTML (its link, its search, the escaping), at most.
 const SENT_PAGE_JSON_ROOM: usize = 64 * 1024;
 
@@ -36,9 +39,10 @@ const SENT_PAGE_BYTES: usize = job_scan::scan_service::MAX_SENT_HTML + SENT_PAGE
 /// port, and how to bring the window to the front.
 pub struct AppState {
     pub context: Arc<Context>,
-    port: u16,
+    pub(crate) port: u16,
+    extension_only: bool,
     /// Tells the desktop window to come to the front (instance::front), once it is open.
-    pub front: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    pub front: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
 }
 
 impl AppState {
@@ -46,8 +50,13 @@ impl AppState {
         AppState {
             context,
             port,
+            extension_only: false,
             front: None,
         }
+    }
+
+    pub fn browser(context: Arc<Context>) -> Self {
+        Self { extension_only: true, ..Self::new(context, BROWSER_PORT) }
     }
 }
 
@@ -55,12 +64,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(instance::PATH, get(instance::answer))
         .route(instance::FRONT_PATH, post(instance::front))
+        .route(instance::TASKS_PATH, post(instance::tasks))
         .route("/match/history", get(extension_api::history))
         .route("/match/joblog/{id}", get(extension_api::joblog))
         .route("/match/joblog_status", post(extension_api::joblog_status))
         .route("/match/pdf", post(extension_api::pdf))
         .route("/match/application_form", post(extension_api::application_form))
         .route("/match/applied", post(extension_api::applied))
+        .route("/match/reject", post(extension_api::reject))
         .route("/job_scan/search_names", get(extension_api::search_names))
         .route(
             "/job_scan/submit_page",
@@ -97,6 +108,14 @@ fn own_origins(port: u16) -> [String; 2] {
 async fn only_this_app(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     if let Err(why) = allowed(request.method(), request.headers(), state.port) {
         return (StatusCode::FORBIDDEN, why).into_response();
+    }
+    if state.extension_only
+        && (request.headers().get("x-jobfinder-browser").is_none_or(|header| header != "1")
+            || request.headers().get(header::ORIGIN).is_some_and(|origin| {
+                origin != format!("chrome-extension://{}", extension::ID).as_str()
+            }))
+    {
+        return (StatusCode::FORBIDDEN, "This listener serves the JobFinder browser extension.").into_response();
     }
     let running = Arc::clone(&state.context.running);
     running.within(next.run(request)).await

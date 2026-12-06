@@ -81,7 +81,8 @@ pub struct Launch {
     pub runtime: Handle,
     pub show_setup: bool,
     /// A second start on this database (instance::front).
-    pub front: UnboundedReceiver<()>,
+    pub front: UnboundedReceiver<bool>,
+    pub task_manager: bool,
 }
 
 /// The window's screens.
@@ -169,6 +170,7 @@ pub enum Message {
     Said(String),
     /// A second start asked for the window.
     Front,
+    FrontTaskManager,
     LanguageModels(language_models::Msg),
     LocalModel(local_model::Msg),
     JobSearches(job_searches::Msg),
@@ -208,6 +210,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         context,
         runtime,
         show_setup,
+        task_manager,
         front,
     } = launch;
     let reload_ticks = ticks(&runtime, RELOAD_EVERY);
@@ -252,7 +255,9 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
     };
     let tasks = Task::batch([
         Task::done(Message::Reload),
-        Task::run(received(front), |()| Message::Front),
+        Task::run(received(front), |task_manager| {
+            if task_manager { Message::FrontTaskManager } else { Message::Front }
+        }),
         Task::run(received(reload_ticks), |()| Message::Reload),
         check_for_updates,
         Task::run(received(clicks), Message::NotificationClicked),
@@ -271,7 +276,9 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
             }),
             Message::GameDetected,
         ),
-        if show_setup {
+        if task_manager {
+            Task::done(Message::Show(Screen::TaskManager))
+        } else if show_setup {
             Task::done(Message::Setup(setup_screen::Msg::Load))
         } else {
             Task::none()
@@ -737,6 +744,9 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         Message::Said(said) => shell.said = Some(said),
         // Handled before (update), since it goes to a place without noting one.
         Message::Back => {}
+        Message::FrontTaskManager => {
+            return Task::done(Message::Front).chain(Task::done(Message::Show(Screen::TaskManager)));
+        }
         Message::Front => {
             return iced::window::latest().and_then(|window| {
                 // Out of the taskbar first, when it was minimised there.
@@ -1171,6 +1181,7 @@ mod tests {
                 context,
                 runtime: runtime.handle().clone(),
                 show_setup: false,
+                task_manager: false,
                 front,
             },
             std::sync::mpsc::channel().0,

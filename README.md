@@ -44,7 +44,7 @@ The first build downloads ONNX Runtime for Laya (from cdn.pyke.io) and links it 
 
 ### Starting it
 
-    .\target\release\jobfinder.exe
+    .\target\release\jobfinder.exe --desktop
 
 On the first start the app makes an empty database, `%APPDATA%\JobFinder\jobfinder.sqlite`,
 writes the Jobnet extension next to it and opens its window on Setup. After that it opens on the
@@ -233,7 +233,7 @@ It needs [watchexec](https://github.com/watchexec/watchexec) once:
 
 - `cargo dev` is an alias (`app/.cargo/config.toml`) for the small program in `app/xtask/`, the
   usual Rust stand-in for npm or Composer scripts. It runs watchexec, which runs a debug build
-  (`cargo run`).
+  (`cargo run -- --desktop`).
 - A change to `src/`, `queries/`, `migrations/`, `.sqlx/`, `Cargo.toml`, `../assets/`,
   `../extension/` or `../laya-server/src/` restarts it, as soon as it is built.
 - It uses your real database unless you give it another, for example

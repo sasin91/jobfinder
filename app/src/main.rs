@@ -1,4 +1,4 @@
-//! jobfinder: the desktop app's command line.
+//! jobfinder: the terminal and desktop entry points.
 //!
 //!   jobfinder [--port 8765] [--database path\to\jobfinder.sqlite] [--laya path\to\laya]
 //!             [--llama path\to\llama]
@@ -47,19 +47,30 @@ use jobfinder::taxonomy_store;
 use jobfinder::whisper::{self, Whisper};
 use jobfinder::{cleanup, db, desktop, extension};
 
+mod browser_service;
+mod launch;
+
 /// Options of the web pages, which are gone: a shortcut or login task that still gives one starts
 /// the window anyway, and the log says the option is ignored.
 const GONE_FLAGS: [&str; 3] = ["--browser", "--no-browser", "--dev"];
 /// The same, with a value after it.
 const GONE_FLAG_WITH_VALUE: &str = "--tailscale-name";
 
-const USAGE: &str = "usage: jobfinder [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
+const USAGE: &str = "usage: jobfinder [--database <file>]
+       jobfinder tui [--database <file>] [--port <port>]
+       jobfinder --desktop [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder scan [--database <file>]
        jobfinder cleanup [--database <file>]
        jobfinder scan-status [--database <file>]
+       jobfinder scan-pause | scan-resume | scan-stop [--database <file>]
+       jobfinder task-manager [--database <file>] [--port <port>]
+       jobfinder browser-service install [--database <file>]
+       jobfinder live-tasks [--port <port>] [--database <file>]
+       jobfinder widget-shortlist [--database <file>]
        jobfinder scan-snooze [--database <file>]
        jobfinder read-pdf   (a PDF on stdin, its text on stdout; the app runs it)
 
+In an interactive terminal, jobfinder opens the TUI. Use --desktop for the desktop app.
 Use scan --scheduled for a timer or scan --manual for an interactive run.
 JobFinder uses one local SQLite database. --database overrides the saved location for this run.";
 
@@ -71,15 +82,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("scan") => run_scan(&args[1..]),
+        Some("tui") => launch::tui(&args[1..]),
+        Some("--desktop") => run_server(&args[1..], false),
+        Some("task-manager") => run_server(&args[1..], true),
+        Some("live-tasks") => live_tasks(&args[1..]),
+        Some("browser-service") => browser_service::run(&args[1..]),
         Some("cleanup") => run_cleanup(&args[1..]),
-        Some("scan-status" | "scan-snooze") => scan_control(&args[0], &args[1..]),
+        Some("scan-status" | "scan-snooze" | "scan-pause" | "scan-resume" | "scan-stop" | "widget-shortlist") => {
+            scan_control(&args[0], &args[1..])
+        }
         #[cfg(windows)]
         Some(jobfinder::app_update::FINISH_UPDATE) => match jobfinder::app_update::finish_windows_update() {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => update_failed(why),
         },
         Some(jobfinder::pdf_text::child::SUBCOMMAND) => jobfinder::pdf_text::child::run(),
-        _ => run_server(&args),
+        None | Some("--database") if launch::terminal_launch()
+            && (args.is_empty() || args.len() == 2) => launch::tui(&args),
+        _ => run_server(&args, false),
     }
 }
 
@@ -206,6 +226,40 @@ fn hide_own_console() {
 #[cfg(not(windows))]
 fn hide_own_console() {}
 
+/// The desktop's read-only task list for the widget. No desktop on this database yields null.
+fn live_tasks(args: &[String]) -> ExitCode {
+    let (port, args) = match args {
+        [flag, value, rest @ ..] if flag == "--port" => {
+            let Ok(port) = value.parse::<u16>() else {
+                eprintln!("--port needs a number");
+                return ExitCode::FAILURE;
+            };
+            (port, rest)
+        }
+        _ => (server::DEFAULT_PORT, args),
+    };
+    let Some(database) = database_arg(args) else {
+        return ExitCode::FAILURE;
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let tasks = instance::live_task_client().ok().and_then(|client| {
+        runtime.block_on(instance::live_tasks(&client, port, &db::shown_path(&database)))
+    });
+    let answer = tasks.map(|mut tasks| {
+        let total = tasks.len();
+        tasks.truncate(100);
+        for task in &mut tasks {
+            task.kind = task.kind.chars().filter(|ch| !ch.is_control()).take(48).collect();
+            task.what = task.what.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        }
+        serde_json::json!({ "tasks": tasks, "total": total })
+    });
+    println!("{}", serde_json::json!(answer));
+    ExitCode::SUCCESS
+}
+
 /// Lightweight widget commands: use the existing database and never initialize model services.
 fn scan_control(command: &str, args: &[String]) -> ExitCode {
     use jobfinder::job_scan::scan_status;
@@ -214,12 +268,43 @@ fn scan_control(command: &str, args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let Some(rt) = runtime() else { return ExitCode::FAILURE };
-    let update = command == "scan-snooze";
+    let update = !matches!(command, "scan-status" | "widget-shortlist");
     let result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async {
         let options = SqliteConnectOptions::new().filename(&path).read_only(!update);
         let db = SqlitePool::connect_with(options).await?;
-        if update {
-            scan_status::snooze(&db).await?;
+        if command == "widget-shortlist" {
+            let clean = |value: &str| value.chars().filter(|ch| !ch.is_control()).take(160).collect::<String>();
+            let best = jobfinder::dashboard::best_shortlist(&db).await?;
+            let shortlist: Vec<_> = best.rows.into_iter().map(|job| {
+                let url = job.job_url.as_deref().and_then(|url| url::Url::parse(url).ok())
+                    .filter(|url| matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none());
+                serde_json::json!({
+                    "title": clean(&job.job_title),
+                    "company": clean(&job.company),
+                    "score": jobfinder::matches::match_score::percent(job.score),
+                    "url": url.map(|url| url.to_string()),
+                })
+            }).collect();
+            println!("{}", serde_json::to_string(&shortlist)?);
+            return Ok(());
+        }
+        use jobfinder::job_scan::scan_lock;
+        match command {
+            "scan-snooze" => scan_status::snooze(&db).await?,
+            "scan-pause" | "scan-resume" | "scan-stop" => {
+                let mut control = jobfinder::db::write_transaction(&db).await?;
+                let active: bool = sqlx::query_scalar("SELECT origin IS NOT NULL FROM scan_preferences WHERE id=1")
+                    .fetch_one(&mut *control).await?;
+                if !active || !scan_lock::held_file(&path)? {
+                    return Err("The scan has already finished.".into());
+                }
+                match command {
+                    "scan-stop" => scan_lock::request_stop(&path)?,
+                    _ => scan_lock::request_pause(&path, command == "scan-pause")?,
+                }
+                control.commit().await?;
+            }
+            _ => {}
         }
         println!("{}", serde_json::to_string(&scan_status::snapshot(&db, &path).await?)?);
         Ok(())
@@ -463,7 +548,7 @@ async fn former_user_id_in(database: &std::path::Path) -> Option<i64> {
     id
 }
 
-fn run_server(args: &[String]) -> ExitCode {
+fn run_server(args: &[String], task_manager: bool) -> ExitCode {
     let mut port = server::DEFAULT_PORT;
     let mut database = None;
     let mut laya_folder = None;
@@ -538,7 +623,7 @@ fn run_server(args: &[String]) -> ExitCode {
     match runtime.block_on(instance::running_on(port, &db::shown_path(&database))) {
         Running::None => {}
         Running::Same => {
-            if runtime.block_on(instance::bring_to_front(port)) {
+            if runtime.block_on(instance::bring_to_front(port, task_manager)) {
                 jobfinder::say!("JobFinder is already running; its window is brought to the front.");
                 return ExitCode::SUCCESS;
             }
@@ -559,9 +644,10 @@ fn run_server(args: &[String]) -> ExitCode {
             database.display()
         ));
     };
+    launch::offer_widget(&database, port);
     let handle = runtime.handle().clone();
     let startup =
-        runtime.spawn_blocking(move || start_services(handle, port, &database, laya_folder, llama_folder, remember));
+        runtime.spawn_blocking(move || start_services(handle, port, &database, laya_folder, llama_folder, remember, task_manager));
     let (staged, update) = std::sync::mpsc::channel();
     let shown = desktop::run(startup, staged);
     runtime.shutdown_timeout(SHUTDOWN_WAIT);
@@ -600,6 +686,7 @@ fn start_services(
     laya_folder: Option<PathBuf>,
     llama_folder: Option<PathBuf>,
     remember: bool,
+    task_manager: bool,
 ) -> Result<desktop::Launch, String> {
     let mut context = app_context(&runtime, database, laya_folder, llama_folder)?;
     let data_folder = database.parent().unwrap_or(Path::new("."));
@@ -641,6 +728,7 @@ fn start_services(
         context,
         runtime,
         show_setup,
+        task_manager,
         front,
     })
 }

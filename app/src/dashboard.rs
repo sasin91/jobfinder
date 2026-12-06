@@ -223,7 +223,7 @@ pub async fn findings(context: &Context) -> Result<Findings, String> {
             count,
         })
         .collect();
-    let best = match_model::best_first(context.db(), BEST_SHOWN, "", SHORTLIST)
+    let best = best_shortlist(context.db())
         .await
         .map_err(database)?
         .rows
@@ -231,6 +231,11 @@ pub async fn findings(context: &Context) -> Result<Findings, String> {
         .map(SavedMatchRow::from)
         .collect();
     Ok(Findings { counts, best })
+}
+
+/// The same top matches for the desktop dashboard and shell widget.
+pub async fn best_shortlist(db: &sqlx::SqlitePool) -> sqlx::Result<match_model::Batch> {
+    match_model::best_first(db, BEST_SHOWN, "", SHORTLIST).await
 }
 
 /// The match page's link to a list.

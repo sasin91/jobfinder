@@ -188,7 +188,7 @@ fn xml_text(xml: &str) -> String {
 /// text in double quotes for a systemd command line: backslashes and quotes escaped, and %
 /// doubled, so systemd reads none as a specifier; in an argument (not the program, which systemd
 /// never expands variables in) $ is doubled too.
-fn systemd_quote(text: &str, argument: bool) -> String {
+pub fn systemd_quote(text: &str, argument: bool) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
     for c in text.chars() {

@@ -26,6 +26,9 @@
 
 const api = globalThis.browser ?? globalThis.chrome;
 const DEFAULT_BASE = "http://127.0.0.1:8765/";
+const BROWSER_BASE = "http://127.0.0.1:18765/";
+const BROWSER_HEADERS = { "X-JobFinder-Browser": "1" };
+let findingLocalApp;
 // The browser stops an idle service worker after 30 seconds, a wait for
 // JobFinder's answer included, and a model answering a form's questions can
 // take minutes. Each extension call starts that time again, so one is made
@@ -46,12 +49,45 @@ async function base() {
   return base || DEFAULT_BASE;
 }
 
+// Choose a listener with a read-only probe before issuing any form or joblog
+// request. A POST is never retried against a second process.
+async function localBase() {
+  if (!findingLocalApp) {
+    findingLocalApp = (async () => {
+      for (const [url, headers, timeout] of [
+        [DEFAULT_BASE, {}, 600],
+        [BROWSER_BASE, BROWSER_HEADERS, 20000],
+      ]) {
+        try {
+          const response = await fetch(new URL("instance", url), {
+            headers, credentials: "omit", redirect: "error", signal: AbortSignal.timeout(timeout),
+          });
+          if (response.ok && (await response.json()).app === "jobfinder") return url;
+        } catch {
+          // A desktop may be closed. The second probe wakes the systemd socket, if enabled.
+        }
+      }
+      throw new Error("Open JobFinder or enable its on-demand browser service on Linux.");
+    })().finally(() => { findingLocalApp = undefined; });
+  }
+  return findingLocalApp;
+}
+
 async function call(path, options = {}) {
-  const url = new URL(path, await base());
+  const configured = new URL(await base());
+  const address = configured.href === DEFAULT_BASE ? await localBase() : configured;
+  const url = new URL(path, address);
   const desktop = url.hostname === "127.0.0.1";
+  const browserService = url.origin === new URL(BROWSER_BASE).origin;
+  const headers = browserService ? { ...options.headers, ...BROWSER_HEADERS } : options.headers;
   let response;
   try {
-    response = await fetch(url, { credentials: "include", ...options });
+    response = await fetch(url, {
+      credentials: browserService ? "omit" : "include",
+      ...(browserService ? { redirect: "error" } : {}),
+      ...options,
+      headers,
+    });
   } catch {
     throw new Error(desktop ? "Start the JobFinder app on this computer first." : "JobFinder can't be reached.");
   }
@@ -72,11 +108,12 @@ async function call(path, options = {}) {
 async function answer(message) {
   if (message.type === "matches") {
     const path = message.shortlist ? "match/history?shortlist=true" : "match/history";
-    const { matches, not_joblogged, needs_status_update } = await (await call(path)).json();
+    const { matches, not_joblogged, needs_status_update, rejection_reasons } = await (await call(path)).json();
     return {
       matches,
       not_joblogged: not_joblogged ?? [],
       needs_status_update: needs_status_update ?? [],
+      rejection_reasons: rejection_reasons ?? [],
     };
   }
   if (message.type === "logged") {
@@ -108,6 +145,14 @@ async function answer(message) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: Number(message.id) }),
+    });
+    return response.json();
+  }
+  if (message.type === "reject") {
+    const response = await call("match/reject", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: Number(message.id), reason: message.reason, note: message.note }),
     });
     return response.json();
   }

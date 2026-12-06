@@ -377,25 +377,29 @@ async fn scan_holding_lock(context: Arc<Context>, started: Started) -> Result<Sc
         let running = running_scan(&context).await?;
         return Err(ServiceError::new(ErrorKind::TooMany, running_text(running.as_ref())));
     };
-    // Asked before this scan held the lock: meant for one that ended already.
-    scan_lock::forget_requests(&context);
     let scheduled = matches!(started, Started::BySchedule { .. });
     let origin = if scheduled { "scheduled" } else { "manual" };
     // Serialize admission with the CLI's snooze update. A snooze just after admission
     // is picked up by the scheduled owner's existing cooperative stop watcher.
-    let admitted = sqlx::query("UPDATE scan_preferences SET origin=?, started_at=unixepoch(), last_provider=NULL WHERE id=1 AND (NOT ? OR snooze_until <= unixepoch())")
-        .bind(origin).bind(scheduled).execute(context.db()).await?.rows_affected();
+    let mut admission = crate::db::write_transaction(context.db()).await?;
+    // Clear requests for the previous scan before publishing the new one.
+    scan_lock::forget_requests(&context);
+    let admitted = sqlx::query("UPDATE scan_preferences SET origin=?, started_at=unixepoch(), last_provider=NULL, activity=json_object('phase', 'preparing') WHERE id=1 AND (NOT ? OR snooze_until <= unixepoch())")
+        .bind(origin).bind(scheduled).execute(&mut *admission).await?.rows_affected();
+    admission.commit().await?;
     if admitted == 0 {
         return Ok(ScanReport {
             stopped: Some("Scheduled scans are snoozed.".into()),
             ..Default::default()
         });
     }
-    let result = tokio::select! {
-        scanned = crate::task_scope::with_scan(context.db().clone(), scan_then_check_open(&context, started)) => scanned,
-        never = scan_lock::heed_requests(&context, scheduled) => match never {},
-    };
-    sqlx::query("UPDATE scan_preferences SET origin=NULL, started_at=NULL, last_provider=NULL WHERE id=1")
+    let result = crate::task_scope::with_scan(context.db().clone(), async {
+        tokio::select! {
+            scanned = scan_then_check_open(&context, started) => scanned,
+            never = scan_lock::heed_requests(&context, scheduled) => match never {},
+        }
+    }).await;
+    sqlx::query("UPDATE scan_preferences SET origin=NULL, started_at=NULL, last_provider=NULL, activity=NULL WHERE id=1")
         .execute(context.db())
         .await?;
     result
@@ -410,8 +414,13 @@ async fn scan_then_check_open(context: &Arc<Context>, started: Started) -> Resul
             ..Default::default()
         });
     }
+    running_work::until_resumed().await;
+    if running_work::stop_asked() {
+        return Ok(ScanReport { stopped: Some(STOPPED_SCAN.into()), ..Default::default() });
+    }
     let mut report = Box::pin(scan_searches(context, started)).await?;
     if report.stopped.is_none() && started != Started::Setup {
+        super::scan_status::phase("checking_open").await;
         match Box::pin(still_open::check(context, still_open::PAUSE_BETWEEN_READS)).await {
             Ok(checked) => report.still_open = Some(checked),
             Err(e) => report.problems.push(format!(
@@ -454,11 +463,14 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
     if !matching.match_posts(&context, unfinished, &mut report).await {
         return Ok(report);
     }
-    let searches = model::scannable(db).await?;
-    for search_id in searches
-        .into_iter()
-        .take(if started == Started::Setup { 1 } else { usize::MAX })
-    {
+    let mut searches = model::scannable(db).await?;
+    if started == Started::Setup {
+        searches.truncate(1);
+    }
+    let search_count = searches.len();
+    for (index, search_id) in searches.into_iter().enumerate() {
+        super::scan_status::phase("searching").await;
+        super::scan_status::searches(index, search_count).await;
         running_work::until_resumed().await;
         if running_work::stop_asked() {
             report.stopped = Some(STOPPED_SCAN.to_string());
@@ -495,6 +507,9 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
             break;
         }
     }
+    if report.stopped.is_none() {
+        super::scan_status::searches(search_count, search_count).await;
+    }
     Ok(report)
 }
 
@@ -526,6 +541,8 @@ impl Matching {
     async fn match_posts(&mut self, context: &Arc<Context>, post_ids: Vec<i64>, report: &mut ScanReport) -> bool {
         let count = post_ids.len();
         for (index, post_id) in post_ids.into_iter().enumerate() {
+            super::scan_status::phase("preparing_post").await;
+            super::scan_status::posts(index, count).await;
             if let Err(why) = self.make_way(context).await {
                 crate::say!("job_scan: {why}");
                 report.stopped = Some(why);
@@ -554,6 +571,9 @@ impl Matching {
                     report.problems.push(why);
                 }
             }
+        }
+        if count > 0 {
+            super::scan_status::posts(count, count).await;
         }
         true
     }
@@ -645,6 +665,7 @@ async fn profile_cv(context: &Context) -> Result<ProfileCv, ServiceError> {
             "Every post is matched with your profile, and there is none yet. Read your CV in setup first.",
         ));
     };
+    super::scan_status::phase("reading_profile").await;
     let profile = match_service::extract_cv(context, &text).await?;
     Ok(ProfileCv { text, profile })
 }
@@ -781,9 +802,12 @@ async fn search_posts(
     // The followed companies' openings come first, and are all added, each company's as soon as
     // it is checked: they were asked for by name, and their career page isn't asked about again
     // until it changes, so a scan stopped later must not lose them.
+    super::scan_status::phase("checking_companies").await;
     let companies = followed_companies(context, search, run_id, timeline).await?;
+    super::scan_status::phase("reading_sites").await;
     let mut listed = read_sites(context, &sources.read, search, timeline).await;
     if web && sources.web {
+        super::scan_status::phase("searching_web").await;
         match web_posts(context, search, &[], timeline).await {
             Ok(found) => {
                 listed.posts.extend(found.posts);
@@ -793,6 +817,7 @@ async fn search_posts(
             Err(why) => listed.problems.push(why),
         }
     }
+    super::scan_status::phase("saving_posts").await;
     let mut new_posts = companies.new_posts;
     listed
         .posts
@@ -1275,6 +1300,7 @@ async fn match_claimed(
         let now = chrono::Utc::now().timestamp();
         model::set_status(db, post_id, status, &error, match_id, &found, now).await
     };
+    super::scan_status::phase("fetching_post").await;
     let started = timeline.start(run_steps::READ);
     let read = match sent {
         Some(page) => Ok(page),
@@ -1442,6 +1468,10 @@ async fn matched_post(
     cv: &ProfileCv,
     timeline: Timeline<'_>,
 ) -> Result<Matched, ServiceError> {
+    const MISSING_JOB: &str = "The page says the job post could not be found.";
+    if still_open::missing_job_notice(&page.title) || still_open::missing_job_notice(job_text) {
+        return Ok(Matched::NotAJob(MISSING_JOB));
+    }
     if let Some(existing) = match_service::already_matched(context, &cv.text, job_text).await? {
         let started = timeline.start(run_steps::MATCH);
         timeline
@@ -1454,6 +1484,7 @@ async fn matched_post(
             .await;
         return Ok(Matched::Saved(existing, FoundAbout::default()));
     }
+    super::scan_status::phase("reading_post").await;
     let started = timeline.start(run_steps::EXTRACT);
     let (job, calls) = transcript::recording(match_service::extract_job(context, job_text)).await;
     let read_as = job
@@ -1463,6 +1494,9 @@ async fn matched_post(
     let said = read_as.clone().unwrap_or_else(|why| why);
     timeline.keep(started, &said, read_as.is_err(), &calls).await;
     let job = job?;
+    if still_open::missing_job_notice(&job.job_title) {
+        return Ok(Matched::NotAJob(MISSING_JOB));
+    }
     if job.job_title.trim().is_empty() && job.requirements.is_empty() {
         return Ok(Matched::NotAJob(
             "This page has no job post the match could read. It may need JavaScript, or the post is gone.",
@@ -1485,7 +1519,9 @@ async fn matched_post(
         cv_text: cv.text.clone(),
     };
     let started = timeline.start(run_steps::MATCH);
+    super::scan_status::phase("matching_post").await;
     let (scored, calls) = transcript::recording(match_service::ai_match(context, &request)).await;
+    super::scan_status::phase("saving_match").await;
     let said = match &scored {
         Ok(scored) => match_text(scored),
         Err(e) => format!("The match failed: {}", e.message),

@@ -39,6 +39,14 @@ with tempfile.TemporaryDirectory() as folder:
                 process.kill()
             process.communicate()
 
+    def wait_until(predicate):
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            if predicate():
+                return
+            time.sleep(.1)
+        raise AssertionError(status())
+
     def wait_for(origin, process):
         until = time.monotonic() + 20
         while time.monotonic() < until:
@@ -51,7 +59,8 @@ with tempfile.TemporaryDirectory() as folder:
 
     # Normal CLI creates the schema and stops before scanning without a model.
     assert call("scan", "--manual", check=False).returncode != 0
-    assert status() == dict(origin=None, started_at=None, last_provider=None, snoozed_until=None)
+    assert status() == dict(origin=None, started_at=None, last_provider=None, snoozed_until=None,
+                            activity=None, paused=False, stopping=False)
     steam = root / ".steam/registry.vdf"
     steam.parent.mkdir()
     steam.write_text('"RunningAppID" "570"\n')
@@ -59,6 +68,13 @@ with tempfile.TemporaryDirectory() as folder:
         conn.execute("INSERT INTO llm_keys(provider,model,created_at,updated_at) VALUES('openai','fixture',1,1)")
     with running_scan("--scheduled") as scan:
         wait_for("scheduled", scan)
+        wait_until(lambda: status()["activity"]["waiting_for_game"])
+        call("scan-pause")
+        assert status()["paused"]
+        # The scan owner picks up the request and reports it across processes.
+        wait_until(lambda: status()["activity"]["paused"])
+        call("scan-resume")
+        wait_until(lambda: not status()["paused"])
         snoozed = json.loads(call("scan-snooze").stdout)
         assert abs(snoozed["snoozed_until"] - time.time() - 3600) < 5
         scan.communicate(timeout=15)
@@ -73,11 +89,13 @@ with tempfile.TemporaryDirectory() as folder:
         call("scan-snooze")
         time.sleep(2.5)
         assert status()["origin"] == "manual" and scan.poll() is None
+        call("scan-stop")
+        scan.communicate(timeout=15)
+        assert status()["origin"] is None
         manual_game.close()
-        scan.communicate(timeout=30)
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE scan_preferences SET snooze_until=unixepoch()-1")
     assert status()["snoozed_until"] is None
     restarted = call("scan", "--scheduled", check=False)
     assert restarted.returncode != 0 and "snoozed" not in restarted.stdout.lower()
-print("Linux cross-process status, gaming wait, scheduled stop, manual immunity and expiry passed")
+print("Linux cross-process status, gaming wait, pause/resume, scheduled snooze, manual stop and expiry passed")

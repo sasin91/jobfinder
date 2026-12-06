@@ -112,13 +112,35 @@ with the manifest.
 
 ## Fill in an application form
 
+On Linux with a systemd user session, the extension can wake JobFinder's
+local browser service while the desktop window is closed, including when you
+use only the TUI. Open JobFinder once to create the database. Then run
+`jobfinder browser-service install` using the same build to unpack the
+extension and set up socket activation.
+Pass `--database /absolute/path/to/jobfinder.sqlite` if you use a separate
+database, and reload the unpacked extension. The service uses a loopback
+socket and opens no window. The desktop connection is still used when it
+is available at the extension's default address.
+
+To turn off on-demand access, disable and stop `jobfinder-browser.socket`
+and stop `jobfinder-browser.service` in your systemd user session.
+
 On an employer's own application form (Recruitee, Teamtailor, Greenhouse,
-Workday and the like), press the extension's toolbar button. Under "Fill in
-this application form", pick the saved match it is for and press "Fill in".
+Workday and the like), press the extension's toolbar button. Under "Apply
+with a saved match", pick the match and press "Fill in form".
 The extension preselects a match when the page identifies it by its post URL
 or by the job title and company. A box in the page's corner says what
 went in each field and what was left for you; filled fields get a green
 outline, the ones left a yellow one. Click a line to scroll to its field.
+
+For a manual upload, select the match and choose a file under **Application
+files**, then press **Download PDF**. You can save the original CV, a saved
+tailored résumé, a saved cover letter, or the job posting. Downloads also
+work when the current tab has no application form open.
+
+Use **Reject job…** on the selected match to record a reason and remove it
+from the shortlist. The match stays in JobFinder's **Rejected** list, where
+you can restore it later.
 
 It asks JobFinder what goes in each empty field (`match/application_form`,
 app/src/matches/application_form.rs):

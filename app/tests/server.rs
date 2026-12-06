@@ -398,7 +398,69 @@ async fn a_second_start_brings_the_window_to_the_front_or_is_told_there_is_none(
     state.front = Some(window);
     let app = server::router(Arc::new(state));
     assert_eq!(send_to(&app, front()).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(asked.try_recv(), Ok(()));
+    assert_eq!(asked.try_recv(), Ok(false));
+    let task_manager = post_json("/instance/front?task_manager=true", "");
+    assert_eq!(send_to(&app, task_manager).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(asked.try_recv(), Ok(true));
+}
+
+#[tokio::test]
+async fn browser_service_only_accepts_extension_requests() {
+    let context = Context::new(seeded().await, TAXONOMY.clone(), KeyVault::with_key_in_memory());
+    let app = server::router(Arc::new(AppState::browser(Arc::new(context))));
+    let request = |origin: Option<&str>, marker: bool| {
+        let mut builder = Request::get("/instance").header(header::HOST, format!("127.0.0.1:{}", server::BROWSER_PORT));
+        if let Some(origin) = origin {
+            builder = builder.header(header::ORIGIN, origin);
+        }
+        if marker {
+            builder = builder.header("x-jobfinder-browser", "1");
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+    assert_eq!(send_to(&app, request(None, false)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send_to(&app, request(Some("https://example.invalid"), true)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send_to(&app, request(Some(EXTENSION), true)).await.0, StatusCode::OK);
+    assert_eq!(send_to(&app, request(None, true)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn terminal_tasks_are_the_live_work_tree_for_the_same_database() {
+    use jobfinder::task_manager::running_work::{self, WorkKind};
+
+    let mut context = Context::new(seeded().await, TAXONOMY.clone(), KeyVault::with_key_in_memory());
+    context.database.path = "/tmp/jobfinder-task-fixture.sqlite".into();
+    let running = Arc::clone(&context.running);
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (finish, held) = tokio::sync::oneshot::channel();
+    let scan = tokio::spawn(async move {
+        running.run(WorkKind::Scan, "Fixture search", async move {
+            running_work::part(WorkKind::ModelCall, "fixture-model", async move {
+                ready.send(()).unwrap();
+                held.await.unwrap();
+            }).await.unwrap();
+        }).await
+    });
+    started.await.unwrap();
+    let app = server::router(Arc::new(AppState::new(Arc::new(context), PORT)));
+    let request = r#"{"database":"/tmp/jobfinder-task-fixture.sqlite"}"#;
+    let (status, body) = send_to(&app, post_json("/instance/tasks", request)).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows: Vec<jobfinder::instance::LiveTask> = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].depth, rows[0].what.as_str()), (0, "Fixture search"));
+    assert_eq!((rows[1].depth, rows[1].what.as_str()), (1, "fixture-model"));
+    assert_eq!(
+        send_to(&app, post_json("/instance/tasks", r#"{"database":"other"}"#)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_to(&app, extension_json("/instance/tasks", request)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    finish.send(()).unwrap();
+    scan.await.unwrap().unwrap();
+    assert_eq!(send_to(&app, post_json("/instance/tasks", request)).await.1, "[]");
 }
 
 /// A request from the extension: its origin, JSON.
@@ -409,6 +471,33 @@ fn extension_json(path: &str, json: &str) -> Request<Body> {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json.to_string()))
         .unwrap()
+}
+
+#[tokio::test]
+async fn the_extension_can_reject_a_match_and_dismiss_its_scan_post() {
+    let db = seeded().await;
+    db.execute(sqlx::raw_sql(
+        "INSERT INTO job_searches(id,name,keywords,created_at,updated_at) VALUES (30,'Fixture','PHP',0,0);
+         INSERT INTO scanned_job_posts(job_search_id,url,url_hash,found_at,status,match_id)
+         VALUES(30,'https://example.invalid/job','fixture',0,'matched',21);",
+    )).await.unwrap();
+    let context = Context::new(db.clone(), TAXONOMY.clone(), KeyVault::with_key_in_memory());
+    let app = server::router(Arc::new(AppState::new(Arc::new(context), PORT)));
+    let invalid = extension_json("/match/reject", r#"{"id":21,"reason":"other"}"#);
+    assert_eq!(send_to(&app, invalid).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let request = extension_json("/match/reject", r#"{"id":21,"reason":"salary","note":"Fixture note"}"#);
+    assert_eq!(send_to(&app, request).await.0, StatusCode::OK);
+    let (status, body) = send_to(&app, get("/match/history?shortlist=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert!(!body["matches"].as_array().unwrap().iter().any(|row| row["id"] == 21));
+    assert!(body["rejection_reasons"].as_array().unwrap().iter().any(|row| row[0] == "salary"));
+    let post_status: String = sqlx::query_scalar("SELECT status FROM scanned_job_posts WHERE match_id=21")
+        .fetch_one(&db).await.unwrap();
+    assert_eq!(post_status, "dismissed");
+    let note: String = sqlx::query_scalar("SELECT note FROM match_rejections WHERE match_id=21 AND reason='salary'")
+        .fetch_one(&db).await.unwrap();
+    assert_eq!(note, "Fixture note");
 }
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 //! Status shared by the desktop, scheduled process and optional shell widget.
-use super::scan_lock::LOCK_SUFFIX;
-use serde::Serialize;
-use sqlx::SqlitePool;
+use super::scan_lock;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
 use std::path::Path;
 
 #[derive(Serialize)]
@@ -10,6 +11,79 @@ pub struct Snapshot {
     pub started_at: Option<i64>,
     pub last_provider: Option<String>,
     pub snoozed_until: Option<i64>,
+    pub activity: Option<Activity>,
+    pub paused: bool,
+    pub stopping: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Activity {
+    pub phase: String,
+    pub searches: Option<Progress>,
+    pub posts: Option<Progress>,
+    pub model: Option<Model>,
+    #[serde(default)]
+    pub waiting_for_game: bool,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    stopping: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Progress {
+    pub completed: usize,
+    pub total: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Model {
+    pub provider: String,
+    pub name: String,
+    pub reason: String,
+}
+
+/// Publishes only from the lock owner's scan, including its task-local children.
+async fn update(patch: Value) {
+    if let Some(db) = crate::task_scope::read(|scope| scope.scan.clone()).flatten()
+        && let Err(error) = sqlx::query(
+            "UPDATE scan_preferences SET activity=json_patch(activity, ?) WHERE id=1 AND activity IS NOT NULL",
+        )
+        .bind(patch.to_string())
+        .execute(&db)
+        .await
+    {
+        crate::log_line!("job_scan: could not publish activity: {error}");
+    }
+}
+
+pub(crate) async fn phase(phase: &str) {
+    update(json!({"phase": phase, "model": null, "waiting_for_game": false})).await;
+}
+
+pub(crate) async fn searches(completed: usize, total: usize) {
+    update(json!({"searches": Progress { completed, total }, "posts": null})).await;
+}
+
+pub(crate) async fn posts(completed: usize, total: usize) {
+    update(json!({"posts": Progress { completed, total }})).await;
+}
+
+pub(crate) async fn waiting(waiting: bool) {
+    update(json!({"waiting_for_game": waiting})).await;
+}
+
+pub(crate) async fn selected_model(provider: &str, name: &str, reason: &str) {
+    update(json!({"model": Model {
+        provider: provider.into(),
+        name: name.chars().filter(|ch| !ch.is_control()).take(160).collect(),
+        reason: reason.into(),
+    }}))
+    .await;
+}
+
+pub(crate) async fn controls(paused: bool, stopping: bool) {
+    update(json!({"paused": paused, "stopping": stopping})).await;
 }
 
 pub async fn snooze(db: &SqlitePool) -> sqlx::Result<()> {
@@ -37,29 +111,38 @@ pub async fn snoozed_file(path: &Path) -> sqlx::Result<bool> {
 }
 
 pub async fn snapshot(db: &SqlitePool, path: &Path) -> Result<Snapshot, Box<dyn std::error::Error>> {
-    let (mut origin, mut started_at, mut last_provider, snoozed_until) = sqlx::query_as::<_,(Option<String>, Option<i64>, Option<String>, Option<i64>)>(
-        "SELECT origin, started_at, last_provider, CASE WHEN snooze_until > unixepoch() THEN snooze_until END FROM scan_preferences WHERE id=1"
-    ).fetch_one(db).await?;
-    let mut lock = path.as_os_str().to_owned();
-    lock.push(LOCK_SUFFIX);
-    let held = match std::fs::File::open(lock) {
-        Ok(file) => match file.try_lock_shared() {
-            Ok(()) => false,
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
-    if !held {
-        origin = None;
-        started_at = None;
-        last_provider = None;
+    let row = sqlx::query("SELECT *, CASE WHEN snooze_until > unixepoch() THEN snooze_until END AS snoozed_until FROM scan_preferences WHERE id=1")
+        .fetch_one(db)
+        .await?;
+    let snoozed_until = row.try_get("snoozed_until")?;
+    let origin: Option<String> = row.try_get("origin")?;
+    let active = origin.is_some() && scan_lock::held_file(path)?;
+    if !active {
+        return Ok(Snapshot {
+            origin: None,
+            started_at: None,
+            last_provider: None,
+            snoozed_until,
+            activity: None,
+            paused: false,
+            stopping: false,
+        });
     }
+    // Read-only widget commands also work before the desktop runs the activity migration.
+    let activity: Option<Activity> = row
+        .try_get::<Option<String>, _>("activity")
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_str(&value).ok());
     Ok(Snapshot {
         origin,
-        started_at,
-        last_provider,
+        started_at: row.try_get("started_at")?,
+        last_provider: row.try_get("last_provider")?,
         snoozed_until,
+        paused: scan_lock::request_exists(path, scan_lock::PAUSE_SUFFIX)
+            || activity.as_ref().is_some_and(|state| state.paused),
+        stopping: scan_lock::request_exists(path, scan_lock::STOP_SUFFIX)
+            || activity.as_ref().is_some_and(|state| state.stopping),
+        activity,
     })
 }

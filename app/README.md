@@ -37,6 +37,15 @@ fonts); the Jobnet extension lives in `../extension/jobnet-joblog`.
 
     cargo run --release
 
+opens the terminal dashboard from an interactive terminal. Use it to view scan
+status, start a manual scan, snooze scheduled scans, or open the desktop app.
+Press `t` for the live Task Manager and `g` there to open its full desktop view.
+The terminal also shows an active scan when the desktop is closed. For a desktop
+on a custom port, start the terminal with `jobfinder tui --port <port>`.
+On Omarchy, the dashboard offers to install the scan widget.
+
+    cargo run --release -- --desktop
+
 opens the app's window (`src/desktop/`): Match, with the dashboard's status rows and your
 best matches, the Task manager (what JobFinder runs now and for how long: scans, matches, model
 calls, browsers, PDF readers, downloads, llama-server and Laya; right-click a row to pause, resume or stop it;

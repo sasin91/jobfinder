@@ -15,10 +15,16 @@
   fieldset { min-inline-size: 0; margin: 0; border: 0; padding: 0; }
   button { font: inherit; padding: 6px 16px; border-radius: 4px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
   button:disabled { opacity: 0.5; cursor: default; }
-  #said, #filled { margin: 10px 0 0; color: inherit; }
+  #said, #filled, #file-status { margin: 10px 0 0; color: inherit; }
   section + section { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
   #filled { color: var(--muted); }
-  .buttons { display: flex; gap: 8px; }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+  #file-actions, #reject-actions, #reject-form { margin-top: 12px; }
+  #reject-note { box-sizing: border-box; width: 100%; margin-bottom: 10px; font: inherit; }
+  #reject-status:empty { display: none; }
+  #file-actions .buttons { flex-wrap: nowrap; align-items: center; }
+  #file-kind { margin: 0; min-width: 0; }
+  #download { white-space: nowrap; }
   button.second { background: transparent; color: var(--accent); }
   [hidden] { display: none !important; }
 </style>
@@ -35,7 +41,7 @@
   <p id="said" role="status"></p>
 </section>
 <section>
-  <h1>Fill in this application form</h1>
+  <h1>Apply with a saved match</h1>
   <label for="match-search">Search matches</label>
   <input id="match-search" type="search" placeholder="Job title or company" disabled>
   <fieldset id="match-actions" disabled>
@@ -47,11 +53,39 @@
     </div>
     <fieldset id="match-buttons" disabled>
       <div class="buttons">
-        <button id="fill">Fill in</button>
+        <button id="fill" disabled>Fill in form</button>
         <button id="applied" class="second">Mark as applied</button>
       </div>
     </fieldset>
+    <fieldset id="file-actions" disabled>
+      <label for="file-kind">Application files</label>
+      <div class="buttons">
+        <select id="file-kind">
+          <option value="cv">Original CV</option>
+          <option value="resume">Tailored résumé</option>
+          <option value="application">Cover letter</option>
+          <option value="job">Job posting</option>
+        </select>
+        <button id="download" type="button" class="second">Download PDF</button>
+      </div>
+      <p id="file-status" role="status"></p>
+    </fieldset>
+    <fieldset id="reject-actions" disabled hidden>
+      <button id="reject" type="button" class="second">Reject job…</button>
+      <form id="reject-form" hidden>
+        <p id="reject-match"></p>
+        <label for="reject-reason">Reason for rejecting</label>
+        <select id="reject-reason" required><option value="">Choose a reason…</option></select>
+        <label for="reject-note">Note</label>
+        <textarea id="reject-note" maxlength="255" rows="2"></textarea>
+        <div class="buttons">
+          <button id="reject-confirm" type="submit">Reject job</button>
+          <button id="reject-cancel" type="button" class="second">Cancel</button>
+        </div>
+      </form>
+    </fieldset>
   </fieldset>
+  <p id="reject-status" role="status"></p>
   <p id="filled" role="status">Fill in contact details, uploads and answers. Review them before submitting the application.</p>
 </section>
 <script src="popup.js"></script>

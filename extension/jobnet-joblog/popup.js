@@ -27,6 +27,10 @@ const formTarget = document.getElementById("form-target");
 const fill = document.getElementById("fill");
 const filled = document.getElementById("filled");
 const applied = document.getElementById("applied");
+const fileActions = document.getElementById("file-actions");
+const fileKind = document.getElementById("file-kind");
+const download = document.getElementById("download");
+const fileStatus = document.getElementById("file-status");
 // Words a company's name ends with that say nothing about which company it is.
 const LEGAL_FORMS = ["as", "aps", "is", "ps", "ks", "ivs", "amba", "inc", "ltd", "llc", "gmbh", "ab", "oy"];
 // How much each sign that the page belongs to a match counts.
@@ -80,6 +84,7 @@ function place(url) {
 
 // How likely the page is the match's: its post's address, job title, and company.
 function likeness(match, tab) {
+  if (!tab) return 0;
   const page = place(tab.url);
   const post = place(match.job_url ?? "");
   const host = new URL(tab.url).host.toLowerCase();
@@ -95,20 +100,39 @@ function likeness(match, tab) {
 }
 
 async function showMatches(tab) {
-  const { matches, not_joblogged } = await ask({ type: "matches", shortlist: true });
+  const { matches, not_joblogged, rejection_reasons } = await ask({ type: "matches", shortlist: true });
   const seen = new Set();
   const all = [...matches, ...not_joblogged].filter((match) => !seen.has(match.id) && seen.add(match.id));
   if (all.length === 0) throw new Error("No matches available. Check Saved matches in JobFinder.");
   const options = all.map((match) => {
     const label = [match.job_title, match.company].filter(Boolean).join(" · ") || `Match ${match.id}`;
-    return { option: new Option(label, String(match.id)), searchable: label.normalize().toLowerCase(), score: likeness(match, tab) };
+    return { match, option: new Option(label, String(match.id)), searchable: label.normalize().toLowerCase(), score: likeness(match, tab) };
   });
   const bestScore = options.reduce((best, { score }) => Math.max(best, score), 0);
   const likely = options.filter(({ score }) => score === bestScore && score > JOB_IN_TITLE);
   let preferred = likely.length === 1 ? likely[0].option.value : "";
+  const rejection = prepareRejection(rejection_reasons, (id) => {
+    const index = options.findIndex(({ option }) => option.value === String(id));
+    if (index >= 0) options.splice(index, 1);
+    preferred = "";
+    filterMatches();
+  });
+  function showActions() {
+    const selected = options.find(({option}) => option.value === matchList.value)?.match;
+    matchButtons.disabled = !selected || !tab;
+    fileActions.disabled = !selected;
+    rejection.select(!selected);
+    for (const option of fileKind.options) {
+      if (option.value === "resume") option.disabled = selected?.has_resume === false;
+      if (option.value === "application") option.disabled = selected?.has_application === false;
+    }
+    if (fileKind.selectedOptions[0]?.disabled) fileKind.value = "cv";
+  }
+
   matchList.addEventListener("change", () => {
     preferred = matchList.value;
-    matchButtons.disabled = !preferred;
+    fileStatus.textContent = "";
+    showActions();
   });
 
   function filterMatches() {
@@ -117,18 +141,92 @@ async function showMatches(tab) {
     matchActions.disabled = visible.length === 0;
     if (matchActions.disabled) {
       matchList.replaceChildren(new Option("No matches found"));
+      showActions();
       return;
     }
     const placeholder = new Option("Choose a match…", "");
     placeholder.disabled = true;
     matchList.replaceChildren(placeholder, ...visible.map(({ option }) => option));
     matchList.value = visible.some(({ option }) => option.value === preferred) ? preferred : "";
-    matchButtons.disabled = !matchList.value;
+    showActions();
   }
 
   matchSearch.addEventListener("input", filterMatches);
   matchSearch.disabled = false;
   filterMatches();
+}
+
+function prepareRejection(reasons, removed) {
+  const section = document.getElementById("reject-actions");
+  const button = document.getElementById("reject");
+  const form = document.getElementById("reject-form");
+  const reason = document.getElementById("reject-reason");
+  const note = document.getElementById("reject-note");
+  const confirm = document.getElementById("reject-confirm");
+  const cancel = document.getElementById("reject-cancel");
+  const status = document.getElementById("reject-status");
+  section.hidden = !reasons?.length;
+  for (const [value, label] of reasons ?? []) reason.add(new Option(label, value));
+
+  function close() {
+    form.hidden = true;
+    button.hidden = false;
+    form.reset();
+    note.required = false;
+  }
+
+  button.addEventListener("click", () => {
+    if (!matchList.value) return;
+    document.getElementById("reject-match").textContent = matchList.selectedOptions[0].textContent;
+    status.textContent = "";
+    form.hidden = false;
+    button.hidden = true;
+    reason.focus();
+  });
+  reason.addEventListener("change", () => { note.required = reason.value === "other"; });
+  cancel.addEventListener("click", () => { close(); button.focus(); });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const id = Number(matchList.value);
+    if (!Number.isSafeInteger(id) || id <= 0 || !form.reportValidity()) return;
+    confirm.disabled = cancel.disabled = matchList.disabled = matchSearch.disabled = true;
+    try {
+      const result = await ask({ type: "reject", id, reason: reason.value, note: note.value.trim() });
+      close();
+      removed(id);
+      status.textContent = result.said;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      confirm.disabled = cancel.disabled = matchList.disabled = matchSearch.disabled = false;
+    }
+  });
+  return { select(disabled) { close(); section.disabled = disabled; } };
+}
+
+async function downloadFile() {
+  const id = Number(matchList.value);
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const kind = fileKind.value;
+  download.disabled = true;
+  fileStatus.textContent = "Getting the PDF…";
+  try {
+    const pdf = await ask({ type: "pdf", id, kind });
+    const bytes = Uint8Array.from(atob(pdf.base64), (character) => character.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = pdf.name?.replace(/[\\/\u0000-\u001f\u007f]/g, "_") || `${kind}.pdf`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    fileStatus.textContent = `Download started: ${link.download}`;
+  } catch (error) {
+    fileStatus.textContent = error.message;
+  } finally {
+    download.disabled = false;
+  }
 }
 
 // Runs in the tab. Only metadata leaves the page during discovery.
@@ -223,6 +321,7 @@ function chooseApplicationTarget(tab, targets) {
   } else if (options[0].external) {
     filled.textContent = `Embedded form on ${new URL(options[0].url).host}. Your browser may ask for access when you click Fill in.`;
   }
+  if (options.length === 1) fill.disabled = false;
   fill.addEventListener("click", () => {
     const choice = options.length === 1 ? options[0] : options[formTarget.value];
     if (choice) fillForm(tab, choice);
@@ -308,16 +407,15 @@ async function markApplied() {
 
 async function start() {
   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https?:/.test(tab.url)) {
-    pageLine.textContent = "Open a job post's page first, then press this button.";
-    return;
-  }
-  pageLine.textContent = tab.title || tab.url;
-  chooseApplicationTarget(tab, await applicationTargets(tab).catch(() => []));
-  showMatches(tab).catch((error) => {
-    matchList.replaceChildren(new Option("No matches to fill in from"));
+  const webTab = tab?.url && /^https?:/.test(tab.url) ? tab : null;
+  pageLine.textContent = webTab ? tab.title || tab.url : "Open a job page to send it or fill in its form.";
+  download.addEventListener("click", downloadFile);
+  showMatches(webTab).catch((error) => {
+    matchList.replaceChildren(new Option("No saved matches available"));
     filled.textContent = error.message;
   });
+  if (!webTab) return;
+  chooseApplicationTarget(tab, await applicationTargets(tab).catch(() => []));
   applied.addEventListener("click", markApplied);
   try {
     await showSearches();

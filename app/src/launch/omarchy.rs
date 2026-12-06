@@ -1,0 +1,136 @@
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use serde_json::json;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const ID: &str = "jobfinder.scan";
+    const FILES: &[(&str, &[u8])] = &[
+        (
+            "ScanActivity.qml",
+            include_bytes!("../../../integrations/omarchy/scan-status/ScanActivity.qml"),
+        ),
+        (
+            "i18n/en.json",
+            include_bytes!("../../../integrations/omarchy/scan-status/i18n/en.json"),
+        ),
+        (
+            "i18n/da.json",
+            include_bytes!("../../../integrations/omarchy/scan-status/i18n/da.json"),
+        ),
+        (
+            "manifest.json",
+            include_bytes!("../../../integrations/omarchy/scan-status/manifest.json"),
+        ),
+    ];
+
+    fn destination() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("omarchy/plugins").join(ID))
+    }
+
+    fn shell(args: &[&str]) -> Result<String, String> {
+        let output = Command::new("omarchy-shell")
+            .arg("shell")
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
+    pub(super) fn available() -> bool {
+        destination().is_some_and(|path| {
+            path.symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        }) && shell(&["listPlugins"]).is_ok_and(|plugins| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&plugins)
+                .is_ok_and(|entries| !entries.iter().any(|entry| entry["id"] == ID))
+        })
+    }
+
+    pub(super) fn install(database: &Path, port: Option<u16>) -> Result<(), String> {
+        let target = destination().ok_or("The Omarchy configuration directory could not be found.")?;
+        let directory = target.parent().expect("widget has a plugins directory");
+        let binary = jobfinder::scan_schedule::running_program().map_err(|e| e.to_string())?;
+        let database = std::path::absolute(database).map_err(|e| e.to_string())?;
+        let binary = std::path::absolute(binary).map_err(|e| e.to_string())?;
+        let binary = binary.to_str().ok_or("The executable path must be valid UTF-8.")?;
+        let database = database.to_str().ok_or("The database path must be valid UTF-8.")?;
+        let config = json!({
+            "executable": binary,
+            "database": database,
+            "port": port,
+            "extractAppImage": jobfinder::scan_schedule::extracted_appimage(),
+        });
+
+        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        fs::create_dir(&target).map_err(|e| format!("Could not create {}: {e}", target.display()))?;
+        let write = (|| -> std::io::Result<()> {
+            fs::create_dir(target.join("i18n"))?;
+            fs::write(target.join("install.json"), config.to_string())?;
+            for (name, bytes) in FILES {
+                fs::write(target.join(name), bytes)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write {
+            remove_failed_install(&target)?;
+            return Err(e.to_string());
+        }
+
+        // Plugin discovery is asynchronous. Once the registry sees the manifest,
+        // put the configured widget on the right without replacing any bar entries.
+        let _ = shell(&["reloadPlugins"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let placement = r#"{"section":"right"}"#;
+        loop {
+            match shell(&["putBarWidget", ID, placement]) {
+                Ok(reply) if reply == "ok" => return Ok(()),
+                Ok(reply) if matches!(reply.as_str(), "unknown" | "not ready") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Ok(reply) => {
+                    remove_failed_install(&target)?;
+                    let _ = shell(&["reloadPlugins"]);
+                    return Err(format!("Omarchy could not add the widget: {reply}"));
+                }
+                // IPC may have timed out after applying the placement. Keep the
+                // installed files so Omarchy can use them if the call succeeded.
+                Err(error) => {
+                    return Err(format!(
+                        "The widget files were installed, but Omarchy could not confirm placement. Add JobFinder from the bar settings if needed. {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn remove_failed_install(target: &Path) -> Result<(), String> {
+        fs::remove_dir_all(target)
+            .map_err(|e| format!("Could not remove the incomplete widget at {}: {e}", target.display()))
+    }
+}
+
+pub(super) fn available() -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::available();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+pub(super) fn install(database: &Path, port: Option<u16>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return linux::install(database, port);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (database, port);
+        Err("The Omarchy widget is only available on Linux.".into())
+    }
+}

@@ -45,6 +45,7 @@ pub async fn llm(context: &Context, task: &Task) -> Result<KeyedLlm, ServiceErro
         return Err(ServiceError::need_key(missing_key_message(context, use_).await?));
     };
     let standby = stand_in::wait(context).await?;
+    let reason = if standby.is_some() { "gaming_standby" } else { "task_configuration" };
     let key = match standby {
         Some(stand_in) => moved_while_gaming(context, task, stand_in).await,
         None => KeyFor {
@@ -52,12 +53,21 @@ pub async fn llm(context: &Context, task: &Task) -> Result<KeyedLlm, ServiceErro
             ..key
         },
     };
+    let model = if key.model.is_empty() {
+        crate::llm::default_model(&key.provider).unwrap_or_default()
+    } else {
+        &key.model
+    };
+    crate::job_scan::scan_status::selected_model(&key.provider, model, reason).await;
     if let Some(runtime) = model_runtime::for_provider(&key.provider) {
         runtime.ensure_model(context, &key.model).await?;
     }
     let llm = model_runtime::load_key(context, &key)
         .await
         .map_err(|e| ServiceError::llm(&format!("llm ({})", task.name), &e))?;
+    if llm.model() != model {
+        crate::job_scan::scan_status::selected_model(&key.provider, llm.model(), reason).await;
+    }
     let written_by = format!("{}/{}", key.provider, llm.model());
     Ok(KeyedLlm { llm, written_by })
 }

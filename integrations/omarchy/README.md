@@ -1,13 +1,31 @@
 # JobFinder scan widget
 
-The optional Omarchy 4.6 widget in `scan-status/` reads `jobfinder scan-status` every
-ten seconds. Click the label for the origin, start time, last provider used and
-snooze deadline. The snooze button runs `jobfinder scan-snooze`. The label reports
-manual or scheduled work. No graphics hardware inference is made.
+The optional Omarchy widget shows scan origin, activity and progress in the bar
+and its details card. Counts describe searches handled and posts handled in the
+current batch. The card identifies the selected model and whether it came from
+the task settings or gaming standby. When a game blocks the scan, it shows why
+the scan is waiting. The widget polls locally every two seconds during a scan
+or while the card is open, and every ten seconds while idle.
 
-Use a JobFinder build that includes these commands and open the desktop once to
-upgrade the database. The widget uses the executable on PATH and the saved
-database location. Optional inline widget settings `executable` and `database`
+Use the card to pause, resume or stop the active scan, snooze scheduled scans,
+or open the desktop Task Manager. The card also shows the live desktop task
+tree for this database, including subtasks, elapsed time and pause or stop
+state. The list refreshes every two seconds while the card is open. An
+in-flight step can finish before the scan pauses. The Task Manager shortcut uses
+the desktop port saved at installation
+or the default port. Set the widget's `port` option for a custom desktop port.
+
+The card shows the same top three shortlisted matches as the desktop dashboard,
+with company and score. Click a job with a saved web link to open the posting.
+The shortlist is read locally and is available while the desktop is closed.
+
+On a running Omarchy session, JobFinder offers to install the widget on startup.
+In the terminal dashboard, press `i` and confirm with `y`. On the desktop, accept
+the install prompt. JobFinder adds the widget to the right side of the bar and
+configures it for the executable and database you started with.
+
+For manual installation, the widget defaults to the executable on PATH and the
+saved database location. Inline widget settings `executable` and `database`
 accept absolute paths. To try the plugin from a checkout, validate the
 `scan-status/` directory, link it under `~/.config/omarchy/plugins/jobfinder.scan`,
 then enable `jobfinder.scan` using Omarchy's plugin menu.

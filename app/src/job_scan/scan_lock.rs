@@ -14,7 +14,7 @@
 //! by a file there for as long as it is to stay paused ("jobfinder.sqlite.scan.pause").
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -122,29 +122,60 @@ fn beside(database: &str, suffix: &str) -> Option<PathBuf> {
     (!database.is_empty()).then(|| PathBuf::from(format!("{database}{suffix}")))
 }
 
-/// Asks the scan that holds the lock, in whichever program, to stop. False on an in-memory
-/// database, which has no file to ask with.
+/// The file next to a database. Keep the original path bytes on Unix.
+fn request_path(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
+pub fn held_file(database: &Path) -> std::io::Result<bool> {
+    match File::open(request_path(database, LOCK_SUFFIX)) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn request_exists(database: &Path, suffix: &str) -> bool {
+    request_path(database, suffix).is_file()
+}
+
+pub fn request_stop(database: &Path) -> std::io::Result<()> {
+    std::fs::write(request_path(database, STOP_SUFFIX), b"")
+}
+
+pub fn request_pause(database: &Path, paused: bool) -> std::io::Result<()> {
+    let path = request_path(database, PAUSE_SUFFIX);
+    if paused {
+        std::fs::write(path, b"")
+    } else {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
 pub fn ask_to_stop(context: &Context) -> std::io::Result<bool> {
-    let Some(path) = stop_file(&context.database.path) else {
+    let database = &context.database.path;
+    if database.is_empty() {
         return Ok(false);
-    };
-    std::fs::write(path, b"")?;
+    }
+    request_stop(Path::new(database))?;
     Ok(true)
 }
 
-/// Asks the scan that holds the lock, in whichever program, to pause (paused) or to go on. False
-/// on an in-memory database.
 pub fn ask_to_pause(context: &Context, paused: bool) -> std::io::Result<bool> {
-    let Some(path) = pause_file(&context.database.path) else {
+    let database = &context.database.path;
+    if database.is_empty() {
         return Ok(false);
-    };
-    if paused {
-        std::fs::write(path, b"")?;
-    } else if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e);
     }
+    request_pause(Path::new(database), paused)?;
     Ok(true)
 }
 
@@ -163,12 +194,11 @@ pub fn forget_requests(context: &Context) {
 
 /// Forever, for the scan holding the lock: when the stop file shows up, takes it away and asks
 /// this scan to stop (running_work); when the pause file shows up or goes away, pauses this scan
-/// or lets it go on. Only a change of the pause file does, so a pause from this program's own
-/// task manager stays.
+/// or lets it go on. The desktop's task manager mirrors its scan pause to the same file.
 pub async fn heed_requests(context: &Context, scheduled: bool) -> std::convert::Infallible {
     use crate::task_manager::running_work;
     let stop = stop_file(&context.database.path);
-    let mut pause_seen = false;
+    let mut reported = (false, false);
     loop {
         tokio::time::sleep(STOP_LOOK_EVERY).await;
         if let Some(path) = &stop
@@ -182,11 +212,15 @@ pub async fn heed_requests(context: &Context, scheduled: bool) -> std::convert::
             running_work::stop_this();
         }
         let pause = pause_asked(context);
-        if pause != pause_seen {
-            pause_seen = pause;
+        if !context.database.path.is_empty() && pause != running_work::paused() {
             let asked = if pause { "pause" } else { "go on" };
             crate::log_line!("job_scan: another JobFinder's task manager asked this scan to {asked}.");
             running_work::pause_this(pause);
+        }
+        let current = (running_work::paused(), running_work::stop_asked());
+        if current != reported {
+            super::scan_status::controls(current.0, current.1).await;
+            reported = current;
         }
     }
 }

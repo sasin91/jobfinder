@@ -137,8 +137,23 @@ fn day_of(at: i64) -> NaiveDate {
     dates::in_copenhagen(at).map_or(NaiveDate::MIN, |at| at.date())
 }
 
+/// Recognizes the standalone missing-post heading used on Danish vacancy pages.
+pub(crate) fn missing_job_notice(text: &str) -> bool {
+    text.lines().any(|line| {
+        let heading = squeezed(line);
+        let heading = heading.split(" | ").next().unwrap_or(&heading);
+        matches!(
+            heading.trim_end_matches(['.', '!']),
+            "kunne ikke finde det pågældende job" | "kunne ikke finde det pågældne job"
+        )
+    })
+}
+
 /// Whether a post's text says it no longer takes applications.
 pub fn says_closed(text: &str) -> bool {
+    if missing_job_notice(text) {
+        return true;
+    }
     let text = text.to_lowercase();
     CLOSED_PHRASES.iter().any(|phrase| text.contains(phrase))
 }
@@ -484,6 +499,17 @@ mod tests {
         );
         assert_eq!(judge_page(url, url, &long), Finding::Open);
         assert!(matches!(judge_page(url, url, "Loading…"), Finding::Unknown(_)));
+    }
+
+    #[test]
+    fn a_danish_missing_job_heading_is_a_closed_post() {
+        let url = "https://example.invalid/job/42";
+        assert_eq!(
+            judge_page(url, url, "Salling Group\nKunne ikke finde det pågældende job."),
+            Finding::Closed(Closed::SaysClosed)
+        );
+        assert!(missing_job_notice("KUNNE IKKE FINDE DET PÅGÆLDENDE JOB | Salling Group"));
+        assert!(!missing_job_notice("Kontakt os, hvis du ikke kunne finde det pågældende job."));
     }
 
     #[test]

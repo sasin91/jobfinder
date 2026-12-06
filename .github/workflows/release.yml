@@ -85,8 +85,8 @@ jobs:
           ln -s usr/bin/jobfinder AppDir/AppRun
           cp ../extension/jobnet-joblog/icons/icon-128.png AppDir/jobfinder.png
           printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=JobFinder' \
-            'Comment=Match your CV with job posts' 'Exec=jobfinder' 'Icon=jobfinder' \
-            'Terminal=true' 'Categories=Office;' > AppDir/jobfinder.desktop
+            'Comment=Match your CV with job posts' 'Exec=jobfinder --desktop' 'Icon=jobfinder' \
+            'Terminal=false' 'Categories=Office;' > AppDir/jobfinder.desktop
           curl -fsSL -o appimagetool \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool

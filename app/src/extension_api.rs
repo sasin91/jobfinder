@@ -48,7 +48,10 @@ pub struct HistoryQuery {
 pub async fn history(State(state): State<Arc<AppState>>, Query(query): Query<HistoryQuery>) -> Answer {
     if query.shortlist {
         let matches = match_service::application_shortlist(&state.context).await?;
-        return Ok(Json(json!({ "matches": matches })).into_response());
+        return Ok(Json(json!({
+            "matches": matches,
+            "rejection_reasons": crate::matches::reject_reason::REASONS,
+        })).into_response());
     }
     let history = match_service::extension_history(&state.context).await?;
     Ok(Json(json!({
@@ -186,6 +189,26 @@ pub struct AppliedInput {
 pub async fn applied(State(state): State<Arc<AppState>>, Json(input): Json<AppliedInput>) -> Answer {
     let applied = match_service::mark_applied(&state.context, id_in_body(&input.id)).await?;
     Ok(Json(applied).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct RejectInput {
+    id: i64,
+    reason: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// POST match/reject: reject a saved match and dismiss its linked scan post.
+pub async fn reject(State(state): State<Arc<AppState>>, Json(input): Json<RejectInput>) -> Answer {
+    use crate::matches::match_service::RejectOutcome;
+    use crate::service_error::{ErrorKind, ServiceError};
+    let notes = [(input.reason.clone(), input.note)];
+    match match_service::reject(&state.context, input.id, &[input.reason], &notes, false).await? {
+        RejectOutcome::Done(Some(said)) => Ok(Json(json!({ "said": said })).into_response()),
+        RejectOutcome::Done(None) => Err(ServiceError::not_found().into()),
+        RejectOutcome::Unfinished(why) => Err(ServiceError::new(ErrorKind::Invalid, why).into()),
+    }
 }
 
 /// GET job_scan/search_names: the searches the extension can send a post to, as JSON

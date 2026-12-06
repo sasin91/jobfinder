@@ -105,7 +105,7 @@ fn watchexec_args(this_program: &Path, app_args: &[String]) -> Vec<String> {
 fn run_app(app_args: &[String]) -> ExitCode {
     let status = Command::new("cargo")
         .current_dir(app_folder())
-        .args(["run", "--"])
+        .args(["run", "--", "--desktop"])
         .args(app_args)
         .status();
     let code = match status {

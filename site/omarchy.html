@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>JobFinder på Omarchy – find dit næste techjob</title>
+<meta name="description" content="Find danske techjob med JobFinder. Se, hvordan Omarchy-widgetet viser jobscanning, lokale modeller og aktive opgaver direkte fra skrivebordet.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
+<meta property="og:title" content="JobFinder på Omarchy – find dit næste techjob">
+<meta property="og:description" content="Se danske jobopslag matchet med dit CV. Følg scanning, modeller og aktive opgaver i Omarchy.">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="da_DK">
+<meta property="og:image" content="https://sasin91.github.io/jobfinder/media/omarchy-scan.webp">
+<meta property="og:image:alt" content="JobFinder-widgetet viser, at en lokal model udtrækker krav fra et jobopslag.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/bricolage-grotesque-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/figtree-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="col">
+    <nav aria-label="Hovedmenu">
+      <a class="home" href="./"><strong>JobFinder</strong></a>
+      <span class="links"><a href="tour.html" hreflang="en">Sådan virker det</a><a href="screens.html" hreflang="en">Skærmbilleder</a><a href="omarchy.html" aria-current="page">Omarchy</a><a href="phone.html" hreflang="en">Mobil</a><a href="questions.html" hreflang="en">Spørgsmål</a></span>
+      <span class="actions">
+        <a class="btn small" href="#kom-i-gang">Kom i gang</a>
+        <details class="menu"><summary>Menu</summary><div class="sheet"><a href="tour.html" hreflang="en">Sådan virker det</a><a href="screens.html" hreflang="en">Skærmbilleder</a><a href="omarchy.html" aria-current="page">Omarchy</a><a href="phone.html" hreflang="en">Mobil</a><a href="questions.html" hreflang="en">Spørgsmål</a></div></details>
+      </span>
+    </nav>
+  </div>
+</header>
+<main class="col">
+  <section class="hero split omarchy-intro" aria-labelledby="omarchy-title">
+    <div class="stack">
+      <span class="eyebrow">JobFinder på Omarchy</span>
+      <h1 id="omarchy-title">Find dit næste <em>techjob.</em></h1>
+      <p class="lede">JobFinder holder øje med danske jobopslag, sammenligner dem med dit CV og viser, hvorfor de passer. Følg arbejdet direkte i Omarchy-bjælken.</p>
+      <div class="omarchy-actions">
+        <a class="btn" href="#kom-i-gang">Prøv fra kildekoden</a>
+        <a href="https://github.com/sasin91/jobfinder">Se koden på GitHub</a>
+      </div>
+    </div>
+    <figure id="demo">
+      <div class="frame omarchy-scan">
+        <video controls playsinline preload="metadata" poster="media/omarchy-scan.webp" width="704" height="492" aria-label="Kort demo af en JobFinder-scanning i Omarchy" aria-describedby="scan-caption">
+          <source src="media/omarchy-scan.mp4" type="video/mp4">
+          <a href="media/omarchy-scan.mp4">Hent den korte demo som MP4</a>
+        </video>
+      </div>
+      <figcaption class="cap" id="scan-caption">16 sekunder fra en rigtig scanning. Se, hvilken lokal model der læser jobkravene, og hvor mange søgninger JobFinder har behandlet.</figcaption>
+    </figure>
+  </section>
+
+  <section class="split omarchy-tasks" aria-labelledby="tasks-title">
+    <figure>
+      <div class="frame"><img src="media/omarchy-live-tasks.webp" width="352" height="182" alt="Omarchy-widgetet viser en backend-opgave fra Aarhus, et indrykket modelkald og en browseropgave for Jobindex." loading="lazy" decoding="async"></div>
+      <figcaption class="cap">Opgavelisten i Omarchy med testdata.</figcaption>
+    </figure>
+    <div class="omarchy-copy">
+      <h2 id="tasks-title">Se, hvad der kører.</h2>
+      <p class="lede">Klik på widgetet for at se aktive opgaver, underopgaver og deres køretid. Du kan også åbne den fulde opgavestyring i JobFinder.</p>
+      <p>Sæt en scanning på pause, fortsæt eller stop den. Har du brug for ro, kan du udsætte planlagte scanninger i en time.</p>
+    </div>
+  </section>
+
+  <section class="split omarchy-fit" aria-labelledby="fit-title">
+    <div class="omarchy-copy">
+      <h2 id="fit-title">Find mere end din sidste jobtitel.</h2>
+      <p class="lede">Søg f.eks. efter backendjobs omkring Aarhus. JobFinder sammenholder kravene i opslagene med din erfaring, så du kan se, hvilke der er værd at åbne.</p>
+    </div>
+    <div class="digest omarchy-local">
+      <h3>Kør med en lokal model</h3>
+      <p>JobFinder gemmer din profil og dine match i en lokal database. Du kan bruge en lokal model til at vurdere opslagene eller selv vælge en cloudmodel. Cloud under gaming kræver et særskilt tilvalg.</p>
+    </div>
+  </section>
+
+  <section id="kom-i-gang" class="omarchy-copy" aria-labelledby="setup-title">
+    <h2 id="setup-title">Kom i gang på Omarchy</h2>
+    <p>Brug kildekoden med Omarchy-integrationen og en installeret Rust-værktøjskæde. Demoen er optaget på Omarchy 4.6.</p>
+    <ol class="omarchy-setup">
+      <li>
+        <h3>Byg og start JobFinder fra terminalen</h3>
+        <pre><code>git clone https://github.com/sasin91/jobfinder.git
+cd jobfinder
+cargo build --release --manifest-path app/Cargo.toml --bin jobfinder
+./app/target/release/jobfinder</code></pre>
+      </li>
+      <li>
+        <h3>Tilføj widgetet</h3>
+        <p>Tryk <kbd>i</kbd> i terminalvisningen, og bekræft med <kbd>y</kbd>. JobFinder tilføjer widgetet til højre i bjælken.</p>
+      </li>
+      <li>
+        <h3>Prøv din første søgning</h3>
+        <p>Tryk <kbd>d</kbd> for at åbne JobFinder. Tilføj dit CV, vælg en model og opret en jobsøgning. Start med <span lang="en">Scan now</span>, og følg status i bjælken.</p>
+      </li>
+    </ol>
+    <p><a href="tour.html" hreflang="en">Se, hvordan JobFinder matcher jobopslag</a></p>
+  </section>
+
+  <footer>
+    <span>JobFinder · Gratis og open source · BSD 2-Clause</span>
+    <a href="https://github.com/sasin91/jobfinder">GitHub</a>
+  </footer>
+</main>
+</body>
+</html>

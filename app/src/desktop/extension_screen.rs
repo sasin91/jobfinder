@@ -55,7 +55,7 @@ pub fn shown(state: &mut State) {
 
 pub fn view<'a>(state: &'a State, context: &'a Context) -> Element<'a, Msg> {
     let title = widgets::page_title(
-        "Joblog autofill",
+        "JobFinder browser extension",
         widgets::note(
             "A browser extension that fills in Jobnet's \"Opret joblog\" form from a match you saved here: job title, company, address, deadline, contact, the day you applied and your notes. The jobs you have applied for but not logged on Jobnet yet come first. It never presses Gem: you check the form and save it yourself, and the app then knows that job is on Jobnet.",
         ),
@@ -140,7 +140,7 @@ const SET_UP_STEPS: [&str; 3] = [
     "Turn on Developer mode.",
     "Press \"Load unpacked\", paste the folder into the Folder box and press Select Folder.",
 ];
-const SET_UP_NOTE: &str = "The app writes the newest version into the folder each time it starts. After an update, press Reload on \"Joblog autofill, by JobFinder\" on the extensions page.";
+const SET_UP_NOTE: &str = "The app writes the newest version into the folder each time it starts. After an update, press Reload on \"JobFinder\" on the extensions page.";
 const FIREFOX: &str = "Firefox gives an extension a new ID on every install, which the app can't recognise, so it only works in Edge and Chrome.";
 const USE_STEPS: [&str; 3] = [
     "Keep JobFinder running, and save a match on the Match screen.",

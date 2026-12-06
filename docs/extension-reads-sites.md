@@ -37,7 +37,7 @@ for the scan's time.
 
 ## In the Jobnet extension, or one of its own
 
-| | In "Joblog autofill" (extension/jobnet-joblog) | A dedicated "JobFinder reader" extension |
+| | In "JobFinder" (extension/jobnet-joblog) | A dedicated "JobFinder reader" extension |
 |---|---|---|
 | Install | Already loaded; reload once for the new permissions | A second "Load unpacked", with its own fixed ID ("key") |
 | Permissions | Grows: `tabs`, `alarms`, host access to dk.indeed.com (and linkedin.com) | Only what reading needs; the joblog extension stays as it is |

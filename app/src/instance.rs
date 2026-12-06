@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 use crate::server::AppState;
@@ -18,6 +18,9 @@ pub const PATH: &str = "/instance";
 
 /// Where a start asks the running app to bring its window to the front.
 pub const FRONT_PATH: &str = "/instance/front";
+
+/// Where JobFinder's terminal UI reads the desktop's live tasks.
+pub const TASKS_PATH: &str = "/instance/tasks";
 
 /// What instance answers as app, so another program on the port isn't taken for JobFinder.
 const APP: &str = "jobfinder";
@@ -55,22 +58,105 @@ pub async fn answer(State(state): State<Arc<AppState>>) -> Json<Instance> {
 
 /// POST instance/front: brings the window to the front; 404 when this app runs without one (in
 /// the browser), so the start opens the page instead.
-pub async fn front(State(state): State<Arc<AppState>>) -> StatusCode {
+#[derive(Deserialize)]
+pub struct FrontRequest {
+    #[serde(default)]
+    task_manager: bool,
+}
+
+pub async fn front(State(state): State<Arc<AppState>>, Query(request): Query<FrontRequest>) -> StatusCode {
     match &state.front {
-        Some(window) if window.send(()).is_ok() => StatusCode::NO_CONTENT,
+        Some(window) if window.send(request.task_manager).is_ok() => StatusCode::NO_CONTENT,
         _ => StatusCode::NOT_FOUND,
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct TaskRequest {
+    database: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LiveTask {
+    pub depth: usize,
+    pub kind: String,
+    pub what: String,
+    pub process_id: Option<u32>,
+    pub started_at: Option<i64>,
+    pub paused: bool,
+    pub stopping: bool,
+}
+
+pub async fn tasks(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<TaskRequest>,
+) -> Result<Json<Vec<LiveTask>>, StatusCode> {
+    let origin = format!("http://127.0.0.1:{}", state.port);
+    if headers.get(header::ORIGIN).is_none_or(|value| value != origin.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if compared(state.context.database.path.clone(), &request.database) != Running::Same {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let rows = crate::task_manager::local_rows(&state.context);
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| LiveTask {
+                depth: row.depth,
+                kind: row.kind.to_owned(),
+                what: row.what,
+                process_id: row.process_id,
+                started_at: row.started_at,
+                paused: row.paused,
+                stopping: row.stopping,
+            })
+            .collect(),
+    ))
+}
+
+pub fn live_task_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(350))
+        .build()
+}
+
+/// Polls the selected desktop directly over loopback.
+pub async fn live_tasks(client: &reqwest::Client, port: u16, database: &str) -> Option<Vec<LiveTask>> {
+    const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut response = client
+        .post(format!("{origin}{TASKS_PATH}"))
+        .header(reqwest::header::ORIGIN, &origin)
+        .json(&TaskRequest {
+            database: database.to_owned(),
+        })
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
+}
+
 /// Asks the JobFinder on 127.0.0.1:port to bring its window to the front; false when it has no
 /// window or didn't answer.
-pub async fn bring_to_front(port: u16) -> bool {
+pub async fn bring_to_front(port: u16, task_manager: bool) -> bool {
     let Ok(client) = reqwest::Client::builder().no_proxy().timeout(ASK_TIMEOUT).build() else {
         return false;
     };
     let own_page = format!("http://127.0.0.1:{port}");
     let sent = client
-        .post(format!("{own_page}{FRONT_PATH}"))
+        .post(format!("{own_page}{FRONT_PATH}?task_manager={task_manager}"))
         // The server takes changes only from its own pages (server::allowed).
         .header(reqwest::header::ORIGIN, &own_page)
         .send()
