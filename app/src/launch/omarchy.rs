@@ -15,6 +15,10 @@ mod linux {
             include_bytes!("../../../integrations/omarchy/scan-status/ScanActivity.qml"),
         ),
         (
+            "JobFinderIcon.qml",
+            include_bytes!("../../../integrations/omarchy/scan-status/JobFinderIcon.qml"),
+        ),
+        (
             "i18n/en.json",
             include_bytes!("../../../integrations/omarchy/scan-status/i18n/en.json"),
         ),

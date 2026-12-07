@@ -33,6 +33,9 @@ Ui.BarWidget {
         : paused ? strings.t("paused")
         : waiting ? strings.t("waiting")
         : activity ? strings.t("phase." + activity.phase) : strings.t("legacyRunning")
+    readonly property string statusText: (root.activeScan && (root.stopping || root.paused || root.waiting)
+        ? root.phaseText : root.title)
+        + (root.progress ? " · " + root.progressText("compactProgress", root.progress) : "")
     property string failedAction: ""
     readonly property var clockLocale: Qt.locale(Commons.I18n.formatLocale)
     property bool detailsOpen: false
@@ -203,13 +206,23 @@ Ui.BarWidget {
         triggeredOnStart: true
         onTriggered: root.run("scan-status")
     }
-    Ui.WidgetButton {
+    Ui.BarIconButton {
         id: button
         anchors.fill: parent
         bar: root.bar
-        text: (root.activeScan && (root.stopping || root.paused || root.waiting) ? root.phaseText : root.title)
-            + (root.progress ? " · " + root.progressText("compactProgress", root.progress) : "")
-        pressFeedbackButtons: Qt.NoButton
+        labelText: root.activeScan && (!root.bar || !root.bar.vertical) ? root.statusText : ""
+        tooltipText: root.statusText
+        active: root.unavailable
+        dimmed: !root.activeScan && !!(root.snapshot && root.snapshot.snoozed_until)
+        pressFeedbackButtons: Qt.LeftButton
+        iconComponent: Component {
+            JobFinderIcon {
+                iconSize: button.opticalSize
+                color: button.active && button.useActiveColor ? button.activeColor : button.foreground
+                sparkColor: root.activeScan && !root.paused && !root.waiting && !root.stopping
+                    ? Commons.Color.accent : color
+            }
+        }
         onPressed: function(mouseButton) {
             if (mouseButton !== Qt.LeftButton) return
             root.detailsOpen = !root.detailsOpen
@@ -238,10 +251,22 @@ Ui.BarWidget {
                 id: content
                 width: cardScroll.width
                 spacing: Commons.Style.space(8)
-                DetailLabel {
-                    text: root.title
-                    font.pixelSize: Commons.Style.font.subtitle
-                    font.bold: true
+                Row {
+                    width: parent.width
+                    spacing: Commons.Style.space(8)
+                    JobFinderIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconSize: Commons.Style.font.subtitle
+                        color: Commons.Color.popups.text
+                        sparkColor: Commons.Color.accent
+                    }
+                    DetailLabel {
+                        width: parent.width - Commons.Style.font.subtitle - parent.spacing
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.title
+                        font.pixelSize: Commons.Style.font.subtitle
+                        font.bold: true
+                    }
                 }
                 DetailLabel {
                     text: root.unavailable ? strings.t("checkDatabase")
