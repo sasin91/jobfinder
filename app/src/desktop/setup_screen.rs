@@ -20,7 +20,7 @@ use crate::job_scan::{
     search_service::{self, SaveError, SearchForm},
 };
 use crate::scan_schedule::{DEFAULT_INTERVAL_HOURS, INTERVALS};
-use crate::setup::setup_steps::{self, CvStep, DatabaseStep, ScheduleStep};
+use crate::setup::setup_steps::{self, CvStep, DatabaseStep, ScheduleStep, Step};
 
 /// The CV box's height.
 const CV_BOX_HEIGHT: f32 = 220.0;
@@ -85,6 +85,7 @@ pub struct State {
     busy: bool,
     said: Option<(Health, String)>,
     search_form: SearchForm,
+    ranking_priorities: String,
     search_dirty: bool,
     search_errors: Vec<String>,
     search_profile_open: bool,
@@ -93,7 +94,7 @@ pub struct State {
     /// Why the company couldn't be added, under its boxes.
     company_errors: Vec<String>,
     scanning: bool,
-    stage: usize,
+    stage: Step,
     stage_loaded: bool,
     /// Why Finish setup didn't finish, beside the button, since the page's message bar is
     /// scrolled out of sight at the last step.
@@ -105,10 +106,11 @@ pub enum Msg {
     Models(local_model::Msg),
     Load,
     LoadSteps,
-    Stage(usize),
+    Stage(Step),
     StageRecorded(Result<(), String>),
     SearchName(String),
     SearchKeywords(String),
+    RankingPriorities(String),
     SearchLocation(String),
     SearchRemote(bool),
     SearchSite(&'static str, bool),
@@ -122,7 +124,7 @@ pub enum Msg {
     CompanyAdded(Result<String, Vec<String>>),
     /// For the shell: go to the Companies screen.
     ShowCompanies,
-    SearchSaved(usize, Result<String, Vec<String>>),
+    SearchSaved(Step, Result<(), Vec<String>>),
     SignIn,
     FirstScan,
     ScanDone(Result<String, String>),
@@ -196,7 +198,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::Loaded(steps) => {
             if let Ok(steps) = &steps {
                 if !state.stage_loaded {
-                    state.stage = steps.search.progress.current_step.min(5);
+                    state.stage = Step::from_index(steps.search.progress.current_step);
                     state.stage_loaded = true;
                 }
                 state.interval = interval_of(steps.schedule.interval_hours);
@@ -204,6 +206,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 state.years_text = steps.cv.years.as_ref().map(setup_steps::years_box).unwrap_or_default();
                 if !state.search_dirty {
                     state.search_form = steps.search.form.clone();
+                    state.ranking_priorities = steps.search.ranking_priorities.clone();
                 }
             }
             if let Err(why) = &steps {
@@ -228,21 +231,20 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 return Task::none();
             }
             state.finish_error = None;
-            if state.stage == 3
-                && stage > 3
+            if state.stage == Step::Jobs
+                && stage > Step::Jobs
                 && let Some(Ok(steps)) = &state.steps
                 && (steps.search.id == 0 || state.search_dirty || state.search_form.active != "1")
             {
-                let id = steps.search.id;
-                let mut form = state.search_form.clone();
-                form.active = "1".into();
+                let steps = Arc::clone(steps);
+                let form = state.search_form.clone();
+                let priorities = state.ranking_priorities.clone();
                 state.busy = true;
                 state.search_errors.clear();
                 return runner.run(
                     move |context| async move {
-                        search_service::save(&context, id, &form)
+                        setup_steps::save_search(&context, &steps.search, form, &priorities)
                             .await
-                            .map(|(_, said)| said.to_string())
                             .map_err(|e| match e {
                                 SaveError::Invalid(why) => why,
                                 SaveError::Failed(e) => vec![e.message],
@@ -251,11 +253,10 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     move |answer| Msg::SearchSaved(stage, answer.unwrap_or_else(|e| Err(vec![e]))),
                 );
             }
-            let next_stage = stage.min(5);
-            if state.stage != next_stage {
+            if state.stage != stage {
                 state.search_profile_open = false;
             }
-            state.stage = next_stage;
+            state.stage = stage;
             return runner.run(
                 move |context| async move { setup_steps::visit(&context, stage).await },
                 |r| Msg::StageRecorded(r.and_then(|s| s.map_err(|e| e.message))),
@@ -265,6 +266,10 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::StageRecorded(Ok(())) => {}
         Msg::SearchKeywords(value) => {
             state.search_form.keywords = value;
+            state.search_dirty = true;
+        }
+        Msg::RankingPriorities(value) => {
+            state.ranking_priorities = value;
             state.search_dirty = true;
         }
         Msg::SearchLocation(value) => {
@@ -281,26 +286,19 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             state.search_dirty = true;
         }
         Msg::SearchSite(domain, enabled) => {
-            let mut skipped = state
-                .search_form
-                .skipped_sites
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            skipped.retain(|s| s != domain);
-            if !enabled {
-                skipped.push(domain.to_string());
-            }
-            state.search_form.skipped_sites = skipped.join("\n");
+            state.search_form.set_site_enabled(domain, enabled);
             state.search_dirty = true;
         }
         Msg::SearchSaved(stage, result) => {
             state.busy = false;
             match result {
-                Ok(said) => {
+                Ok(()) => {
                     state.search_dirty = false;
                     state.search_errors.clear();
-                    state.said = Some((Health::Ready, said));
+                    state.said = Some((
+                        Health::Ready,
+                        "Your job search and ranking priorities are saved.".into(),
+                    ));
                     // Wait for fresh search data before exposing the next step's controls.
                     state.steps = None;
                     return update(state, Msg::Stage(stage), runner).chain(Task::done(Msg::Load));
@@ -544,14 +542,6 @@ pub fn view(state: &State) -> Element<'_, Msg> {
         }
         Some(Ok(steps)) => steps,
     };
-    let labels = [
-        "Storage",
-        "Models",
-        "CV & voice",
-        "Jobs & sites",
-        "First scan",
-        "Schedule",
-    ];
     let models_configured = local_model::configured(&state.models);
     let done = [
         true,
@@ -562,41 +552,42 @@ pub fn view(state: &State) -> Element<'_, Msg> {
         steps.schedule.interval_hours.is_some() || steps.search.progress.manual_scan,
     ];
     let mut stages = row![].spacing(6);
-    for (index, label) in labels.iter().enumerate() {
+    for (index, stage) in Step::ALL.into_iter().enumerate() {
         stages = stages.push(
             button(
                 text(format!(
-                    "{}. {label}{}",
+                    "{}. {}{}",
                     index + 1,
+                    stage.label(),
                     if done[index] && index > 0 { " ✓" } else { "" }
                 ))
                 .size(style::CAPTION_SIZE),
             )
             .padding(8)
-            .style(if index == state.stage {
+            .style(if stage == state.stage {
                 style::primary_button
             } else {
                 style::standard_button
             })
             .on_press_maybe(
                 (!state.busy
-                    && (index <= 1 || models_configured)
-                    && (index <= 3 || state.stage == 3 || !state.search_dirty))
-                    .then_some(Msg::Stage(index)),
+                    && (stage <= Step::Models || models_configured)
+                    && (stage <= Step::Jobs || state.stage == Step::Jobs || !state.search_dirty))
+                    .then_some(Msg::Stage(stage)),
             ),
         );
     }
     let content = match state.stage {
-        0 => step("Choose where JobFinder stores files", true, column![
+        Step::Storage => step("Choose where JobFinder stores files", true, column![
             database_step(&steps.database),
             widgets::divider(),
             local_model::setup_folder(&state.models).map(Msg::Models),
         ].spacing(12).into()),
-        1 => step("Choose your models", done[1], column![
+        Step::Models => step("Choose your models", done[1], column![
             widgets::message_bar(Health::Attention, crate::dashboard::PRIVACY_GUIDANCE),
             local_model::setup_view(&state.models).map(Msg::Models),
         ].spacing(12).into()),
-        2 => step("Import and review your CV", done[2], column![
+        Step::Cv => step("Import and review your CV", done[2], column![
             cv_step(&steps.cv, state),
             widgets::divider(),
             widgets::note("Optional. Give JobFinder examples of your voice for applications and tailored résumés."),
@@ -604,9 +595,9 @@ pub fn view(state: &State) -> Element<'_, Msg> {
                 .style(style::standard_button)
                 .on_press_maybe((!state.busy).then_some(Msg::ShowWritingWizard)),
         ].spacing(12).into()),
-        3 => step("Define your jobs and choose sites", done[3], search_step(&steps.search, state)),
-        4 => step("Try your first scan", done[4], first_scan(&steps.search, state)),
-        _ => step("Choose when to check for jobs", done[5], column![
+        Step::Jobs => step("Define your jobs and choose sites", done[3], search_step(&steps.search, state)),
+        Step::FirstScan => step("Try your first scan", done[4], first_scan(&steps.search, state)),
+        Step::Schedule => step("Choose when to check for jobs", done[5], column![
             schedule_step(&steps.schedule, state),
             button(text(if steps.search.progress.manual_scan && steps.schedule.interval_hours.is_none() { "Manual scanning selected" } else { "I'll scan manually" }).size(style::BODY_SIZE))
                 .style(style::standard_button).on_press_maybe((!state.busy).then_some(Msg::Manual)),
@@ -622,23 +613,23 @@ pub fn view(state: &State) -> Element<'_, Msg> {
     ]
     .spacing(8)
     .align_y(Center);
-    if state.stage > 0 {
+    if state.stage > Step::Storage {
         navigation = navigation.push(
             button(text("Back").size(style::BODY_SIZE))
                 .style(style::standard_button)
-                .on_press_maybe((!state.busy).then_some(Msg::Stage(state.stage - 1))),
+                .on_press_maybe((!state.busy).then_some(Msg::Stage(Step::from_index(state.stage as usize - 1)))),
         );
     }
-    if state.stage < 5 {
+    if state.stage < Step::Schedule {
         navigation = navigation.push(
             button(text("Continue").size(style::BODY_SIZE))
                 .padding([8.0, 16.0])
                 .style(style::primary_button)
                 .on_press_maybe(
                     (!state.busy
-                        && (state.stage != 1 || models_configured)
-                        && (state.stage <= 3 || !state.search_dirty))
-                        .then_some(Msg::Stage(state.stage + 1)),
+                        && (state.stage != Step::Models || models_configured)
+                        && (state.stage <= Step::Jobs || !state.search_dirty))
+                        .then_some(Msg::Stage(Step::from_index(state.stage as usize + 1))),
                 ),
         );
     } else {
@@ -682,6 +673,15 @@ fn search_step<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Eleme
             Some("Separate multiple titles or keywords with commas."),
         ),
         widgets::field(
+            setup_steps::PRIORITY_LABEL,
+            input(
+                setup_steps::PRIORITY_EXAMPLE,
+                &state.ranking_priorities,
+                Msg::RankingPriorities
+            ),
+            Some(setup_steps::PRIORITY_HELP),
+        ),
+        widgets::field(
             "Location",
             input("e.g. Aarhus or 8000", &form.location, Msg::SearchLocation),
             None
@@ -701,7 +701,7 @@ fn search_step<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Eleme
         ("indeed.com", "Indeed — sign-in may be required"),
     ] {
         sites = sites.push(
-            checkbox(!form.skipped_sites.lines().any(|s| s == domain))
+            checkbox(form.site_enabled(domain))
                 .label(label)
                 .on_toggle_maybe((!state.busy).then_some(move |on| Msg::SearchSite(domain, on)))
                 .style(style::check_box),

@@ -14,6 +14,7 @@ SELECT
   p.found_at,
   p.match_id,
   m.score AS "score?: f64",
+  COALESCE(m.ranking_score, m.score, ?3) AS "ranking_score!: f64",
   m.tag AS "tag?",
   m.rejected_at,
   EXISTS (
@@ -35,6 +36,6 @@ FROM scanned_job_posts p
 LEFT JOIN matches m ON m.id = p.match_id
 WHERE p.job_search_id = ?1
   AND (?2 = 1 OR p.status <> 'dismissed')
-  AND (?4 IS NULL OR (COALESCE(m.score, ?3), p.found_at, p.id) < (?4, ?5, ?6))
-ORDER BY COALESCE(m.score, ?3) DESC, p.found_at DESC, p.id DESC
+  AND (?4 IS NULL OR (COALESCE(m.ranking_score, m.score, ?3), p.found_at, p.id) < (?4, ?5, ?6))
+ORDER BY COALESCE(m.ranking_score, m.score, ?3) DESC, p.found_at DESC, p.id DESC
 LIMIT ?7

@@ -238,6 +238,10 @@ pub async fn best_shortlist(db: &sqlx::SqlitePool) -> sqlx::Result<match_model::
     match_model::best_first(db, BEST_SHOWN, "", SHORTLIST).await
 }
 
+pub async fn widget_shortlist(db: &sqlx::SqlitePool) -> sqlx::Result<Vec<match_model::ShortlistJob>> {
+    match_model::shortlist_jobs_read_only(db, BEST_SHOWN).await
+}
+
 /// The match page's link to a list.
 fn list_href(list: &str) -> String {
     if list == SHORTLIST {

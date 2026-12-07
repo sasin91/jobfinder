@@ -28,6 +28,7 @@ pub struct Entry {
 struct Matched {
     row: BatchRow,
     result: MatchResult,
+    ranking_percent: i64,
     /// Why the match couldn't be saved, when it couldn't: it is shown, but gone when the app
     /// closes.
     save_error: Option<String>,
@@ -69,6 +70,7 @@ impl Batch {
                         Ok(Matched {
                             row: BatchRow::from(&answer.result, url),
                             result: answer.result.clone(),
+                            ranking_percent: answer.ranking_percent.unwrap_or(answer.result.score.percent),
                             save_error: answer.save_error.clone(),
                         })
                     }
@@ -76,8 +78,9 @@ impl Batch {
                 },
             })
             .collect();
-        entries
-            .sort_by_key(|entry| std::cmp::Reverse(entry.outcome.as_ref().map_or(-1, |matched| matched.row.percent)));
+        entries.sort_by_key(|entry| {
+            std::cmp::Reverse(entry.outcome.as_ref().map_or(-1, |matched| matched.ranking_percent))
+        });
         Batch {
             entries,
             before,
@@ -260,6 +263,7 @@ mod tests {
                 applied_on: String::new(),
             },
             matched_before,
+            ranking_percent: None,
             save_error: None,
         })
     }

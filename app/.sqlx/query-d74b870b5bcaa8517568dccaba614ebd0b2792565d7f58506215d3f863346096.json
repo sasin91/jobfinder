@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT ranking_priorities FROM onboarding WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "ranking_priorities",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "onboarding",
+            "name": "ranking_priorities"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d74b870b5bcaa8517568dccaba614ebd0b2792565d7f58506215d3f863346096"
+}

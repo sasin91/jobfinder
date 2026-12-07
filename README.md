@@ -73,7 +73,9 @@ Setup (also under Settings) guides you through six steps and remembers your plac
 3. **Your CV:** import a PDF, text file or pasted CV. Check the extracted facts before
    matching; edited CV text can replace the profile. Importing a CV does not finish setup.
 4. **Jobs and sites:** save your first search, location and remote preference. Choose
-   Jobnet, Jobindex, LinkedIn and Indeed individually. Signed-in sites start disabled.
+   optional ranking priorities such as PHP or AWS certification. Jobs mentioning any
+   of those terms get a boost in Best match order. Enable Jobnet, Jobindex, LinkedIn
+   and Indeed individually. Signed-in sites start disabled.
    **Sign in to job sites** opens JobFinder's browser; scans pause when sign-in or a
    person check is needed. OpenAI job evaluation also enables its web search.
    Automatic application/resume writing starts disabled (threshold 101); choose 0–100
@@ -84,6 +86,10 @@ Setup (also under Settings) guides you through six steps and remembers your plac
 6. **Schedule:** choose automatic checks or manual scanning, then finish. A new setup
    remains resumable until you finish explicitly. Existing users also review
    onboarding once, with their saved models, profile, searches and matches kept.
+
+Run `jobfinder tui` to follow the same setup steps in the terminal. Press `s` to reopen
+Setup or `j` to review ranked matches. Use `--database <file>` to open a specific database.
+Setup progress and preferences are shared with the desktop app.
 
 **Evaluate again** in Models refreshes hardware and fit estimates without changing
 assignments or downloading anything. **Run local check** loads the assigned downloaded

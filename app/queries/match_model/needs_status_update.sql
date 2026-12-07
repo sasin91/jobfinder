@@ -14,6 +14,7 @@ SELECT
     WHERE md.match_id = m.id
   ), '') AS "cv_name!: String",
   m.score,
+  m.score AS ranking_score,
   m.points,
   m.max_points,
   m.tag,

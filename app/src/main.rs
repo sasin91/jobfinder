@@ -13,6 +13,9 @@
 //!       active job search is searched for new posts, which are matched with the profile
 //!       (job_scan::scan_service, the same scan as the dashboard's Scan now)
 //!
+//!   jobfinder tui [--database path\to\jobfinder.sqlite]
+//!       runs setup and reviews scans and saved matches in the terminal
+//!
 //!   jobfinder cleanup [--database path\to\jobfinder.sqlite]
 //!       removes what the app keeps outside its own file, after saying what it found and asking:
 //!       the job scan's schedule, the API keys, and the downloaded and written folders next to the
@@ -154,6 +157,27 @@ fn remember_database(database: &Path) -> Result<(), String> {
     result.map_err(|e| format!("Couldn't save the database location in {}: {e}", setting.display()))
 }
 
+/// Which database a frontend opens and whether a first-run folder choice needs to be saved.
+fn launch_database(
+    explicit: Option<PathBuf>,
+    choose: impl FnOnce(&Path) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    if let Some(database) = explicit {
+        return Ok(Some((database, false)));
+    }
+    if let Some(database) = saved_database()? {
+        return Ok(Some((database, false)));
+    }
+    let default = db::default_path();
+    if default.exists() || from_recruiter::former_default_path().exists() {
+        return Ok(Some((default, false)));
+    }
+    Ok(choose(&default)?.map(|database| {
+        let remember = database != default;
+        (database, remember)
+    }))
+}
+
 fn choose_database(default: &Path) -> Option<PathBuf> {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
 
@@ -274,8 +298,8 @@ fn scan_control(command: &str, args: &[String]) -> ExitCode {
         let db = SqlitePool::connect_with(options).await?;
         if command == "widget-shortlist" {
             let clean = |value: &str| value.chars().filter(|ch| !ch.is_control()).take(160).collect::<String>();
-            let best = jobfinder::dashboard::best_shortlist(&db).await?;
-            let shortlist: Vec<_> = best.rows.into_iter().map(|job| {
+            let best = jobfinder::dashboard::widget_shortlist(&db).await?;
+            let shortlist: Vec<_> = best.into_iter().map(|job| {
                 let url = job.job_url.as_deref().and_then(|url| url::Url::parse(url).ok())
                     .filter(|url| matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none());
                 serde_json::json!({
@@ -585,25 +609,10 @@ fn run_server(args: &[String], task_manager: bool) -> ExitCode {
     // Double-clicked, the console would stand open behind the window; what the app says goes to
     // the log instead. Started from a terminal, it keeps printing there.
     hide_own_console();
-    let (database, remember) = if let Some(database) = database {
-        (database, false)
-    } else {
-        match saved_database() {
-            Err(why) => return failed(why),
-            Ok(Some(database)) => (database, false),
-            Ok(None) => {
-                let default = db::default_path();
-                if default.exists() || from_recruiter::former_default_path().exists() {
-                    (default, false)
-                } else {
-                    let Some(database) = choose_database(&default) else {
-                        return ExitCode::SUCCESS;
-                    };
-                    let remember = database != default;
-                    (database, remember)
-                }
-            }
-        }
+    let (database, remember) = match launch_database(database, |default| Ok(choose_database(default))) {
+        Ok(Some(choice)) => choice,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(why) => return failed(why),
     };
     let moved = from_recruiter::move_data_folder(&database);
     let data_folder = database.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();

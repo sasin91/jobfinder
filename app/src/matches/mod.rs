@@ -29,6 +29,7 @@ pub mod match_service;
 pub mod matcher;
 pub mod page_reader;
 pub mod pdf_writer;
+pub(crate) mod ranking_priorities;
 pub mod reject_button;
 pub mod reject_reason;
 mod rejection_feedback;

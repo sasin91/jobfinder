@@ -21,10 +21,10 @@ use super::match_model::{self, JOBNET_JOBLOG, LISTS, ListedMatch, NewMatch, SHOR
 use super::match_result::{Fresh, MatchResult};
 use super::matcher::{self, Matcher, Verdict, Verdicts};
 use super::page_reader::{self, Page};
-use super::rejection_feedback;
 use super::resume_comparison::ResumeComparison;
 use super::saved_match_row::{SavedMatchRow, TAILORED_CV};
 use super::{Job, Profile, apply_instructions, match_prompts, pdf_writer, reject_reason, seniority, taxonomy_lessons};
+use super::{ranking_priorities, rejection_feedback};
 use crate::account::account_model::JOB_EVALUATION;
 use crate::account::task_model;
 use crate::context::Context;
@@ -747,6 +747,7 @@ pub async fn match_jobs(
         ));
     }
     let mut read_cv = read_cv;
+    let priorities = ranking_priorities::load_for_batch(context.db()).await?;
     let mut answers = Vec::with_capacity(jobs.len());
     for (index, job) in jobs.iter().enumerate() {
         let step = format!("Job {} of {}: ", index + 1, jobs.len());
@@ -757,7 +758,16 @@ pub async fn match_jobs(
             cv_text,
             read_cv: read_cv.as_ref(),
         };
-        let answer = match_job(context, ask, &say_step).await;
+        let mut answer = match_job(context, ask, &say_step).await;
+        if let Ok(answer) = &mut answer {
+            let result = &answer.result;
+            answer.ranking_percent = ranking_priorities::rank(
+                priorities.as_ref(),
+                result.score.percent as f64 / 100.0,
+                [&result.heading, &result.job_text],
+            )
+            .map(super::match_score::percent);
+        }
         if let Ok(MatchAnswer {
             read_cv: Some(read), ..
         }) = &answer
@@ -777,6 +787,8 @@ pub struct MatchAnswer {
     /// The CV as read, to give back next time; None for the free match, which reads it itself.
     pub read_cv: Option<ReadCv>,
     pub result: MatchResult,
+    /// The sort score when a post matches a priority in a batch.
+    pub(crate) ranking_percent: Option<i64>,
     /// The same post was matched with the same CV before: result is that saved match.
     pub matched_before: bool,
     /// Why the match couldn't be saved, when it couldn't.
@@ -840,6 +852,7 @@ pub async fn match_job(context: &Context, ask: MatchAsk<'_>, say: Say<'_>) -> Re
         say("Matching…");
         return Ok(MatchAnswer {
             result: quick_match(context, &job_text, &job_url, cv_text).await?,
+            ranking_percent: None,
             fetched,
             read_cv: None,
             matched_before: false,
@@ -860,6 +873,7 @@ pub async fn match_job(context: &Context, ask: MatchAsk<'_>, say: Say<'_>) -> Re
     if let Some(id) = already_matched(context, cv_text, &job_text).await? {
         return Ok(MatchAnswer {
             result: saved_result(context, id).await?,
+            ranking_percent: None,
             fetched,
             read_cv: Some(read_cv),
             matched_before: true,
@@ -885,6 +899,7 @@ pub async fn match_job(context: &Context, ask: MatchAsk<'_>, say: Say<'_>) -> Re
     let result = ai_match_result(context, &request, &found).await?;
     Ok(MatchAnswer {
         result,
+        ranking_percent: None,
         fetched,
         read_cv: Some(read_cv),
         matched_before: false,
