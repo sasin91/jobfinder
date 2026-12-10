@@ -30,7 +30,7 @@ use crate::matches::joblog_panel::Logged;
 use crate::matches::match_model::{LISTS, SortOrder};
 use crate::matches::match_result::{MatchResult, OpeningLine, Section};
 use crate::matches::match_service::{
-    self, JobAsk, MAX_JOBS, MatchAnswer, MatchAsk, ReadCv, RejectOutcome, SavedMatchList, WriteAnswer,
+    self, JobAsk, MAX_JOBS, MatchAnswer, MatchAsk, ReadCv, ReevaluateAnswer, RejectOutcome, SavedMatchList, WriteAnswer,
 };
 use crate::matches::page_reader::Page as Fetched;
 use crate::matches::reject_button::{self, RejectButton};
@@ -250,6 +250,12 @@ pub enum Msg {
     /// A step of the match, as it starts.
     Matching(String),
     Matched(Arc<Result<MatchAnswer, String>>),
+    /// Re-evaluates saved match `id` against the current profile (or custom CV on Match a job).
+    Reevaluate(i64),
+    Reevaluated {
+        id: i64,
+        answer: Arc<Result<ReevaluateAnswer, String>>,
+    },
     AddJob,
     RemoveJob(usize),
     /// An edit in another job post's box.
@@ -459,6 +465,8 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         }
         Msg::Matching(step) => state.said = Some((Health::Neutral, step)),
         Msg::Matched(answer) => return matched(state, &answer),
+        Msg::Reevaluate(id) => return start_reevaluate(state, id, runner),
+        Msg::Reevaluated { id, answer } => return reevaluated(state, id, &answer),
         Msg::ListLoaded { more, list, .. } => match list {
             Ok(list) => {
                 if !more {
@@ -784,6 +792,7 @@ fn starts_work(msg: &Msg) -> bool {
         msg,
         Msg::Fetch
             | Msg::Match
+            | Msg::Reevaluate(_)
             | Msg::OpenRanked(_)
             | Msg::ChooseFile(_)
             | Msg::Reject
@@ -1038,7 +1047,7 @@ fn matched(state: &mut State, answer: &Result<MatchAnswer, String>) -> Task<Msg>
     state.said = if answer.matched_before {
         Some((
             Health::Neutral,
-            "You matched this post with this CV before, so this is the saved match. Change the CV or the post to match again."
+            "You matched this post with this CV before, so this is the saved match. Click Re-evaluate to score it again."
                 .to_string(),
         ))
     } else {
@@ -1053,6 +1062,50 @@ fn matched(state: &mut State, answer: &Result<MatchAnswer, String>) -> Task<Msg>
         return Task::done(Msg::Changed);
     }
     Task::none()
+}
+
+fn start_reevaluate(state: &mut State, id: i64, runner: &Runner) -> Task<Msg> {
+    state.busy = true;
+    state.said = Some((Health::Neutral, "Re-evaluating…".to_string()));
+    let cv_override = (state.page == Page::New && state.cv.own).then(|| state.cv.text());
+    runner.run_saying(
+        move |context, say| async move {
+            match_service::reevaluate_with_cv(&context, id, cv_override.as_deref(), &*say).await
+        },
+        move |step| match step {
+            Step::Said(line) => Msg::Matching(line),
+            Step::Done(answer) => Msg::Reevaluated {
+                id,
+                answer: Arc::new(answer.and_then(|answer| answer.map_err(|e| e.message))),
+            },
+        },
+    )
+}
+
+fn reevaluated(state: &mut State, id: i64, answer: &Result<ReevaluateAnswer, String>) -> Task<Msg> {
+    state.busy = false;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(why) => {
+            state.said = Some((Health::Attention, why.clone()));
+            return Task::none();
+        }
+    };
+    for shown in results_of(state, id) {
+        shown.result = answer.result.clone();
+        shown.filter = ALL;
+        if shown.docs.is_none() {
+            shown.docs = answer.result.documents.as_ref().map(Docs::new);
+        } else if let (Some(docs), Some(now)) = (shown.docs.as_mut(), &answer.result.documents) {
+            docs.availability(&now.boxes);
+        }
+    }
+    if let Some(batch) = state.batch.as_mut() {
+        batch.update_result(id, &answer.result);
+    }
+    state.said = Some((Health::Ready, answer.summary()));
+    state.list.read = None;
+    Task::done(Msg::Changed)
 }
 
 /// The fetched post in the job boxes.
@@ -1695,7 +1748,7 @@ fn result_view<'a>(
     job_post: Option<Element<'a, Msg>>,
 ) -> Element<'a, Msg> {
     let result = &shown.result;
-    let mut view = Column::new().spacing(GAP * 1.5).push(score_card(result));
+    let mut view = Column::new().spacing(GAP * 1.5).push(score_card(result, busy));
     if let Some(opening) = &result.opening {
         view = view.push(opening_bar(opening, busy));
     }
@@ -1815,8 +1868,11 @@ fn result_view<'a>(
     view.into()
 }
 
+/// The label of the button that re-evaluates a saved match.
+const REEVALUATE: &str = "Re-evaluate";
+
 /// The score, the job and how the score is made up.
-fn score_card(result: &MatchResult) -> Element<'_, Msg> {
+fn score_card(result: &MatchResult, busy: bool) -> Element<'_, Msg> {
     let score = &result.score;
     let mut under = row![
         container(text(score.tag_name.as_str()).size(style::CAPTION_SIZE))
@@ -1828,32 +1884,34 @@ fn score_card(result: &MatchResult) -> Element<'_, Msg> {
     if let Some(day) = result.saved_at.get(..10) {
         under = under.push(widgets::caption(format!("saved {day}")));
     }
-    widgets::card(
-        container(
-            row![
-                text(format!("{}%", score.percent))
-                    .font(style::semibold())
-                    .size(SCORE_SIZE),
-                column![
-                    text(if result.heading.is_empty() {
-                        "Untitled"
-                    } else {
-                        result.heading.as_str()
-                    })
-                    .font(style::semibold())
-                    .size(style::SECTION_SIZE),
-                    widgets::caption(result.parts.as_str()),
-                    under,
-                ]
-                .spacing(4)
-                .width(Fill),
-            ]
-            .spacing(20)
-            .align_y(Center),
-        )
-        .padding(CARD_PADDING)
-        .into(),
-    )
+    let mut header = row![
+        text(format!("{}%", score.percent))
+            .font(style::semibold())
+            .size(SCORE_SIZE),
+        column![
+            text(if result.heading.is_empty() {
+                "Untitled"
+            } else {
+                result.heading.as_str()
+            })
+            .font(style::semibold())
+            .size(style::SECTION_SIZE),
+            widgets::caption(result.parts.as_str()),
+            under,
+        ]
+        .spacing(4)
+        .width(Fill),
+    ]
+    .spacing(20)
+    .align_y(Center);
+    if let Some(id) = result.saved_id {
+        header = header.push(
+            button(text(REEVALUATE).size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!busy).then_some(Msg::Reevaluate(id))),
+        );
+    }
+    widgets::card(container(header).padding(CARD_PADDING).into())
 }
 
 /// A score tag's colours: top and good are good news, weak is not.
@@ -2201,6 +2259,7 @@ mod tests {
     fn work_waits_for_the_work_running() {
         assert!(starts_work(&Msg::Fetch));
         assert!(starts_work(&Msg::Match));
+        assert!(starts_work(&Msg::Reevaluate(1)));
         assert!(!starts_work(&Msg::JobUrl(String::new())));
         assert!(!starts_work(&Msg::Matching(String::new())));
     }

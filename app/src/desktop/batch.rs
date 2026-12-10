@@ -125,6 +125,19 @@ impl Batch {
             .ok()
             .map(|matched| &matched.result)
     }
+
+    /// Updates any row belonging to saved match `id` after it is re-evaluated.
+    pub fn update_result(&mut self, id: i64, result: &MatchResult) {
+        for entry in &mut self.entries {
+            if let Ok(matched) = &mut entry.outcome
+                && matched.result.saved_id == Some(id)
+            {
+                matched.row = BatchRow::from(result, &result.job_url);
+                matched.result = result.clone();
+                matched.ranking_percent = result.score.percent;
+            }
+        }
+    }
 }
 
 /// A post's label: its first line with text, cut to LABEL_LENGTH.

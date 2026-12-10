@@ -555,3 +555,81 @@ async fn a_failed_or_empty_opening_retry_keeps_the_first_letter() {
         );
     }
 }
+
+#[tokio::test]
+async fn reevaluating_a_saved_match_updates_score_preserves_documents_and_ignores_self_rejection() {
+    let (context, db, _) = with_model().await;
+    // Match 21 starts with score 0.86, company 'Firma <A/S>', a structured résumé (id 5), and 1 item.
+    // Record a joblog status and reject match 21 itself as irrelevant to verify re-evaluation
+    // preserves both and does not penalize match 21 for its own rejection.
+    match_service::save_joblog_status(&context, 21, "Soegt", true)
+        .await
+        .unwrap();
+    match_service::reject(&context, 21, &["irrelevant".to_string()], &[], false)
+        .await
+        .unwrap();
+    // Save a current profile so re-evaluate uses it.
+    db.execute(
+        "INSERT INTO profile (id, name, email, phone, title, location, about, created_at, updated_at)
+         VALUES (1, 'Mette Sørensen', 'mette@example.com', '', 'Udvikler', 'Slagelse', 'Built payment flows and PHP.', 1, 1);
+         INSERT INTO profile_lines (kind, text, sort_order) VALUES ('skill', 'PHP', 0);",
+    )
+    .await
+    .unwrap();
+
+    let steps = std::sync::Mutex::new(Vec::new());
+    let say = |step: &str| steps.lock().unwrap().push(step.to_string());
+    let answer = match_service::reevaluate(&context, 21, &say).await.unwrap();
+    assert_eq!(answer.previous_percent, 86);
+    assert_eq!(answer.result.saved_id, Some(21));
+    assert_eq!(answer.result.score.percent, 100);
+    assert!(
+        answer.summary().contains("86% → 100%"),
+        "unexpected summary: {}",
+        answer.summary()
+    );
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            "Reading the CV…",
+            "Reading the job post…",
+            "Matching: the taxonomy first, then the AI for what it can't decide…",
+        ]
+    );
+
+    let saved = match_model::find(&db, 21).await.unwrap().unwrap();
+    assert_eq!(saved.company, "Firma A/S");
+    assert_eq!(saved.score, 1.0);
+    assert!(saved.feedback_note.is_none(), "must not self-penalize own rejection");
+    assert_eq!(saved.resume_text.as_deref(), Some("Mette Sørensen"), "résumé preserved");
+    assert!(saved.resume_structured, "structured résumé preserved");
+    assert!(saved.rejected_at.is_some(), "rejection preserved");
+    assert_eq!(saved.jobnet_joblog.as_ref().map(|j| j.status.as_str()), Some("Soegt"));
+    assert!(
+        saved.cv_text.contains("Built payment flows"),
+        "updated to current profile"
+    );
+    assert!(saved.items.len() > 1, "verdicts replaced with new evaluation");
+}
+
+#[tokio::test]
+async fn reevaluating_a_tailored_resume_match_keeps_its_tailored_cv() {
+    let (context, db, _) = with_model().await;
+    db.execute(
+        "INSERT INTO profile (id, name, email, phone, title, location, about, created_at, updated_at)
+         VALUES (1, 'Other Person', '', '', 'Manager', 'Odense', 'Different profile text.', 1, 1);
+         INSERT INTO matches (id, job_title, company, job_url, job_text, score, points, max_points, tag, created_at)
+         VALUES (30, 'PHP-udvikler', 'Firma', NULL, 'Vi søger en PHP-udvikler.', 0.5, 5, 10, 'poor', 1760000300);
+         INSERT INTO documents (id, kind, name, text, written_at)
+         VALUES (30, 'cv', 'Mette Sørensen (tailored résumé)', 'Tailored CV: PHP and Built payment flows.', 1760000300);
+         INSERT INTO match_documents (match_id, document_id) VALUES (30, 30);",
+    )
+    .await
+    .unwrap();
+
+    let answer = match_service::reevaluate(&context, 30, &|_| {}).await.unwrap();
+    assert_eq!(answer.result.saved_id, Some(30));
+    let saved = match_model::find(&db, 30).await.unwrap().unwrap();
+    assert_eq!(saved.cv_name, "Mette Sørensen (tailored résumé)");
+    assert_eq!(saved.cv_text, "Tailored CV: PHP and Built payment flows.");
+}

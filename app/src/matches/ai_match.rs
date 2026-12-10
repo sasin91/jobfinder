@@ -64,6 +64,31 @@ pub async fn ai_match(
     profile: &Profile,
     known: IndexMap<String, KnownTerm>,
 ) -> Result<AiMatch, LlmException> {
+    run_match(matching, None, llm, new, profile, known).await
+}
+
+/// Re-evaluates existing saved match `id` against `new` and `profile`, replacing its score,
+/// verdicts, and linked CV in place while keeping its written documents, joblog status,
+/// rejections, and recordings.
+pub async fn reevaluate(
+    matching: &Matching<'_>,
+    id: i64,
+    llm: Option<&Llm>,
+    new: NewMatch<'_>,
+    profile: &Profile,
+    known: IndexMap<String, KnownTerm>,
+) -> Result<AiMatch, LlmException> {
+    run_match(matching, Some(id), llm, new, profile, known).await
+}
+
+async fn run_match(
+    matching: &Matching<'_>,
+    existing_id: Option<i64>,
+    llm: Option<&Llm>,
+    new: NewMatch<'_>,
+    profile: &Profile,
+    known: IndexMap<String, KnownTerm>,
+) -> Result<AiMatch, LlmException> {
     let job = new.job;
     let matcher = Matcher::new(matching.taxonomy, profile.clone(), known);
     let groups = matcher::criteria_for_post(job, new.job_text);
@@ -141,6 +166,7 @@ pub async fn ai_match(
     };
     Ok(score_and_save(
         matching,
+        existing_id,
         NewMatch { cv_name, ..new },
         groups,
         &verdicts,
@@ -201,9 +227,10 @@ fn grounded_verdict(
     verdict
 }
 
-/// The verdicts scored, and saved as the user's match.
+/// The verdicts scored, and saved as a new match or replacing `existing_id`.
 async fn score_and_save(
     matching: &Matching<'_>,
+    existing_id: Option<i64>,
     new: NewMatch<'_>,
     groups: Groups,
     verdicts: &Verdicts,
@@ -218,7 +245,7 @@ async fn score_and_save(
         score.tag = matcher::match_tag(score.index).to_string();
         score.feedback_note = Some(reason.to_string());
     }
-    rejection_feedback::adjust(matching.db, new.job, &mut score).await;
+    rejection_feedback::adjust_excluding(matching.db, new.job, &mut score, existing_id).await;
     // A followed company's override score has the last word on the tag, not on the percent.
     crate::companies::company_service::score_override(matching.db, &new.job.company, &mut score).await;
     let laya_summary = matcher::laya_summary(new.job, &groups, &verdicts);
@@ -239,20 +266,46 @@ async fn score_and_save(
     if new.job_text.trim().is_empty() || new.cv_text.trim().is_empty() {
         return answer;
     }
-    let saved = match_model::save(
-        matching.db,
-        new,
-        &answer.groups,
-        &answer.verdicts,
-        &answer.result,
-        matching.now,
-    )
-    .await;
-    match saved {
-        Ok(id) => answer.saved_id = Some(id),
-        Err(e) => {
-            crate::log_line!("match (saving a match): {e}");
-            answer.save_error = Some(format!("The match wasn't saved: {e}"));
+    match existing_id {
+        None => {
+            let saved = match_model::save(
+                matching.db,
+                new,
+                &answer.groups,
+                &answer.verdicts,
+                &answer.result,
+                matching.now,
+            )
+            .await;
+            match saved {
+                Ok(id) => answer.saved_id = Some(id),
+                Err(e) => {
+                    crate::log_line!("match (saving a match): {e}");
+                    answer.save_error = Some(format!("The match wasn't saved: {e}"));
+                }
+            }
+        }
+        Some(id) => {
+            let replaced = match_model::replace_evaluation(
+                matching.db,
+                id,
+                new,
+                &answer.groups,
+                &answer.verdicts,
+                &answer.result,
+                matching.now,
+            )
+            .await;
+            match replaced {
+                Ok(true) => answer.saved_id = Some(id),
+                Ok(false) => {
+                    answer.save_error = Some("That match was no longer found.".to_string());
+                }
+                Err(e) => {
+                    crate::log_line!("match (re-evaluating match {id}): {e}");
+                    answer.save_error = Some(format!("The match wasn't saved: {e}"));
+                }
+            }
         }
     }
     answer

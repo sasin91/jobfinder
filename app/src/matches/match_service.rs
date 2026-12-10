@@ -18,7 +18,8 @@ use super::joblog_panel::{JoblogPanel, Logged};
 use super::llm_key;
 use super::match_documents::{self, MatchDocuments};
 use super::match_model::{self, JOBNET_JOBLOG, LISTS, ListedMatch, NewMatch, SHORTLIST, SavedMatch, SortOrder};
-use super::match_result::{Fresh, MatchResult};
+use super::match_result::{Fresh, LayaLine, MatchResult};
+use super::match_score;
 use super::matcher::{self, Matcher, Verdict, Verdicts};
 use super::page_reader::{self, Page};
 use super::resume_comparison::ResumeComparison;
@@ -905,6 +906,162 @@ pub async fn match_job(context: &Context, ask: MatchAsk<'_>, say: Say<'_>) -> Re
         matched_before: false,
         save_error: found.save_error.clone().filter(|why| !why.is_empty()),
     })
+}
+
+/// What reevaluate came to: the updated saved match and its previous score.
+#[derive(Debug, Clone)]
+pub struct ReevaluateAnswer {
+    pub result: MatchResult,
+    pub previous_percent: i64,
+    pub previous_tag: String,
+}
+
+impl ReevaluateAnswer {
+    /// A short summary of the score change for status banners and CLI output.
+    pub fn summary(&self) -> String {
+        let now = self.result.score.percent;
+        let tag = &self.result.score.tag_name;
+        if self.previous_percent == now {
+            format!("Re-evaluated: still {now}% ({tag}).")
+        } else {
+            format!("Re-evaluated: {}% → {now}% ({tag}).", self.previous_percent)
+        }
+    }
+}
+
+/// Re-evaluates saved match `id` against the user's current profile (or the match's own CV for a
+/// tailored résumé match, or when no profile is saved), replacing its score and verdicts in place
+/// while preserving written documents, joblog status, rejections, and recordings.
+pub async fn reevaluate(context: &Context, id: i64, say: Say<'_>) -> Result<ReevaluateAnswer, ServiceError> {
+    reevaluate_with_cv(context, id, None, say).await
+}
+
+/// Like [`reevaluate`], optionally using `cv_override` instead of the current profile (for a
+/// custom CV pasted on Match a job).
+pub async fn reevaluate_with_cv(
+    context: &Context,
+    id: i64,
+    cv_override: Option<&str>,
+    say: Say<'_>,
+) -> Result<ReevaluateAnswer, ServiceError> {
+    let found = saved_match(context, id).await?;
+    let previous_percent = match_score::percent(found.score);
+    let previous_tag = found.tag.clone();
+    let job_url = found.job_url.clone().unwrap_or_default();
+    let what = format!("Re-evaluating {}", job_label(&found));
+    let work = async {
+        let job_text = if !found.job_text.trim().is_empty() {
+            found.job_text.trim().to_string()
+        } else if is_link(&job_url) {
+            say("Fetching the job post…");
+            let page = fetch_job(context, &job_url).await?;
+            let text = page.text.trim().to_string();
+            if text.is_empty() {
+                return Err(ServiceError::new(
+                    ErrorKind::Invalid,
+                    "The job post page had no text to evaluate.",
+                ));
+            }
+            text
+        } else {
+            return Err(ServiceError::new(
+                ErrorKind::Invalid,
+                "This match has no job post text to re-evaluate.",
+            ));
+        };
+
+        let (cv_text, cv_name) = resolve_reevaluate_cv(context, &found, cv_override).await?;
+        let uses = llm_key::ai_uses(context).await?;
+        say("Reading the CV…");
+        let profile = extract_cv(context, &cv_text).await?;
+        say("Reading the job post…");
+        let job = extract_job(context, &job_text).await?;
+        say(if uses.job_evaluation {
+            "Matching: the taxonomy first, then the AI for what it can't decide…"
+        } else {
+            "Matching with the taxonomy…"
+        });
+
+        let keyed = match llm_key::llm_settings(context, JOB_EVALUATION).await? {
+            Some(_) => Some(llm_key::llm(context, &task_model::JUDGE).await?),
+            None => None,
+        };
+        let taxonomy = context.taxonomy();
+        let matching = Matching {
+            db: context.db(),
+            taxonomy: &taxonomy,
+            now: chrono::Utc::now().timestamp(),
+            laya: context.laya.as_ref(),
+        };
+        let request = MatchRequest {
+            job,
+            cv_name,
+            profile,
+            job_text,
+            job_url,
+            cv_text,
+        };
+        let new = NewMatch {
+            job: &request.job,
+            job_url: &request.job_url,
+            job_text: &request.job_text,
+            cv_name: &request.cv_name,
+            cv_text: &request.cv_text,
+        };
+        let llm = keyed.as_ref().map(|keyed| &keyed.llm);
+        let evaluated = ai_match::reevaluate(&matching, id, llm, new, &request.profile, Default::default())
+            .await
+            .map_err(|e| ServiceError::llm("match/reevaluate", &e))?;
+        if let Some(why) = evaluated.save_error.as_deref().filter(|why| !why.is_empty()) {
+            return Err(ServiceError::failed("match/reevaluate", why));
+        }
+        if let Some(keyed) = &keyed {
+            learn_from_match(context, &taxonomy, &request, &evaluated, id, &keyed.written_by).await;
+        }
+        let mut result = saved_result(context, id).await?;
+        result.laya = LayaLine::from(&evaluated.laya_reading);
+        result.soft_skills = evaluated.soft_skills;
+        Ok(ReevaluateAnswer {
+            result,
+            previous_percent,
+            previous_tag,
+        })
+    };
+    Arc::clone(&context.running)
+        .run(WorkKind::Matching, what, work)
+        .await
+        .map_err(|Stopped| ServiceError::failed("match/reevaluate", Stopped::SAID))?
+}
+
+async fn resolve_reevaluate_cv(
+    context: &Context,
+    found: &SavedMatch,
+    cv_override: Option<&str>,
+) -> Result<(String, String), ServiceError> {
+    if let Some(custom) = cv_override.map(str::trim).filter(|text| !text.is_empty()) {
+        return Ok((custom.to_string(), String::new()));
+    }
+    if found.cv_name.ends_with(TAILORED_CV) && !found.cv_text.trim().is_empty() {
+        return Ok((found.cv_text.trim().to_string(), found.cv_name.clone()));
+    }
+    if let Some(profile_text) = profile::text_for_user(context.db()).await?
+        && !profile_text.trim().is_empty()
+    {
+        let profile_name = crate::job_scan::scan_service::PROFILE_CV_NAME;
+        let cv_name = if found.cv_name == profile_name || found.cv_name.is_empty() {
+            profile_name.to_string()
+        } else {
+            String::new()
+        };
+        return Ok((profile_text.trim().to_string(), cv_name));
+    }
+    if !found.cv_text.trim().is_empty() {
+        return Ok((found.cv_text.trim().to_string(), found.cv_name.clone()));
+    }
+    Err(ServiceError::new(
+        ErrorKind::Invalid,
+        "There is no CV or profile to evaluate this match against.",
+    ))
 }
 
 /// What a writing does when the one who asked for it stops waiting.

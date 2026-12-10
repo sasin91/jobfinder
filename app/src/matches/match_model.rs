@@ -353,6 +353,108 @@ pub async fn save(
     .last_insert_rowid();
     let cv_id = saved_cv(&mut tx, &cv_name, new.cv_text, now).await?;
     link_document(&mut tx, id, cv_id).await?;
+    insert_items(&mut tx, id, groups, verdicts).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Replaces the evaluation of an existing saved match (score, items, ranking score, title/company
+/// when read, and linked CV) while preserving its id, saved date, written documents, joblog
+/// integration, rejections, recordings, and closed/open state. Returns `false` if no match with
+/// `id` exists.
+pub async fn replace_evaluation(
+    db: &SqlitePool,
+    id: i64,
+    new: NewMatch<'_>,
+    groups: &Groups,
+    verdicts: &Verdicts,
+    score: &Score,
+    now: i64,
+) -> sqlx::Result<bool> {
+    let mut tx = crate::db::write_transaction(db).await?;
+    let existing: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT job_title, company, deadline FROM matches WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((existing_title, existing_company, existing_deadline)) = existing else {
+        return Ok(false);
+    };
+    let job_title = if new.job.job_title.trim().is_empty() {
+        existing_title
+    } else {
+        cut(&new.job.job_title, lengths::NAME)
+    };
+    let company = if new.job.company.trim().is_empty() {
+        existing_company
+    } else {
+        cut(&new.job.company, lengths::NAME)
+    };
+    let cv_name = cut(new.cv_name, lengths::NAME);
+    let deadline = super::still_open::deadline_of(new.job_text, now).or(existing_deadline);
+    let index = match_score::round_to(score.index, SCORE_DECIMALS);
+    let feedback_note = score.feedback_note.as_deref();
+    let priorities = ranking_priorities::read(&mut tx).await?;
+    let priority_pattern = ranking_priorities::pattern(&priorities);
+    let ranking_score =
+        ranking_priorities::rank(priority_pattern.as_ref(), index, [&job_title, &company, new.job_text]);
+
+    sqlx::query(
+        "UPDATE matches
+         SET job_title = ?2,
+             company = ?3,
+             job_text = ?4,
+             score = ?5,
+             points = ?6,
+             max_points = ?7,
+             tag = ?8,
+             deadline = ?9,
+             feedback_note = ?10,
+             ranking_score = ?11
+         WHERE id = ?1",
+    )
+    .bind(id)
+    .bind(&job_title)
+    .bind(&company)
+    .bind(new.job_text)
+    .bind(index)
+    .bind(score.rank)
+    .bind(score.total)
+    .bind(&score.tag)
+    .bind(&deadline)
+    .bind(feedback_note)
+    .bind(ranking_score)
+    .execute(&mut *tx)
+    .await?;
+
+    let cv_id = saved_cv(&mut tx, &cv_name, new.cv_text, now).await?;
+    sqlx::query("INSERT OR IGNORE INTO match_documents (match_id, document_id) VALUES (?1, ?2)")
+        .bind(id)
+        .bind(cv_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM match_documents
+         WHERE match_id = ?1
+           AND document_id <> ?2
+           AND document_id IN (SELECT id FROM documents WHERE kind = ?3)",
+    )
+    .bind(id)
+    .bind(cv_id)
+    .bind(CV)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM match_items WHERE match_id = ?1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    insert_items(&mut tx, id, groups, verdicts).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn insert_items(tx: &mut SqliteConnection, id: i64, groups: &Groups, verdicts: &Verdicts) -> sqlx::Result<()> {
     let mut order: i64 = 0;
     for (criterion, list) in groups {
         for item in list {
@@ -376,8 +478,7 @@ pub async fn save(
             order += 1;
         }
     }
-    tx.commit().await?;
-    Ok(id)
+    Ok(())
 }
 
 impl SavedItem {
@@ -1497,5 +1598,159 @@ mod tests {
         for answer in answers {
             assert!(answer.unwrap(), "every request is for the user's own match");
         }
+    }
+
+    #[tokio::test]
+    async fn replacing_an_evaluation_updates_score_items_and_cv_while_preserving_documents_and_status() {
+        let db = db::open_in_memory().await.unwrap();
+        let initial_id = save(
+            &db,
+            NewMatch {
+                job: &Job {
+                    job_title: "Backend developer".into(),
+                    company: "Acme".into(),
+                    ..Job::default()
+                },
+                job_url: "https://example.com/job/1",
+                job_text: "Looking for Rust and PHP developer",
+                cv_name: "Your profile",
+                cv_text: "Old CV: PHP only",
+            },
+            &Groups::from([(
+                "requirements".to_string(),
+                vec![super::super::matcher::Item {
+                    id: "r0".into(),
+                    kind: "skill".into(),
+                    text: "Rust".into(),
+                    english: Some("Rust".into()),
+                    min_years: None,
+                    min_level: None,
+                    alternatives: None,
+                }],
+            )]),
+            &Verdicts::from([(
+                "r0".to_string(),
+                super::super::matcher::Verdict {
+                    verdict: "missing".into(),
+                    by: "taxonomy".into(),
+                    method: "not_found".into(),
+                    evidence: String::new(),
+                    reason: "Not named.".into(),
+                },
+            )]),
+            &Score {
+                rank: 50,
+                total: 100,
+                index: 0.50,
+                tag: "poor".into(),
+                parts: Default::default(),
+                feedback_note: None,
+            },
+            1000,
+        )
+        .await
+        .unwrap();
+
+        save_application(&db, initial_id, "Dear Acme", "local/model", "", 1100)
+            .await
+            .unwrap();
+        save_integration(&db, initial_id, JOBNET_JOBLOG, "Soegt", true, true, Some("ext-1"), 1200)
+            .await
+            .unwrap();
+
+        let replaced = replace_evaluation(
+            &db,
+            initial_id,
+            NewMatch {
+                job: &Job {
+                    job_title: "Senior Backend developer".into(),
+                    company: String::new(), // empty keeps existing company
+                    ..Job::default()
+                },
+                job_url: "https://example.com/job/1",
+                job_text: "Looking for Rust and PHP developer",
+                cv_name: "Your profile",
+                cv_text: "Updated CV: Rust and PHP",
+            },
+            &Groups::from([(
+                "requirements".to_string(),
+                vec![super::super::matcher::Item {
+                    id: "r0".into(),
+                    kind: "skill".into(),
+                    text: "Rust".into(),
+                    english: Some("Rust".into()),
+                    min_years: None,
+                    min_level: None,
+                    alternatives: None,
+                }],
+            )]),
+            &Verdicts::from([(
+                "r0".to_string(),
+                super::super::matcher::Verdict {
+                    verdict: "met".into(),
+                    by: "taxonomy".into(),
+                    method: "exact".into(),
+                    evidence: "Rust".into(),
+                    reason: "Named in the CV.".into(),
+                },
+            )]),
+            &Score {
+                rank: 95,
+                total: 100,
+                index: 0.95,
+                tag: "top".into(),
+                parts: Default::default(),
+                feedback_note: None,
+            },
+            2000,
+        )
+        .await
+        .unwrap();
+        assert!(replaced);
+
+        let updated = find(&db, initial_id).await.unwrap().unwrap();
+        assert_eq!(updated.created_at, 1000, "saved date preserved");
+        assert_eq!(updated.job_title, "Senior Backend developer");
+        assert_eq!(updated.company, "Acme", "existing company kept when new is empty");
+        assert_eq!(updated.score, 0.95);
+        assert_eq!(updated.tag, "top");
+        assert_eq!(updated.cv_text, "Updated CV: Rust and PHP");
+        assert_eq!(updated.items.len(), 1);
+        assert_eq!(updated.items[0].verdict, "met");
+        assert_eq!(updated.application_text.as_deref(), Some("Dear Acme"));
+        assert_eq!(updated.jobnet_joblog.as_ref().map(|j| j.status.as_str()), Some("Soegt"));
+
+        // Orphaned old CV document was cleaned up by trigger.
+        let cv_docs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE kind = 'cv'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(cv_docs, 1);
+
+        let missing = replace_evaluation(
+            &db,
+            9999,
+            NewMatch {
+                job: &Job::default(),
+                job_url: "",
+                job_text: "post",
+                cv_name: "CV",
+                cv_text: "cv",
+            },
+            &Groups::new(),
+            &Verdicts::new(),
+            &Score {
+                rank: 0,
+                total: 0,
+                index: 0.0,
+                tag: "poor".into(),
+                parts: Default::default(),
+                feedback_note: None,
+            },
+            2000,
+        )
+        .await
+        .unwrap();
+        assert!(!missing);
     }
 }

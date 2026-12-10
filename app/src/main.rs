@@ -14,7 +14,7 @@
 //!       (job_scan::scan_service, the same scan as the dashboard's Scan now)
 //!
 //!   jobfinder tui [--database path\to\jobfinder.sqlite]
-//!       runs setup and reviews scans and saved matches in the terminal
+//!       runs setup, reviews the shortlist, scans, and full desktop workflows in the terminal
 //!
 //!   jobfinder cleanup [--database path\to\jobfinder.sqlite]
 //!       removes what the app keeps outside its own file, after saying what it found and asking:
@@ -63,6 +63,7 @@ const USAGE: &str = "usage: jobfinder [--database <file>]
        jobfinder tui [--database <file>] [--port <port>]
        jobfinder --desktop [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder scan [--database <file>]
+       jobfinder re-evaluate <match-id> [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder cleanup [--database <file>]
        jobfinder scan-status [--database <file>]
        jobfinder scan-pause | scan-resume | scan-stop [--database <file>]
@@ -90,6 +91,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("scan") => run_scan(&args[1..]),
+        Some("re-evaluate" | "reevaluate") => run_reevaluate(&args[1..]),
         Some("tui") => launch::tui(&args[1..]),
         Some("--desktop") => run_server(&args[1..], instance::FrontTarget::Window),
         Some("task-manager") => run_server(&args[1..], instance::FrontTarget::TaskManager),
@@ -737,6 +739,118 @@ fn scan_control(command: &str, args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Scan status unavailable: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `jobfinder re-evaluate <match-id>`: re-evaluates a saved match in place against the current
+/// profile (or its tailored résumé) and prints the updated score.
+fn run_reevaluate(args: &[String]) -> ExitCode {
+    const REEVALUATE_USAGE: &str =
+        "usage: jobfinder re-evaluate <match-id> [--database <file>] [--laya <folder>] [--llama <folder>]";
+
+    let mut database: Option<PathBuf> = None;
+    let mut laya: Option<PathBuf> = None;
+    let mut llama: Option<PathBuf> = None;
+    let mut match_id: Option<i64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{REEVALUATE_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--laya" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{REEVALUATE_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                laya = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--llama" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{REEVALUATE_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                llama = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "-h" | "--help" | "help" => {
+                println!("{REEVALUATE_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            raw if match_id.is_none() => match raw.parse::<i64>() {
+                Ok(id) => {
+                    match_id = Some(id);
+                    i += 1;
+                }
+                Err(_) => {
+                    eprintln!("Invalid match id: {raw}\n{REEVALUATE_USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {
+                eprintln!("{REEVALUATE_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(id) = match_id else {
+        eprintln!("{REEVALUATE_USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let database = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let moved = from_recruiter::move_data_folder(&database);
+    open_log(database.parent().unwrap_or(Path::new(".")));
+    if let Err(why) = said_move(moved) {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
+    let Ok(_held) = cleanup::hold(&database, cleanup::Hold::Running) else {
+        eprintln!(
+            "JobFinder's cleanup is running on {}, so match #{id} couldn't be re-evaluated.",
+            database.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    let context = match app_context(runtime.handle(), &database, laya, llama) {
+        Ok(context) => context,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let say = |step: &str| println!("{step}");
+    match runtime.block_on(jobfinder::matches::match_service::reevaluate(&context, id, &say)) {
+        Ok(answer) => {
+            let heading = if answer.result.heading.is_empty() {
+                format!("#{id}")
+            } else {
+                format!("#{id} ({})", answer.result.heading)
+            };
+            println!("{heading}: {}", answer.summary());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Couldn't re-evaluate match #{id}: {}", e.message);
             ExitCode::FAILURE
         }
     }

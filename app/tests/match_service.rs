@@ -402,3 +402,35 @@ fn the_free_reader_takes_the_confirmed_years_over_the_dates() {
     let confirmed = "Kim\nYears of professional work: 9\n\nOwn site\n2010 - nu\n\nDeveloper\n2017 - nu";
     assert_eq!(FreeReader::new(&TAXONOMY, now).cv(confirmed).experience_years, 9);
 }
+
+#[tokio::test]
+async fn reevaluating_without_an_ai_key_updates_with_the_free_reader_and_current_profile() {
+    let context = context().await;
+    // Update match 21's job text to require PHP and Docker, and give the user a profile with both.
+    context
+        .db()
+        .execute(
+            "UPDATE matches SET job_text = 'PHP-udvikler\nDin profil\n- Erfaring med PHP\n- Kendskab til Docker', score = 0.5, points = 5, max_points = 10, tag = 'poor' WHERE id = 21;
+             INSERT INTO profile (id, name, email, phone, title, location, about, created_at, updated_at)
+             VALUES (1, 'Mette', '', '', 'PHP-udvikler', '', 'Erfaring med PHP og Docker.', 1, 1);
+             INSERT INTO profile_lines (kind, text, sort_order) VALUES ('skill', 'PHP', 0), ('skill', 'Docker', 1);",
+        )
+        .await
+        .unwrap();
+
+    let answer = match_service::reevaluate(&context, 21, &|_| {}).await.unwrap();
+    assert_eq!(answer.previous_percent, 50);
+    assert!(answer.result.score.percent > 50, "got {}", answer.result.score.percent);
+    assert!(answer.summary().starts_with("Re-evaluated: 50% → "));
+
+    let not_found = match_service::reevaluate(&context, 999, &|_| {}).await.unwrap_err();
+    assert_eq!(not_found.kind, ErrorKind::NotFound);
+
+    context
+        .db()
+        .execute("UPDATE matches SET job_text = '', job_url = NULL WHERE id = 21")
+        .await
+        .unwrap();
+    let empty_post = match_service::reevaluate(&context, 21, &|_| {}).await.unwrap_err();
+    assert_eq!(empty_post.kind, ErrorKind::Invalid);
+}
