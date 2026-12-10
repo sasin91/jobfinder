@@ -19,6 +19,7 @@ use crossterm::{
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
+use jobfinder::dashboard::Health;
 use jobfinder::desktop::style as gui_style;
 use jobfinder::setup::setup_steps::Step;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -237,6 +238,14 @@ pub(super) enum Tone {
 }
 
 impl Tone {
+    pub(super) fn from_health(health: Health) -> Self {
+        match health {
+            Health::Ready => Self::Ok,
+            Health::Attention => Self::Warn,
+            Health::Neutral => Self::Muted,
+        }
+    }
+
     fn color(self, theme: &Theme) -> Color {
         match self {
             Self::Normal => theme.fg,
@@ -884,19 +893,38 @@ pub(super) fn confirm(prompt: &str, default: bool, affirmative: &str, negative: 
 
 /// Present a multi-line text editor via `gum write` (or `.`-terminated paste fallback).
 pub(super) fn write_text(header: &str, placeholder: &str) -> UiResult<String> {
+    write_text_initial(header, placeholder, "")
+}
+
+/// Present a multi-line text editor pre-filled with `initial`.
+/// Uses `gum write` for short texts, or `$VISUAL`/`$EDITOR` for longer documents.
+pub(super) fn write_text_initial(header: &str, placeholder: &str, initial: &str) -> UiResult<String> {
+    if initial.len() > 4000 {
+        return edit_in_editor(initial, ".txt");
+    }
     if has_gum() {
         let layout = Layout::measure();
         let full_header = format!("{} (Ctrl+D to finish · Esc to cancel)", sanitize_inline(header));
         let mut cmd = gum_command("write");
         cmd.arg("--no-show-help")
-            .arg("--height=10")
+            .arg("--char-limit=0")
+            .arg("--height=12")
             .arg(format!("--width={}", layout.width))
             .arg(format!("--padding={}", layout.gum_padding()))
             .arg(format!("--header={full_header}"))
             .arg(format!("--placeholder={}", sanitize_inline(placeholder)));
+        if !initial.is_empty() {
+            cmd.arg(format!("--value={initial}"));
+        }
         return run_gum_interactive(cmd);
     }
 
+    if !initial.is_empty() {
+        if let Ok(edited) = edit_in_editor(initial, ".txt") {
+            return Ok(edited);
+        }
+        card(Some("Current text"), &initial.lines().map(ToOwned::to_owned).collect::<Vec<_>>(), Tone::Muted);
+    }
     paragraph(&format!("{header} Enter a line containing only . to finish."), Tone::Muted);
     let mut text = String::new();
     loop {
@@ -906,6 +934,74 @@ pub(super) fn write_text(header: &str, placeholder: &str) -> UiResult<String> {
         }
         text.push_str(&value);
     }
+}
+
+/// Edit text in the user's preferred terminal editor (`$VISUAL`, `$EDITOR`, `nano`, or `vi`).
+pub(super) fn edit_in_editor(initial: &str, suffix: &str) -> UiResult<String> {
+    let mut temp = tempfile::Builder::new()
+        .prefix("jobfinder-")
+        .suffix(suffix)
+        .tempfile()?;
+    temp.write_all(initial.as_bytes())?;
+    temp.flush()?;
+    let path = temp.path().to_path_buf();
+
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "nano".into() });
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let args: Vec<&str> = parts.collect();
+
+    let status = Command::new(program)
+        .args(&args)
+        .arg(&path)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    let status = match status {
+        Ok(s) => s,
+        Err(_) if program != "vi" && !cfg!(windows) => Command::new("vi")
+            .arg(&path)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()?,
+        Err(err) => return Err(Abort::Error(format!("Could not open editor '{program}': {err}"))),
+    };
+    if !status.success() {
+        return Err(Abort::Back);
+    }
+    let updated = std::fs::read_to_string(&path)?;
+    Ok(updated)
+}
+
+/// Open a URL (job post, mailto:, edge://extensions, etc.) in the default browser or handler.
+pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
+    webbrowser::open(url).map_err(|e| format!("Couldn't open the browser ({e}). Open {url} yourself."))
+}
+
+/// Render a Unicode QR code in the terminal using `qrencode` if installed.
+pub(super) fn render_qr(content: &str) -> Option<String> {
+    let mut child = Command::new("qrencode")
+        .args(["-t", "UTF8", "-m", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(content.as_bytes());
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Present an interactive file or directory browser via `gum file` (or path input fallback).
@@ -973,6 +1069,7 @@ pub(super) fn pager(title: &str, content: &str) -> UiResult<()> {
 
     let lines: Vec<String> = cleaned.lines().map(ToOwned::to_owned).collect();
     card(Some(title), &lines, Tone::Normal);
+    let _ = pause("Press Enter to continue");
     Ok(())
 }
 

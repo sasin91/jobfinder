@@ -18,8 +18,6 @@ use jobfinder::llama::model_choice::{self, Fit};
 use jobfinder::llm::{ANTHROPIC, LOCAL, OPENAI};
 use jobfinder::matches::document_box::APPLICATION;
 use jobfinder::matches::document_writer::WritingPreference;
-use jobfinder::matches::match_model;
-use jobfinder::matches::saved_match_row::SavedMatchRow;
 use jobfinder::matches::{llm_key, match_service};
 use jobfinder::scan_schedule::INTERVALS;
 use jobfinder::setup::{
@@ -107,20 +105,22 @@ pub fn choose_database(default: &Path) -> std::result::Result<Option<PathBuf>, S
 
 pub(super) fn run(
     runtime: &tokio::runtime::Runtime,
+    context: &Arc<Context>,
     database: &Path,
     port: u16,
+    initial_step: Option<Step>,
 ) -> std::result::Result<bool, String> {
-    super::super::open_log(database.parent().unwrap_or(Path::new(".")));
-    let context = Arc::new(super::super::app_context(runtime.handle(), database, None, None)?);
     runtime.block_on(async {
         let saved = progress::read(context.db()).await.map_err(|e| e.to_string())?;
-        let step = if saved.completed {
-            Step::Storage
-        } else {
-            Step::from_index(saved.current_step)
-        };
-        setup_steps::visit(&context, step).await.map_err(|e| e.to_string())?;
-        setup(&context, database, port, step).await?;
+        let step = initial_step.unwrap_or_else(|| {
+            if saved.completed {
+                Step::Storage
+            } else {
+                Step::from_index(saved.current_step)
+            }
+        });
+        setup_steps::visit(context, step).await.map_err(|e| e.to_string())?;
+        setup(context, database, port, step).await?;
         Ok(progress::read(context.db()).await.map_err(|e| e.to_string())?.completed)
     })
 }
@@ -999,6 +999,15 @@ async fn jobs_and_sites(context: &Context, mut notice: Option<(Tone, String)>) -
                 Tone::Normal,
             ),
             (
+                "Auto-write top",
+                if step.auto_write_top == "0" {
+                    "Off (0)".into()
+                } else {
+                    format!("Top {} per scan (after matching)", step.auto_write_top)
+                },
+                Tone::Normal,
+            ),
+            (
                 "Companies",
                 if step.companies.is_empty() {
                     "None followed".into()
@@ -1074,6 +1083,7 @@ async fn jobs_and_sites(context: &Context, mut notice: Option<(Tone, String)>) -
 async fn edit_search_form(context: &Context, step: &setup_steps::SearchStep) -> Result<String> {
     let mut form = step.form.clone();
     let mut priorities = step.ranking_priorities.clone();
+    let mut auto_write_top = step.auto_write_top.clone();
     let mut validation_errors: Vec<String> = Vec::new();
 
     loop {
@@ -1156,8 +1166,14 @@ async fn edit_search_form(context: &Context, step: &setup_steps::SearchStep) -> 
             &form.tailor_from_score,
             false,
         )?;
+        auto_write_top = ui::input(
+            "Top matches to auto-write per scan",
+            "Default 3; 0 for off (written after all matches are found)",
+            &auto_write_top,
+            false,
+        )?;
 
-        match setup_steps::save_search(context, step, form.clone(), &priorities).await {
+        match setup_steps::save_search(context, step, form.clone(), &priorities, &auto_write_top).await {
             Ok(()) => return Ok("Your job search and ranking priorities are saved.".into()),
             Err(SaveError::Invalid(errors)) => validation_errors = errors,
             Err(SaveError::Failed(error)) => return Err(error.into()),
@@ -1501,6 +1517,18 @@ async fn render_review_summary(context: &Context, status_msg: Option<&str>) -> R
             if cv_info.filled.is_some() { Tone::Ok } else { Tone::Muted },
         ),
         ("Job search", search_summary, Tone::Normal),
+        (
+            "Auto-write",
+            if search.form.tailor_from_score == "101" || search.auto_write_top == "0" {
+                "Manual only".into()
+            } else {
+                format!(
+                    "Top {} per scan (score ≥ {}%)",
+                    search.auto_write_top, search.form.tailor_from_score
+                )
+            },
+            Tone::Normal,
+        ),
         ("First scan", scan_summary, Tone::Normal),
         ("Schedule", schedule_summary, Tone::Accent),
     ];
@@ -1510,47 +1538,6 @@ async fn render_review_summary(context: &Context, status_msg: Option<&str>) -> R
     ui::kv_table(&review_rows);
     println!();
     Ok(())
-}
-
-pub(super) async fn review_jobs(pool: &sqlx::SqlitePool) -> std::result::Result<(), String> {
-    match show_jobs(pool).await {
-        Ok(()) | Err(Flow::Back | Flow::Later) => Ok(()),
-        Err(Flow::Error(error)) => Err(error),
-    }
-}
-
-async fn show_jobs(pool: &sqlx::SqlitePool) -> Result<()> {
-    let mut after = String::new();
-    loop {
-        let page = match_model::best_first(pool, 20, &after, "all").await?;
-        ui::draw_banner(Some("Saved matches · Best match"));
-        if page.rows.is_empty() {
-            ui::notice(Tone::Muted, "No saved matches yet.");
-        } else {
-            let rows: Vec<Vec<Cell>> = page
-                .rows
-                .iter()
-                .map(|raw| {
-                    let row = SavedMatchRow::from(raw);
-                    vec![
-                        Cell::styled(format!("#{}", row.id), Tone::Accent),
-                        Cell::styled(row.title, Tone::Bright),
-                        Cell::plain(row.about),
-                    ]
-                })
-                .collect();
-            ui::table(&["ID", "Match", "Details"], &rows);
-        }
-        println!();
-        let Some(next) = page.next else {
-            let _ = ui::pause("Press Enter to return to the dashboard");
-            return Ok(());
-        };
-        if !ui::confirm("Show more saved matches?", false, "Next page", "Back to dashboard")? {
-            return Ok(());
-        }
-        after = next;
-    }
 }
 
 async fn show_posts(context: &Context, id: i64) -> Result<()> {

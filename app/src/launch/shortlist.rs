@@ -1,0 +1,3137 @@
+//! Shortlist, match lists, match detail, documents (with PR-style comments & diffs),
+//! Apply delivery, Jobnet joblog, Calls & notes recordings, and manual single/batch matching.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use jobfinder::context::Context;
+use jobfinder::mail::service::{self as mail_service, ApplicationDraftRequest};
+use jobfinder::matches::application_delivery::{self, EMAIL};
+use jobfinder::matches::batch_row::BatchRow;
+use jobfinder::matches::cvr::{self, CvrAddress};
+use jobfinder::matches::document_box::{APPLICATION, DocumentBox, RESUME};
+use jobfinder::matches::document_question::Question;
+use jobfinder::matches::document_writer::{By, Comment, Revision, Said};
+use jobfinder::matches::joblog;
+use jobfinder::matches::joblog_panel::{self, JoblogPanel};
+use jobfinder::matches::match_model::{LISTS, SHORTLIST, SortOrder};
+use jobfinder::matches::match_result::{MatchResult, Section};
+use jobfinder::matches::match_service::{
+    self, JobAsk, MAX_JOBS, MatchAnswer, MatchAsk, ReadCv, RejectOutcome, WriteAnswer,
+};
+use jobfinder::matches::reject_reason;
+use jobfinder::matches::resume_comparison::ResumeComparison;
+use jobfinder::matches::still_open;
+use jobfinder::matches::text_changes::{self, Change};
+use jobfinder::matches::verdict_row::VerdictRow;
+use jobfinder::profile;
+use jobfinder::recordings::recording_service;
+
+use super::ui::{self, Abort, Cell, Choice, Tone};
+
+const SORT_ORDERS: [SortOrder; 3] = [SortOrder::Best, SortOrder::Newest, SortOrder::Oldest];
+
+const CVR_COMPANY: &str = "name";
+const CVR_ADDRESS: &str = "companyAddress";
+const CVR_POSTCODE: &str = "postalCodeAndCity";
+const CVR_COUNTRY: &str = "companyCountry";
+const CVR_UNKNOWN_POSTCODE: &str = "unknownPostalOrCity";
+
+/// Tracks match re-evaluations running in the background so the user can return to the shortlist
+/// and browse other matches without waiting for the LLM.
+#[derive(Default)]
+struct ReevalState {
+    running: BTreeMap<i64, String>,
+    finished: Vec<(i64, Tone, String)>,
+}
+
+impl ReevalState {
+    fn begin(&mut self, id: i64) -> bool {
+        if self.running.contains_key(&id) {
+            return false;
+        }
+        self.finished.retain(|(done_id, ..)| *done_id != id);
+        self.running.insert(id, "Starting…".into());
+        true
+    }
+
+    fn update_step(&mut self, id: i64, step: &str) {
+        if let Some(current) = self.running.get_mut(&id) {
+            *current = step.to_string();
+        }
+    }
+
+    fn finish(&mut self, id: i64, tone: Tone, message: String) {
+        self.running.remove(&id);
+        self.finished.retain(|(done_id, ..)| *done_id != id);
+        self.finished.push((id, tone, message));
+    }
+
+    fn step_of(&self, id: i64) -> Option<String> {
+        self.running.get(&id).cloned()
+    }
+
+    fn running_list(&self) -> Vec<(i64, String)> {
+        self.running.iter().map(|(id, step)| (*id, step.clone())).collect()
+    }
+
+    fn take_for(&mut self, id: i64) -> Option<(Tone, String)> {
+        let pos = self.finished.iter().position(|(done_id, ..)| *done_id == id)?;
+        let (_, tone, message) = self.finished.remove(pos);
+        Some((tone, message))
+    }
+
+    fn take_all(&mut self) -> Vec<(i64, Tone, String)> {
+        std::mem::take(&mut self.finished)
+    }
+}
+
+fn reeval_state() -> std::sync::MutexGuard<'static, ReevalState> {
+    static STATE: OnceLock<Mutex<ReevalState>> = OnceLock::new();
+    let mutex = STATE.get_or_init(|| Mutex::new(ReevalState::default()));
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn start_background_reevaluate(context: &Arc<Context>, id: i64) -> (Tone, String) {
+    if !reeval_state().begin(id) {
+        return (
+            Tone::Accent,
+            format!("Match #{id} is already being re-evaluated in the background."),
+        );
+    }
+    let ctx = Arc::clone(context);
+    context.running.clone().spawn(async move {
+        let outcome = match_service::reevaluate(&ctx, id, &|step| {
+            reeval_state().update_step(id, step);
+        })
+        .await;
+        match outcome {
+            Ok(answer) => {
+                reeval_state().finish(id, Tone::Ok, format!("Match #{id}: {}", answer.summary()));
+            }
+            Err(err) => {
+                reeval_state().finish(id, Tone::Err, format!("Match #{id} re-evaluation failed: {}", err.message));
+            }
+        }
+    });
+    (
+        Tone::Accent,
+        format!("Re-evaluating match #{id} in the background. You can go back and browse other matches."),
+    )
+}
+
+/// Navigation outcome from Shortlist screens when user clicks a cross-screen action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Back(Option<String>),
+    OpenLanguageModels,
+}
+
+fn list_meta(list: &str) -> (&'static str, &'static str, &'static str) {
+    LISTS
+        .iter()
+        .copied()
+        .find(|(name, ..)| *name == list)
+        .unwrap_or(LISTS[0])
+}
+
+fn tag_tone(tag: &str, percent: i64) -> Tone {
+    match tag {
+        "top" => Tone::Ok,
+        "good" => Tone::Accent,
+        "poor" => Tone::Err,
+        _ if percent >= 75 => Tone::Ok,
+        _ if percent >= 55 => Tone::Accent,
+        _ => Tone::Muted,
+    }
+}
+
+/// Interactive Shortlist & match lists browser. Defaults to `SHORTLIST`.
+pub(super) async fn browse(context: &Arc<Context>, initial_list: &'static str) -> Result<Outcome, String> {
+    let (mut current_list, _, _) = list_meta(initial_list);
+    let mut sort = context.saved_match_sort();
+    let mut search = String::new();
+    let mut after_stack: Vec<String> = vec![String::new()];
+    let mut notice: Option<(Tone, String)> = None;
+
+    loop {
+        let after = after_stack.last().cloned().unwrap_or_default();
+        let counts = jobfinder::matches::match_model::list_counts(context.db())
+            .await
+            .map_err(|e| e.to_string())?;
+        let page = match_service::search_saved_matches(context, Some(current_list), &after, sort, &search)
+            .await
+            .map_err(|e| e.message)?;
+        let (_, list_label, empty_text) = list_meta(current_list);
+
+        let subtitle = if search.trim().is_empty() {
+            format!("{list_label} · {sort}")
+        } else {
+            format!("{list_label} · {sort} · filter: \"{}\"", search.trim())
+        };
+        ui::draw_banner(Some(&subtitle));
+
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        let finished_reevals = reeval_state().take_all();
+        if !finished_reevals.is_empty() {
+            for (_, tone, msg) in finished_reevals {
+                ui::notice(tone, &msg);
+            }
+            println!();
+        }
+        let running_reevals = reeval_state().running_list();
+        if !running_reevals.is_empty() {
+            let summary: Vec<String> = running_reevals
+                .iter()
+                .map(|(id, step)| format!("#{id} ({step})"))
+                .collect();
+            ui::notice(
+                Tone::Accent,
+                &format!("Re-evaluating in background: {}", summary.join(", ")),
+            );
+            println!();
+        }
+
+        // Compact counts summary across all 6 lists.
+        let summary_parts: Vec<String> = LISTS
+            .iter()
+            .map(|(key, label, _)| {
+                let count = counts.iter().find(|(k, _)| k == key).map_or(0, |(_, c)| *c);
+                if *key == current_list {
+                    format!("[{label}: {count}]")
+                } else {
+                    format!("{label}: {count}")
+                }
+            })
+            .collect();
+        ui::paragraph(&summary_parts.join("  ·  "), Tone::Muted);
+        println!();
+
+        if page.matches.is_empty() {
+            let empty_msg = if !search.trim().is_empty() {
+                "No matches fit that search."
+            } else {
+                empty_text
+            };
+            ui::notice(Tone::Muted, empty_msg);
+        } else {
+            let rows: Vec<Vec<Cell>> = page
+                .matches
+                .iter()
+                .map(|row| {
+                    let mut status_parts = Vec::new();
+                    if running_reevals.iter().any(|(id, _)| *id == row.id) {
+                        status_parts.push("re-evaluating…".to_string());
+                    }
+                    if !row.done.is_empty() {
+                        status_parts.push(row.done.clone());
+                    }
+                    if !row.opening.is_empty() {
+                        status_parts.push(row.opening.clone());
+                    }
+                    let status = if status_parts.is_empty() {
+                        row.saved_on.clone()
+                    } else {
+                        format!("{} · {}", status_parts.join(" · "), row.saved_on)
+                    };
+                    vec![
+                        Cell::styled(format!("#{}", row.id), Tone::Accent),
+                        Cell::styled(format!("{}%", row.percent), tag_tone(&row.tag, row.percent)),
+                        Cell::styled(row.title.clone(), Tone::Bright),
+                        Cell::styled(status, if row.closed { Tone::Warn } else { Tone::Muted }),
+                    ]
+                })
+                .collect();
+            ui::table(&["ID", "Score", "Match", "Status / Saved"], &rows);
+        }
+        println!();
+
+        #[derive(Clone)]
+        enum Pick {
+            Open(i64),
+            Refresh,
+            NextPage(String),
+            PrevPage,
+            SwitchList,
+            ChangeSort,
+            Search,
+            ClearSearch,
+            CheckOpen,
+            MatchNew,
+            Back,
+        }
+
+        let mut options: Vec<Choice<Pick>> = Vec::new();
+        for row in &page.matches {
+            let reeval_tag = if running_reevals.iter().any(|(id, _)| *id == row.id) {
+                " [re-evaluating…]"
+            } else {
+                ""
+            };
+            let extra = if !row.done.is_empty() {
+                format!(" [{}]", row.done)
+            } else if row.closed {
+                " [closed]".into()
+            } else {
+                String::new()
+            };
+            options.push(Choice::new(
+                Pick::Open(row.id),
+                format!("#{} · {}% · {}{}{}", row.id, row.percent, row.title, reeval_tag, extra),
+            ));
+        }
+        if !running_reevals.is_empty() {
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh list (re-evaluation running)"));
+        }
+        if let Some(next) = page.next_after.clone() {
+            options.push(Choice::new(Pick::NextPage(next), "Next page →"));
+        }
+        if after_stack.len() > 1 {
+            options.push(Choice::new(Pick::PrevPage, "← Previous page"));
+        }
+        options.push(Choice::new(
+            Pick::SwitchList,
+            format!("Switch list (current: {list_label})…"),
+        ));
+        options.push(Choice::new(Pick::ChangeSort, format!("Sort order ({sort})…")));
+        options.push(Choice::new(Pick::Search, "Search by title or company…"));
+        if !search.trim().is_empty() {
+            options.push(Choice::new(Pick::ClearSearch, "Clear search filter"));
+        }
+        options.push(Choice::new(Pick::CheckOpen, "Check which jobs are still open"));
+        options.push(Choice::new(Pick::MatchNew, "Match a new job (single or batch)…"));
+        options.push(Choice::new(Pick::Back, "← Back to dashboard"));
+
+        let chosen = match ui::choose(list_label, &options, Some(0)) {
+            Ok(pick) => pick,
+            Err(Abort::Back | Abort::Later) => return Ok(Outcome::Back(None)),
+            Err(Abort::Error(err)) => return Err(err),
+        };
+
+        match chosen {
+            Pick::Back => return Ok(Outcome::Back(None)),
+            Pick::Refresh => continue,
+            Pick::Open(id) => match Box::pin(open_match(context, id)).await? {
+                Outcome::OpenLanguageModels => return Ok(Outcome::OpenLanguageModels),
+                Outcome::Back(msg) => {
+                    if let Some(msg) = msg {
+                        notice = Some((Tone::Ok, msg));
+                    }
+                }
+            },
+            Pick::NextPage(next) => after_stack.push(next),
+            Pick::PrevPage => {
+                if after_stack.len() > 1 {
+                    after_stack.pop();
+                }
+            }
+            Pick::SwitchList => {
+                let list_choices: Vec<Choice<&'static str>> = LISTS
+                    .iter()
+                    .map(|(key, label, _)| {
+                        let count = counts.iter().find(|(k, _)| k == key).map_or(0, |(_, c)| *c);
+                        Choice::new(*key, format!("{label} ({count})"))
+                    })
+                    .collect();
+                let def = LISTS.iter().position(|(key, ..)| *key == current_list).or(Some(0));
+                if let Ok(picked) = ui::choose("Choose match list", &list_choices, def) {
+                    current_list = picked;
+                    after_stack.truncate(1);
+                }
+            }
+            Pick::ChangeSort => {
+                let sort_choices: Vec<Choice<SortOrder>> = SORT_ORDERS
+                    .iter()
+                    .map(|&order| Choice::new(order, order.to_string()))
+                    .collect();
+                let def = SORT_ORDERS.iter().position(|&o| o == sort).or(Some(0));
+                if let Ok(picked) = ui::choose("Sort matches by", &sort_choices, def) {
+                    sort = picked;
+                    context.set_saved_match_sort(sort);
+                    after_stack.truncate(1);
+                }
+            }
+            Pick::Search => match ui::input("Search title or company", "Leave empty to show all", &search, true) {
+                Ok(q) => {
+                    search = q;
+                    after_stack.truncate(1);
+                }
+                Err(Abort::Back) => {}
+                Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Pick::ClearSearch => {
+                search.clear();
+                after_stack.truncate(1);
+            }
+            Pick::CheckOpen => {
+                let checked = ui::spin(
+                    "Checking whether your jobs are still open…",
+                    Box::pin(context.running.within(still_open::check_now(context))),
+                )
+                .await;
+                match checked {
+                    Ok(said) => notice = Some((Tone::Ok, said)),
+                    Err(err) => notice = Some((Tone::Err, err.message)),
+                }
+            }
+            Pick::MatchNew => match Box::pin(match_new(context)).await? {
+                Outcome::OpenLanguageModels => return Ok(Outcome::OpenLanguageModels),
+                Outcome::Back(msg) => {
+                    if let Some(msg) = msg {
+                        notice = Some((Tone::Ok, msg));
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Open a saved match by ID in the full detail screen.
+pub(super) async fn open_match(context: &Arc<Context>, id: i64) -> Result<Outcome, String> {
+    let result = match_service::saved_result(context, id)
+        .await
+        .map_err(|e| e.message)?;
+    Box::pin(view_result(context, result)).await
+}
+
+/// Interactive Match Detail screen (used for both saved matches and fresh matches).
+pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult) -> Result<Outcome, String> {
+    let mut notice: Option<(Tone, String)> = None;
+    let mut edited_app: Option<String> = None;
+    let mut edited_resume: Option<String> = None;
+    let mut notes = String::new();
+    let mut doc_state = DocSession::from_result(&result);
+
+    loop {
+        let mut reeval_step = None;
+        if let Some(id) = result.saved_id {
+            if let Some((tone, msg)) = reeval_state().take_for(id) {
+                if let Ok(fresh) = match_service::saved_result(context, id).await {
+                    result = fresh;
+                    doc_state.refresh_from_result(&result);
+                }
+                notice = Some((tone, msg));
+            }
+            reeval_step = reeval_state().step_of(id);
+        }
+
+        let heading = if result.heading.is_empty() {
+            "Match result".to_string()
+        } else {
+            result.heading.clone()
+        };
+        let title_line = match result.saved_id {
+            Some(id) => format!("Shortlist · #{id} · {heading}"),
+            None => format!("Match result · {heading}"),
+        };
+        ui::draw_banner(Some(&title_line));
+
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        if let Some(step) = &reeval_step {
+            ui::notice(
+                Tone::Accent,
+                &format!("Re-evaluating in background ({step}). Press ← Back to browse other matches."),
+            );
+            println!();
+        }
+
+        // Core match summary table.
+        let score_line = format!(
+            "{}% {} ({})",
+            result.score.percent, result.score.tag_name, result.parts
+        );
+        let mut kv = vec![("Score", score_line, tag_tone(&result.score.tag, result.score.percent))];
+        if !result.saved_at.is_empty() {
+            kv.push(("Saved", result.saved_at.clone(), Tone::Normal));
+        }
+        if !result.applied_on.is_empty() {
+            kv.push(("Applied", format!("✓ Applied {}", result.applied_on), Tone::Ok));
+        }
+        if let Some(opening) = &result.opening {
+            kv.push((
+                "Status",
+                opening.text.clone(),
+                if opening.closed { Tone::Err } else { Tone::Normal },
+            ));
+        }
+        if let Some(reject) = &result.reject
+            && reject.rejected
+        {
+            let why = if reject.note.is_empty() {
+                "Rejected".to_string()
+            } else {
+                reject.note.clone()
+            };
+            kv.push(("Shortlist", why, Tone::Warn));
+        }
+        if !result.job_url.is_empty() {
+            kv.push(("URL", result.job_url.clone(), Tone::Muted));
+        }
+        // Verdicts count bar.
+        if !result.filters.is_empty() {
+            let counts: Vec<String> = result
+                .filters
+                .iter()
+                .map(|f| format!("{}: {}", f.label, f.count))
+                .collect();
+            kv.push(("Verdicts", counts.join("  ·  "), Tone::Normal));
+        }
+        if !result.laya.text.is_empty() {
+            kv.push((
+                "Laya",
+                result.laya.text.clone(),
+                if result.laya.failed { Tone::Warn } else { Tone::Accent },
+            ));
+        }
+        if !result.soft_skills.is_empty() {
+            kv.push((
+                "Soft skills",
+                format!("{} (not scored)", result.soft_skills.join(", ")),
+                Tone::Muted,
+            ));
+        }
+        if let Some(cv_found) = &result.cv_found {
+            kv.push(("CV read", cv_found.status.clone(), Tone::Muted));
+        }
+        ui::kv_table(&kv);
+
+        if let Some(disq) = &result.disqualifier {
+            println!();
+            let mut lines = vec![disq.heading.to_string()];
+            for item in &disq.lines {
+                if item.reason.is_empty() {
+                    lines.push(format!("• {}", item.text));
+                } else {
+                    lines.push(format!("• {} — {}", item.text, item.reason));
+                }
+            }
+            if !disq.note.is_empty() {
+                lines.push(disq.note.to_string());
+            }
+            ui::card(Some("Likely disqualifier"), &lines, Tone::Warn);
+        }
+
+        if let Some(apply) = &result.apply {
+            println!();
+            let mut lines = Vec::new();
+            if !apply.note.is_empty() {
+                lines.push(apply.note.clone());
+            }
+            if !apply.email.is_empty() {
+                lines.push(format!("Send it to: {}", apply.email));
+            }
+            if !apply.subject.is_empty() {
+                lines.push(format!("Subject line: {}", apply.subject));
+            }
+            if !apply.keyword.is_empty() {
+                lines.push(format!("Include: {}", apply.keyword));
+            }
+            if !apply.asks.is_empty() {
+                lines.push(apply.asks.clone());
+            }
+            for quote in &apply.lines {
+                lines.push(format!("\"{quote}\""));
+            }
+            ui::card(
+                Some(apply.heading),
+                &lines,
+                if apply.trap { Tone::Warn } else { Tone::Accent },
+            );
+        }
+
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Action {
+            Verdicts,
+            JobAd,
+            OpenUrl,
+            Documents,
+            Apply,
+            Joblog,
+            MarkApplied,
+            Reevaluate,
+            Recordings,
+            CopyPrompt,
+            KeepOpen,
+            Reject,
+            BringBack,
+            Back,
+        }
+
+        let mut options = vec![
+            Choice::new(Action::Verdicts, "Verdicts & requirement breakdown…"),
+            Choice::new(Action::JobAd, "Read full job ad text"),
+        ];
+        if match_service::is_link(&result.job_url) {
+            options.push(Choice::new(Action::OpenUrl, "Open job post in browser ↗"));
+        }
+        if let Some(id) = result.saved_id {
+            let doc_summary = doc_state.summary();
+            options.push(Choice::new(
+                Action::Documents,
+                format!("Documents (Application & Résumé){doc_summary}…"),
+            ));
+            options.push(Choice::new(Action::Apply, "Apply (delivery, email draft, replies)…"));
+            options.push(Choice::new(Action::Joblog, "Jobnet joblog (status, fields, PDFs)…"));
+            if result.applied_on.is_empty() {
+                options.push(Choice::new(Action::MarkApplied, "Mark as applied"));
+            }
+            options.push(Choice::new(
+                Action::Reevaluate,
+                if reeval_step.is_some() {
+                    "↻ Refresh (re-evaluating in background…)"
+                } else {
+                    "Re-evaluate match (in background)"
+                },
+            ));
+            options.push(Choice::new(Action::Recordings, "Calls & notes (audio recordings)…"));
+            options.push(Choice::new(Action::CopyPrompt, "Copy match as AI prompt"));
+            if result.opening.as_ref().is_some_and(|o| o.closed) {
+                options.push(Choice::new(Action::KeepOpen, "Mark as still open"));
+            }
+            if let Some(reject) = &result.reject {
+                if reject.rejected {
+                    options.push(Choice::new(Action::BringBack, "Bring back to Shortlist"));
+                } else {
+                    options.push(Choice::new(Action::Reject, "Not interested (reject with reason)…"));
+                }
+            }
+            let _ = id;
+        }
+        options.push(Choice::new(Action::Back, "← Back"));
+
+        let action = match ui::choose("Match actions", &options, Some(0)) {
+            Ok(a) => a,
+            Err(Abort::Back | Abort::Later) => return Ok(Outcome::Back(None)),
+            Err(Abort::Error(err)) => return Err(err),
+        };
+
+        match action {
+            Action::Back => return Ok(Outcome::Back(None)),
+            Action::Verdicts => browse_verdicts(&result)?,
+            Action::JobAd => {
+                let _ = ui::pager(&format!("Job ad · {heading}"), &result.job_text);
+            }
+            Action::OpenUrl => match ui::open_in_browser(&result.job_url) {
+                Ok(()) => notice = Some((Tone::Ok, "Opened job post in browser.".into())),
+                Err(err) => notice = Some((Tone::Warn, err)),
+            },
+            Action::Documents => {
+                if let Some(id) = result.saved_id {
+                    match Box::pin(documents_menu(
+                        context,
+                        id,
+                        &heading,
+                        &mut notes,
+                        &mut doc_state,
+                        &mut edited_app,
+                        &mut edited_resume,
+                    ))
+                    .await?
+                    {
+                        DocNav::Back(msg) => {
+                            if let Some(msg) = msg {
+                                notice = Some((Tone::Ok, msg));
+                            }
+                            if let Ok(fresh) = match_service::saved_result(context, id).await {
+                                result = fresh;
+                                doc_state.refresh_from_result(&result);
+                            }
+                        }
+                        DocNav::OpenMatch(other_id) => {
+                            if let Outcome::OpenLanguageModels = Box::pin(open_match(context, other_id)).await? {
+                                return Ok(Outcome::OpenLanguageModels);
+                            }
+                        }
+                        DocNav::OpenLanguageModels => return Ok(Outcome::OpenLanguageModels),
+                    }
+                }
+            }
+            Action::Apply => {
+                if let Some(id) = result.saved_id {
+                    let app_text = edited_app
+                        .clone()
+                        .or_else(|| doc_state.text_of(APPLICATION));
+                    let res_text = edited_resume
+                        .clone()
+                        .or_else(|| doc_state.text_of(RESUME));
+                    if let Some(msg) = Box::pin(apply_menu(context, id, &heading, app_text, res_text)).await? {
+                        notice = Some((Tone::Ok, msg));
+                    }
+                }
+            }
+            Action::Joblog => {
+                if let Some(id) = result.saved_id {
+                    let app_text = edited_app
+                        .clone()
+                        .or_else(|| doc_state.text_of(APPLICATION))
+                        .unwrap_or_default();
+                    let res_text = edited_resume
+                        .clone()
+                        .or_else(|| doc_state.text_of(RESUME))
+                        .unwrap_or_default();
+                    if let Some(msg) = Box::pin(joblog_menu(context, id, &heading, &app_text, &res_text)).await? {
+                        notice = Some((Tone::Ok, msg));
+                    }
+                    if let Ok(fresh) = match_service::saved_result(context, id).await {
+                        result.applied_on = fresh.applied_on;
+                    }
+                }
+            }
+            Action::MarkApplied => {
+                if let Some(id) = result.saved_id {
+                    match match_service::mark_applied(context, id).await {
+                        Ok(applied) => {
+                            result.applied_on = applied.applied_on.clone();
+                            let msg = if applied.applied_on.is_empty() {
+                                format!("Marked as {}.", applied.status)
+                            } else {
+                                format!("Marked as {} ({}).", applied.status, applied.applied_on)
+                            };
+                            notice = Some((Tone::Ok, msg));
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+            Action::Reevaluate => {
+                if let Some(id) = result.saved_id {
+                    if reeval_step.is_some() {
+                        // Just loop to check if it finished and reload fresh data.
+                        continue;
+                    }
+                    notice = Some(start_background_reevaluate(context, id));
+                }
+            }
+            Action::Recordings => {
+                if let Some(id) = result.saved_id {
+                    Box::pin(recordings_menu(context, id, &heading)).await?;
+                }
+            }
+            Action::CopyPrompt => {
+                if let Some(id) = result.saved_id {
+                    let app_text = edited_app
+                        .clone()
+                        .or_else(|| doc_state.text_of(APPLICATION))
+                        .unwrap_or_default();
+                    let res_text = edited_resume
+                        .clone()
+                        .or_else(|| doc_state.text_of(RESUME))
+                        .unwrap_or_default();
+                    match match_service::chat_prompt(context, id, &app_text, &res_text).await {
+                        Ok(prompt) => match ui::copy_to_clipboard(&prompt) {
+                            Ok(_) => {
+                                notice = Some((
+                                    Tone::Ok,
+                                    "Copied as a prompt: paste it into your preferred chatbot.".into(),
+                                ))
+                            }
+                            Err(_) => {
+                                let _ = ui::pager("Match AI prompt", &prompt);
+                            }
+                        },
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+            Action::KeepOpen => {
+                if let Some(id) = result.saved_id {
+                    match still_open::keep_open(context, id).await {
+                        Ok(()) => {
+                            result.opening = None;
+                            notice = Some((
+                                Tone::Ok,
+                                "Marked as still open: it is back in your lists, and JobFinder won't check it again."
+                                    .into(),
+                            ));
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+            Action::Reject => {
+                if let Some(id) = result.saved_id
+                    && let Some(msg) = reject_flow(context, id, &heading).await?
+                {
+                    if let Ok(fresh) = match_service::saved_result(context, id).await {
+                        result = fresh;
+                    }
+                    notice = Some((Tone::Ok, msg));
+                }
+            }
+            Action::BringBack => {
+                if let Some(id) = result.saved_id {
+                    match match_service::reject(context, id, &[], &[], true).await {
+                        Ok(RejectOutcome::Done(msg)) => {
+                            if let Ok(fresh) = match_service::saved_result(context, id).await {
+                                result = fresh;
+                            }
+                            notice = Some((
+                                Tone::Ok,
+                                msg.unwrap_or("Brought back to your Shortlist.").to_string(),
+                            ));
+                        }
+                        Ok(RejectOutcome::Unfinished(problem)) => notice = Some((Tone::Warn, problem)),
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn browse_verdicts(result: &MatchResult) -> Result<(), String> {
+    let mut filter = "all";
+    loop {
+        let subtitle = format!("Verdicts · filter: {filter}");
+        ui::draw_banner(Some(&subtitle));
+
+        let text = format_verdicts(&result.sections, filter);
+        let mut options: Vec<Choice<&'static str>> = vec![
+            Choice::new("__view__", "View verdicts in pager"),
+            Choice::new("all", "Filter: All"),
+        ];
+        for f in &result.filters {
+            if f.key != "all" {
+                options.push(Choice::new(f.key, format!("Filter: {} ({})", f.label, f.count)));
+            }
+        }
+        options.push(Choice::new("__back__", "← Back to match"));
+
+        // Show compact preview table right on screen.
+        let mut rows = Vec::new();
+        for section in &result.sections {
+            for item in &section.rows {
+                if filter != "all" && item.verdict != filter {
+                    continue;
+                }
+                let tone = match item.verdict {
+                    "met" => Tone::Ok,
+                    "partial" => Tone::Warn,
+                    _ => Tone::Err,
+                };
+                rows.push(vec![
+                    Cell::styled(item.verdict.to_uppercase(), tone),
+                    Cell::plain(section.heading.clone()),
+                    Cell::styled(item.text.clone(), Tone::Bright),
+                    Cell::styled(item.reason.clone(), Tone::Muted),
+                ]);
+                if rows.len() >= 15 {
+                    break;
+                }
+            }
+            if rows.len() >= 15 {
+                break;
+            }
+        }
+        if rows.is_empty() {
+            ui::notice(Tone::Muted, "No requirements match this filter.");
+        } else {
+            ui::table(&["Verdict", "Group", "Requirement", "Reason"], &rows);
+        }
+        println!();
+
+        match ui::choose("Verdicts", &options, Some(0)) {
+            Ok("__back__") | Err(Abort::Back | Abort::Later) => return Ok(()),
+            Ok("__view__") => {
+                let _ = ui::pager("Requirement verdicts", &text);
+            }
+            Ok(key) => filter = key,
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+fn format_verdicts(sections: &[Section], filter: &str) -> String {
+    let mut out = String::new();
+    for section in sections {
+        let matching: Vec<&VerdictRow> = section
+            .rows
+            .iter()
+            .filter(|r| filter == "all" || r.verdict == filter)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("## {}", section.heading));
+        if !section.note.is_empty() {
+            out.push_str(&format!(" ({})", section.note));
+        }
+        out.push('\n');
+        for row in matching {
+            push_verdict_row(&mut out, row, 0);
+        }
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out.push_str("No requirements match this filter.\n");
+    }
+    out
+}
+
+fn push_verdict_row(out: &mut String, row: &VerdictRow, depth: usize) {
+    let indent = "  ".repeat(depth);
+    out.push_str(&format!(
+        "{indent}[{}] {}\n",
+        row.verdict.to_uppercase(),
+        row.text
+    ));
+    if !row.reason.is_empty() {
+        out.push_str(&format!("{indent}    Reason: {}\n", row.reason));
+    }
+    if !row.evidence.is_empty() {
+        out.push_str(&format!("{indent}    CV evidence: \"{}\"\n", row.evidence));
+    }
+    if !row.decided_by.is_empty() {
+        out.push_str(&format!("{indent}    Decided by: {}\n", row.decided_by));
+    }
+    for alt in &row.alternatives {
+        push_verdict_row(out, alt, depth + 1);
+    }
+}
+
+async fn reject_flow(context: &Context, id: i64, heading: &str) -> Result<Option<String>, String> {
+    let mut selected_reasons: Vec<String> = Vec::new();
+    let mut notes: Vec<(String, String)> = Vec::new();
+
+    loop {
+        ui::draw_banner(Some(&format!("Not interested · {heading}")));
+        let choices: Vec<Choice<&'static str>> = reject_reason::REASONS
+            .iter()
+            .map(|&(code, label)| Choice::new(code, label))
+            .collect();
+        let pre: Vec<usize> = reject_reason::REASONS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(code, _))| selected_reasons.iter().any(|r| r == code).then_some(i))
+            .collect();
+
+        let picked = match ui::choose_many("Why are you not interested?", &choices, &pre) {
+            Ok(v) => v,
+            Err(Abort::Back | Abort::Later) => return Ok(None),
+            Err(Abort::Error(err)) => return Err(err),
+        };
+        if picked.is_empty() {
+            ui::notice(Tone::Warn, "Select at least one reason (or press Esc to cancel).");
+            let _ = ui::pause("Press Enter to try again");
+            continue;
+        }
+        selected_reasons = picked.iter().map(|s| (*s).to_string()).collect();
+
+        notes.clear();
+        for &code in &picked {
+            let label = reject_reason::REASONS
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map_or(code, |(_, l)| *l);
+            let required = code == "other";
+            let prompt = if required {
+                format!("Note for \"{label}\" (required)")
+            } else {
+                format!("Optional note for \"{label}\"")
+            };
+            match ui::input(&prompt, "Leave empty to skip", "", true) {
+                Ok(note) => {
+                    if !note.trim().is_empty() {
+                        notes.push((
+                            code.to_string(),
+                            note.chars().take(reject_reason::NOTE_MAX).collect(),
+                        ));
+                    }
+                }
+                Err(Abort::Back) => break,
+                Err(Abort::Later) => return Ok(None),
+                Err(Abort::Error(err)) => return Err(err),
+            }
+        }
+
+        match match_service::reject(context, id, &selected_reasons, &notes, false).await {
+            Ok(RejectOutcome::Done(msg)) => {
+                return Ok(Some(msg.unwrap_or("Rejected.").to_string()));
+            }
+            Ok(RejectOutcome::Unfinished(problem)) => {
+                ui::notice(Tone::Warn, &problem);
+                let _ = ui::pause("Press Enter to adjust");
+            }
+            Err(err) => return Err(err.message),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Documents (Application & Résumé, Comments, Ask writer, Revise, Diff, PDFs)
+// ---------------------------------------------------------------------------
+
+struct DocSession {
+    boxes: Vec<DocEntry>,
+    comparison: Option<Result<ResumeComparison, String>>,
+    notes_max: usize,
+    error: String,
+}
+
+struct DocEntry {
+    doc: DocumentBox,
+    edited: String,
+    threads: Vec<Comment>,
+    last_changes: Option<Vec<Change>>,
+}
+
+impl DocSession {
+    fn from_result(result: &MatchResult) -> Self {
+        let Some(docs) = &result.documents else {
+            return Self {
+                boxes: Vec::new(),
+                comparison: None,
+                notes_max: 2000,
+                error: String::new(),
+            };
+        };
+        Self {
+            boxes: docs
+                .boxes
+                .iter()
+                .cloned()
+                .map(|doc| DocEntry {
+                    edited: doc.text.clone(),
+                    doc,
+                    threads: Vec::new(),
+                    last_changes: None,
+                })
+                .collect(),
+            comparison: None,
+            notes_max: docs.notes_max,
+            error: docs.error.clone(),
+        }
+    }
+
+    fn refresh_from_result(&mut self, result: &MatchResult) {
+        let Some(docs) = &result.documents else {
+            return;
+        };
+        for fresh in &docs.boxes {
+            if let Some(existing) = self.boxes.iter_mut().find(|b| b.doc.kind == fresh.kind) {
+                existing.doc.off = fresh.off;
+                existing.doc.off_note = fresh.off_note.clone();
+                if existing.doc.written_at != fresh.written_at {
+                    existing.edited = fresh.text.clone();
+                    existing.doc = fresh.clone();
+                }
+            }
+        }
+    }
+
+    fn apply_write(&mut self, answer: &WriteAnswer, revised_kind: Option<(&str, String)>) {
+        for fresh in &answer.boxes {
+            if let Some(existing) = self.boxes.iter_mut().find(|b| b.doc.kind == fresh.kind) {
+                if existing.doc.written_at != fresh.written_at {
+                    if let Some((rk, before)) = &revised_kind
+                        && *rk == fresh.kind
+                    {
+                        existing.last_changes = Some(text_changes::changes(before, &fresh.text));
+                        existing.threads.clear();
+                    }
+                    existing.edited = fresh.text.clone();
+                    existing.doc = fresh.clone();
+                } else {
+                    existing.doc.off = fresh.off;
+                    existing.doc.off_note = fresh.off_note.clone();
+                }
+            }
+        }
+        if let Some(cmp) = &answer.comparison {
+            self.comparison = Some(cmp.clone());
+        }
+    }
+
+    fn text_of(&self, kind: &str) -> Option<String> {
+        self.boxes
+            .iter()
+            .find(|b| b.doc.kind == kind)
+            .map(|b| b.edited.clone())
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    fn summary(&self) -> String {
+        let written: Vec<&str> = self
+            .boxes
+            .iter()
+            .filter(|b| !b.edited.trim().is_empty())
+            .map(|b| if b.doc.kind == APPLICATION { "app" } else { "résumé" })
+            .collect();
+        if written.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", written.join(", "))
+        }
+    }
+}
+
+enum DocNav {
+    Back(Option<String>),
+    OpenMatch(i64),
+    OpenLanguageModels,
+}
+
+async fn documents_menu(
+    context: &Arc<Context>,
+    id: i64,
+    heading: &str,
+    notes: &mut String,
+    session: &mut DocSession,
+    edited_app: &mut Option<String>,
+    edited_resume: &mut Option<String>,
+) -> Result<DocNav, String> {
+    let mut notice: Option<(Tone, String)> = None;
+
+    loop {
+        ui::draw_banner(Some(&format!("Documents · #{id} · {heading}")));
+        if !session.error.is_empty() {
+            ui::notice(Tone::Warn, &session.error);
+            println!();
+        }
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+
+        let mut rows = Vec::new();
+        for entry in &session.boxes {
+            let status = if entry.doc.off {
+                format!("Off ({})", entry.doc.off_note)
+            } else if entry.edited.trim().is_empty() {
+                "Not written yet".into()
+            } else {
+                let words = entry.edited.split_whitespace().count();
+                let threads = if entry.threads.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} comment(s)", entry.threads.len())
+                };
+                let earlier = if entry.doc.earlier.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} earlier", entry.doc.earlier.len())
+                };
+                format!("✓ {words} words{threads}{earlier}")
+            };
+            rows.push(vec![
+                Cell::styled(entry.doc.title, Tone::Bright),
+                Cell::styled(
+                    status,
+                    if entry.edited.trim().is_empty() {
+                        Tone::Muted
+                    } else {
+                        Tone::Ok
+                    },
+                ),
+            ]);
+        }
+        ui::table(&["Document", "Status"], &rows);
+
+        if !notes.trim().is_empty() {
+            println!();
+            ui::notice(Tone::Muted, &format!("AI notes: {}", ui::fit_width(notes, 64)));
+        }
+
+        if let Some(cmp) = &session.comparison {
+            println!();
+            match cmp {
+                Ok(cmp) => {
+                    ui::notice(Tone::Ok, &format!("Tailored résumé comparison: {}", cmp.line));
+                }
+                Err(why) => ui::notice(Tone::Warn, &format!("Comparison unavailable: {why}")),
+            }
+        }
+        println!();
+
+        #[derive(Clone)]
+        enum Pick {
+            OpenDoc(usize),
+            EditNotes,
+            OpenComparison(i64),
+            LanguageModels,
+            Back,
+        }
+
+        let mut options = Vec::new();
+        for (idx, entry) in session.boxes.iter().enumerate() {
+            let verb = if entry.edited.trim().is_empty() {
+                entry.doc.write
+            } else {
+                "Open / edit / export"
+            };
+            options.push(Choice::new(
+                Pick::OpenDoc(idx),
+                format!("{} — {verb}", entry.doc.title),
+            ));
+        }
+        options.push(Choice::new(
+            Pick::EditNotes,
+            if notes.trim().is_empty() {
+                "Add AI notes for writing…"
+            } else {
+                "Edit AI notes for writing…"
+            },
+        ));
+        if let Some(Ok(cmp)) = &session.comparison {
+            options.push(Choice::new(
+                Pick::OpenComparison(cmp.open_id),
+                format!("Open tailored résumé's match (#{})", cmp.open_id),
+            ));
+        }
+        if session.boxes.iter().any(|b| b.doc.off) {
+            options.push(Choice::new(
+                Pick::LanguageModels,
+                "Configure Language models (enable writing)…",
+            ));
+        }
+        options.push(Choice::new(Pick::Back, "← Back to match"));
+
+        match ui::choose("Documents", &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => {
+                *edited_app = session.text_of(APPLICATION);
+                *edited_resume = session.text_of(RESUME);
+                return Ok(DocNav::Back(None));
+            }
+            Ok(Pick::LanguageModels) => return Ok(DocNav::OpenLanguageModels),
+            Ok(Pick::OpenComparison(open_id)) => return Ok(DocNav::OpenMatch(open_id)),
+            Ok(Pick::EditNotes) => {
+                match ui::write_text_initial("Notes for the AI writer", "Optional guidance or emphasis…", notes) {
+                    Ok(updated) => {
+                        *notes = updated.trim().chars().take(session.notes_max).collect();
+                        notice = Some((Tone::Ok, "Updated AI writing notes.".into()));
+                    }
+                    Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
+                    Err(Abort::Error(err)) => return Err(err),
+                }
+            }
+            Ok(Pick::OpenDoc(idx)) => {
+                let kind = session.boxes[idx].doc.kind;
+                match Box::pin(single_document_menu(context, id, heading, notes, session, idx)).await? {
+                    DocNav::Back(msg) => {
+                        if let Some(msg) = msg {
+                            notice = Some((Tone::Ok, msg));
+                        }
+                        if kind == APPLICATION {
+                            *edited_app = session.text_of(APPLICATION);
+                        } else {
+                            *edited_resume = session.text_of(RESUME);
+                        }
+                    }
+                    other => return Ok(other),
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+async fn single_document_menu(
+    context: &Arc<Context>,
+    id: i64,
+    heading: &str,
+    notes: &str,
+    session: &mut DocSession,
+    idx: usize,
+) -> Result<DocNav, String> {
+    let mut notice: Option<(Tone, String)> = None;
+
+    loop {
+        let entry = &session.boxes[idx];
+        let kind = entry.doc.kind;
+        let title = entry.doc.title;
+        let has_text = !entry.edited.trim().is_empty();
+
+        ui::draw_banner(Some(&format!("{title} · #{id} · {heading}")));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        if entry.doc.off {
+            ui::notice(Tone::Warn, &entry.doc.off_note);
+            println!();
+        }
+        if let Some(send_to) = &entry.doc.send_to {
+            ui::notice(
+                Tone::Muted,
+                &format!("Send to: {} · Subject: {}", send_to.email, send_to.subject),
+            );
+            println!();
+        }
+        if let Some(kw) = &entry.doc.keywords {
+            ui::notice(Tone::Accent, &kw.summary);
+            if !entry.doc.left_out.is_empty() {
+                ui::paragraph(&entry.doc.left_out, Tone::Muted);
+            }
+            println!();
+        }
+        if entry.doc.structured && entry.edited.trim() != entry.doc.text.trim() {
+            ui::notice(
+                Tone::Warn,
+                "Note: This tailored résumé has structured fields; Save as PDF lays out the structured version.",
+            );
+            println!();
+        }
+
+        #[derive(Clone, Copy)]
+        enum Action {
+            View,
+            Write,
+            EditGum,
+            EditExternal,
+            Copy,
+            SavePdf,
+            ReviewThreads,
+            Revise,
+            ViewDiff,
+            EarlierVersions,
+            LanguageModels,
+            Back,
+        }
+
+        let mut options = Vec::new();
+        if has_text {
+            options.push(Choice::new(Action::View, format!("Read {title}")));
+        }
+        if !entry.doc.off {
+            let label = if has_text { "Write it again (AI)" } else { entry.doc.write };
+            options.push(Choice::new(Action::Write, label));
+        } else {
+            options.push(Choice::new(
+                Action::LanguageModels,
+                "Open Language models to enable writing…",
+            ));
+        }
+        if has_text {
+            options.push(Choice::new(Action::EditExternal, "Edit in $EDITOR…"));
+            options.push(Choice::new(Action::EditGum, "Edit inline…"));
+            options.push(Choice::new(Action::Copy, "Copy to clipboard"));
+            options.push(Choice::new(Action::SavePdf, "Save as PDF…"));
+            let thread_label = if entry.threads.is_empty() {
+                "Comment / Ask writer about a passage…".into()
+            } else {
+                format!("Review comment threads ({})…", entry.threads.len())
+            };
+            options.push(Choice::new(Action::ReviewThreads, thread_label));
+            if !entry.threads.is_empty() && !entry.doc.off {
+                options.push(Choice::new(
+                    Action::Revise,
+                    format!("Revise on {} comment thread(s) (AI)", entry.threads.len()),
+                ));
+            }
+            if entry.last_changes.is_some() {
+                options.push(Choice::new(Action::ViewDiff, "View changes from previous version"));
+            }
+        }
+        if !entry.doc.earlier.is_empty() {
+            options.push(Choice::new(
+                Action::EarlierVersions,
+                format!("Earlier versions ({})…", entry.doc.earlier.len()),
+            ));
+        }
+        options.push(Choice::new(Action::Back, "← Back to Documents"));
+
+        let picked = match ui::choose(title, &options, Some(0)) {
+            Ok(a) => a,
+            Err(Abort::Back | Abort::Later) => return Ok(DocNav::Back(None)),
+            Err(Abort::Error(err)) => return Err(err),
+        };
+
+        match picked {
+            Action::Back => return Ok(DocNav::Back(None)),
+            Action::LanguageModels => return Ok(DocNav::OpenLanguageModels),
+            Action::View => {
+                let text = session.boxes[idx].edited.clone();
+                let _ = ui::pager(title, &text);
+            }
+            Action::Write => {
+                if has_text {
+                    match ui::confirm(
+                        "Replace the current text with a freshly written version?",
+                        false,
+                        "Write it again",
+                        "Cancel",
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) | Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(DocNav::Back(None)),
+                        Err(Abort::Error(err)) => return Err(err),
+                    }
+                }
+                let say = |_: &str| {};
+                let res = ui::spin(
+                    &format!("Writing {title}…"),
+                    Box::pin(context.running.within(match_service::write_document(
+                        Arc::clone(context),
+                        id,
+                        notes,
+                        kind,
+                        None,
+                        &say,
+                    ))),
+                )
+                .await;
+                match res {
+                    Ok(answer) => {
+                        session.apply_write(&answer, None);
+                        let msg = match &answer.problem {
+                            Some(p) => format!("{}. {p}", answer.done),
+                            None => format!("{}.", answer.done),
+                        };
+                        notice = Some((Tone::Ok, msg));
+                    }
+                    Err(err) => notice = Some((Tone::Err, err.message)),
+                }
+            }
+            Action::EditExternal => {
+                let current = session.boxes[idx].edited.clone();
+                match ui::edit_in_editor(&current, ".txt") {
+                    Ok(updated) => {
+                        session.boxes[idx].edited = updated;
+                        notice = Some((Tone::Ok, "Updated text in session.".into()));
+                    }
+                    Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
+                    Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
+                }
+            }
+            Action::EditGum => {
+                let current = session.boxes[idx].edited.clone();
+                match ui::write_text_initial(&format!("Edit {title}"), "", &current) {
+                    Ok(updated) => {
+                        session.boxes[idx].edited = updated;
+                        notice = Some((Tone::Ok, "Updated text in session.".into()));
+                    }
+                    Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
+                    Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
+                }
+            }
+            Action::Copy => {
+                let text = session.boxes[idx].edited.clone();
+                match ui::copy_to_clipboard(&text) {
+                    Ok(_) => notice = Some((Tone::Ok, "Copied to clipboard.".into())),
+                    Err(err) => notice = Some((Tone::Warn, err)),
+                }
+            }
+            Action::SavePdf => {
+                let edited = session.boxes[idx].edited.clone();
+                if let Some(msg) = save_pdf_flow(context, id, kind, &edited, None).await? {
+                    notice = Some((Tone::Ok, msg));
+                }
+            }
+            Action::ReviewThreads => {
+                Box::pin(threads_menu(context, id, notes, &mut session.boxes[idx])).await?;
+            }
+            Action::Revise => {
+                let before = session.boxes[idx].edited.clone();
+                let revision = Revision {
+                    previous: before.clone(),
+                    comments: session.boxes[idx].threads.clone(),
+                };
+                let say = |_: &str| {};
+                let res = ui::spin(
+                    &format!("Revising {title} on your comments…"),
+                    Box::pin(context.running.within(match_service::write_document(
+                        Arc::clone(context),
+                        id,
+                        notes,
+                        kind,
+                        Some(revision),
+                        &say,
+                    ))),
+                )
+                .await;
+                match res {
+                    Ok(answer) => {
+                        session.apply_write(&answer, Some((kind, before)));
+                        notice = Some((
+                            Tone::Ok,
+                            format!("{}. View changes to inspect the diff.", answer.done),
+                        ));
+                    }
+                    Err(err) => notice = Some((Tone::Err, err.message)),
+                }
+            }
+            Action::ViewDiff => {
+                if let Some(changes) = &session.boxes[idx].last_changes {
+                    let rendered = render_diff(changes);
+                    let _ = ui::pager("Changes from previous version", &rendered);
+                }
+            }
+            Action::EarlierVersions => {
+                earlier_versions_menu(context, id, &session.boxes[idx].doc).await?;
+            }
+        }
+    }
+}
+
+async fn threads_menu(
+    context: &Arc<Context>,
+    id: i64,
+    notes: &str,
+    entry: &mut DocEntry,
+) -> Result<(), String> {
+    let mut notice: Option<(Tone, String)> = None;
+
+    loop {
+        ui::draw_banner(Some(&format!("Review threads · {}", entry.doc.title)));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        if entry.threads.is_empty() {
+            ui::notice(
+                Tone::Muted,
+                "No comment threads yet. Start a thread on a passage to ask the writer or queue a revision.",
+            );
+        } else {
+            let rows: Vec<Vec<Cell>> = entry
+                .threads
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let last = c.said.last().map(|s| s.text.as_str()).unwrap_or("");
+                    vec![
+                        Cell::styled(format!("#{}", i + 1), Tone::Accent),
+                        Cell::styled(ui::fit_width(&c.passage, 32), Tone::Bright),
+                        Cell::plain(ui::fit_width(last, 42)),
+                    ]
+                })
+                .collect();
+            ui::table(&["#", "Passage", "Latest comment"], &rows);
+        }
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            NewComment,
+            NewAsk,
+            Open(usize),
+            Back,
+        }
+
+        let mut options = vec![
+            Choice::new(Pick::NewComment, "Add a comment on a passage (for Revise)…"),
+            Choice::new(Pick::NewAsk, "Ask the writer about a passage (AI reply)…"),
+        ];
+        for (idx, c) in entry.threads.iter().enumerate() {
+            options.push(Choice::new(
+                Pick::Open(idx),
+                format!(
+                    "Thread #{}: \"{}\" ({} messages)",
+                    idx + 1,
+                    ui::fit_width(&c.passage, 36),
+                    c.said.len()
+                ),
+            ));
+        }
+        options.push(Choice::new(Pick::Back, "← Back to document"));
+
+        match ui::choose("Comment threads", &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(()),
+            Ok(Pick::NewComment) => {
+                if let Some(comment) = pick_passage_and_comment(&entry.edited)? {
+                    entry.threads.push(comment);
+                    notice = Some((Tone::Ok, "Added comment thread.".into()));
+                }
+            }
+            Ok(Pick::NewAsk) => {
+                if let Some(mut comment) = pick_passage_and_comment(&entry.edited)? {
+                    let q = Question {
+                        kind: entry.doc.kind,
+                        document: entry.edited.clone(),
+                        comment: comment.clone(),
+                        notes: notes.to_string(),
+                    };
+                    let answer = ui::spin(
+                        "Asking the writer…",
+                        Box::pin(context.running.within(match_service::ask_about(context, id, &q))),
+                    )
+                    .await;
+                    match answer {
+                        Ok(ans) => {
+                            comment.said.push(Said {
+                                by: By::Writer,
+                                text: ans.said(),
+                            });
+                            entry.threads.push(comment);
+                            notice = Some((Tone::Ok, "Writer replied. Open the thread to read it.".into()));
+                        }
+                        Err(err) => {
+                            entry.threads.push(comment);
+                            notice = Some((Tone::Err, err.message));
+                        }
+                    }
+                }
+            }
+            Ok(Pick::Open(idx)) => {
+                if let Some(msg) = Box::pin(open_thread(context, id, notes, entry, idx)).await? {
+                    notice = Some((Tone::Ok, msg));
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+fn pick_passage_and_comment(document: &str) -> Result<Option<Comment>, String> {
+    let paragraphs: Vec<String> = document
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let mut choices: Vec<Choice<Option<String>>> = paragraphs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Choice::new(Some(p.clone()), format!("¶{}: {}", i + 1, ui::fit_width(p, 58))))
+        .collect();
+    choices.push(Choice::new(None, "Type or paste a specific passage…"));
+
+    let passage = match ui::choose("Select passage to comment on", &choices, Some(0)) {
+        Ok(Some(p)) => p,
+        Ok(None) => match ui::input("Passage", "Quote a sentence or phrase", "", false) {
+            Ok(p) if !p.trim().is_empty() => p,
+            Ok(_) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Err(Abort::Error(err)) => return Err(err),
+        },
+        Err(Abort::Back | Abort::Later) => return Ok(None),
+        Err(Abort::Error(err)) => return Err(err),
+    };
+
+    let comment = match ui::input("Your comment or question", "What should change or be explained?", "", false) {
+        Ok(c) if !c.trim().is_empty() => c,
+        Ok(_) | Err(Abort::Back | Abort::Later) => return Ok(None),
+        Err(Abort::Error(err)) => return Err(err),
+    };
+
+    Ok(Some(Comment {
+        passage,
+        said: vec![Said {
+            by: By::Candidate,
+            text: comment,
+        }],
+    }))
+}
+
+async fn open_thread(
+    context: &Arc<Context>,
+    id: i64,
+    notes: &str,
+    entry: &mut DocEntry,
+    idx: usize,
+) -> Result<Option<String>, String> {
+    loop {
+        let Some(thread) = entry.threads.get(idx) else {
+            return Ok(None);
+        };
+        ui::draw_banner(Some(&format!("Thread #{}", idx + 1)));
+        ui::card(Some("Passage"), std::slice::from_ref(&thread.passage), Tone::Accent);
+        println!();
+        let lines: Vec<String> = thread
+            .said
+            .iter()
+            .map(|s| {
+                let who = match s.by {
+                    By::Candidate => "You",
+                    By::Writer => "Writer",
+                };
+                format!("{who}: {}", s.text)
+            })
+            .collect();
+        ui::card(Some("Conversation"), &lines, Tone::Normal);
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            Reply,
+            Ask,
+            Remove,
+            Back,
+        }
+
+        let options = vec![
+            Choice::new(Pick::Reply, "Add follow-up comment…"),
+            Choice::new(Pick::Ask, "Ask the writer a follow-up question (AI)…"),
+            Choice::new(Pick::Remove, "Remove this thread"),
+            Choice::new(Pick::Back, "← Back to threads"),
+        ];
+
+        match ui::choose("Thread actions", &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Ok(Pick::Remove) => {
+                entry.threads.remove(idx);
+                return Ok(Some("Removed comment thread.".into()));
+            }
+            Ok(Pick::Reply) => {
+                if let Ok(text) = ui::input("Reply", "Add a comment", "", false)
+                    && !text.trim().is_empty()
+                {
+                    entry.threads[idx].said.push(Said {
+                        by: By::Candidate,
+                        text,
+                    });
+                }
+            }
+            Ok(Pick::Ask) => {
+                if let Ok(text) = ui::input("Question for writer", "Ask about this passage", "", false)
+                    && !text.trim().is_empty()
+                {
+                    entry.threads[idx].said.push(Said {
+                        by: By::Candidate,
+                        text,
+                    });
+                    let q = Question {
+                        kind: entry.doc.kind,
+                        document: entry.edited.clone(),
+                        comment: entry.threads[idx].clone(),
+                        notes: notes.to_string(),
+                    };
+                    match ui::spin(
+                        "Asking the writer…",
+                        Box::pin(context.running.within(match_service::ask_about(context, id, &q))),
+                    )
+                    .await
+                    {
+                        Ok(ans) => entry.threads[idx].said.push(Said {
+                            by: By::Writer,
+                            text: ans.said(),
+                        }),
+                        Err(err) => {
+                            ui::notice(Tone::Err, &err.message);
+                            let _ = ui::pause("Press Enter to continue");
+                        }
+                    }
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+fn render_diff(changes: &[Change]) -> String {
+    let mut out = String::new();
+    for change in changes {
+        match change {
+            Change::Same(text) => out.push_str(text),
+            Change::Added(text) => out.push_str(&format!("[+ {text} +]")),
+            Change::Removed(text) => out.push_str(&format!("[- {text} -]")),
+        }
+    }
+    out
+}
+
+async fn earlier_versions_menu(context: &Context, id: i64, doc: &DocumentBox) -> Result<(), String> {
+    let mut notice: Option<(Tone, String)> = None;
+    loop {
+        ui::draw_banner(Some(&format!("Earlier versions · {}", doc.title)));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        let mut options: Vec<Choice<Option<usize>>> = doc
+            .earlier
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let by = if v.written_by.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", v.written_by)
+                };
+                Choice::new(Some(idx), format!("{} (#{}){by}", v.written_at, v.id))
+            })
+            .collect();
+        options.push(Choice::new(None, "← Back to document"));
+
+        let Some(idx) = (match ui::choose("Earlier versions", &options, Some(0)) {
+            Ok(v) => v,
+            Err(Abort::Back | Abort::Later) => return Ok(()),
+            Err(Abort::Error(err)) => return Err(err),
+        }) else {
+            return Ok(());
+        };
+        let version = &doc.earlier[idx];
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            Read,
+            Copy,
+            SavePdf,
+            Back,
+        }
+        let sub = vec![
+            Choice::new(Pick::Read, "Read version"),
+            Choice::new(Pick::Copy, "Copy to clipboard"),
+            Choice::new(Pick::SavePdf, "Save as PDF…"),
+            Choice::new(Pick::Back, "← Back"),
+        ];
+        match ui::choose(&format!("Version #{}", version.id), &sub, Some(0)) {
+            Ok(Pick::Read) => {
+                let mut body = String::new();
+                if !version.written_by.is_empty() {
+                    body.push_str(&format!("Written by: {}\n", version.written_by));
+                }
+                if !version.notes.is_empty() {
+                    body.push_str(&format!("Notes: {}\n", version.notes));
+                }
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&version.text);
+                let _ = ui::pager(&format!("{} ({})", doc.title, version.written_at), &body);
+            }
+            Ok(Pick::Copy) => match ui::copy_to_clipboard(&version.text) {
+                Ok(_) => notice = Some((Tone::Ok, "Copied version to clipboard.".into())),
+                Err(err) => notice = Some((Tone::Warn, err)),
+            },
+            Ok(Pick::SavePdf) => {
+                if let Some(msg) = save_pdf_flow(context, id, doc.kind, "", Some(version.id)).await? {
+                    notice = Some((Tone::Ok, msg));
+                }
+            }
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => {}
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+async fn save_pdf_flow(
+    context: &Context,
+    id: i64,
+    kind: &str,
+    edited: &str,
+    document_id: Option<i64>,
+) -> Result<Option<String>, String> {
+    let made = match_service::pdf(context, id, kind, edited, document_id)
+        .await
+        .map_err(|e| e.message)?;
+    let default_dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let default_path = default_dir.join(&made.name);
+    let chosen = match ui::input(
+        "Save PDF to path",
+        &default_path.display().to_string(),
+        &default_path.display().to_string(),
+        false,
+    ) {
+        Ok(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        Ok(_) | Err(Abort::Back | Abort::Later) => return Ok(None),
+        Err(Abort::Error(err)) => return Err(err),
+    };
+    if let Some(parent) = chosen.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&chosen, &made.bytes).map_err(|e| format!("Could not write {}: {e}", chosen.display()))?;
+    Ok(Some(format!("Saved PDF to {}.", chosen.display())))
+}
+
+// ---------------------------------------------------------------------------
+// Apply Delivery (email draft, mailto, employer site, PDFs, profile links, replies)
+// ---------------------------------------------------------------------------
+
+async fn apply_menu(
+    context: &Arc<Context>,
+    id: i64,
+    heading: &str,
+    edited_application: Option<String>,
+    edited_resume: Option<String>,
+) -> Result<Option<String>, String> {
+    let delivery = match_service::application_delivery(context, id)
+        .await
+        .map_err(|e| e.message)?;
+    let mail_ov = mail_service::overview(context).await.ok();
+    let mut values: Vec<String> = delivery
+        .fields
+        .iter()
+        .map(|f| {
+            if f.multiline
+                && let Some(app) = edited_application.as_deref().filter(|t| !t.trim().is_empty())
+            {
+                app.to_string()
+            } else {
+                f.value.clone()
+            }
+        })
+        .collect();
+    let mut notice: Option<(Tone, String)> = None;
+
+    let (driver_label, supports_draft, supports_inbox) = match &mail_ov {
+        Some(ov) if ov.status.available => (
+            ov.status.driver_label.clone(),
+            ov.status.capabilities.create_draft,
+            ov.status.capabilities.read_inbox,
+        ),
+        _ => ("email app".to_string(), false, false),
+    };
+
+    loop {
+        ui::draw_banner(Some(&format!("{} · #{id} · {heading}", delivery.heading)));
+        ui::paragraph(&delivery.intro, Tone::Muted);
+        if !delivery.asks.is_empty() {
+            ui::notice(Tone::Accent, &delivery.asks);
+        }
+        println!();
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+
+        let kv: Vec<(&str, String, Tone)> = delivery
+            .fields
+            .iter()
+            .zip(&values)
+            .map(|(f, v)| {
+                let shown = if v.trim().is_empty() {
+                    "(empty)".into()
+                } else {
+                    ui::fit_width(v, 54)
+                };
+                (
+                    f.label.as_str(),
+                    shown,
+                    if v.trim().is_empty() { Tone::Muted } else { Tone::Bright },
+                )
+            })
+            .collect();
+        if !kv.is_empty() {
+            ui::kv_table(&kv);
+            println!();
+        }
+
+        #[derive(Clone)]
+        enum Pick {
+            CreateDraft,
+            OpenPrimary,
+            CheckReplies,
+            Field(usize),
+            SavePdf(usize),
+            CopyLink(usize),
+            Back,
+        }
+
+        let mut options = Vec::new();
+        if delivery.by == EMAIL && supports_draft {
+            options.push(Choice::new(
+                Pick::CreateDraft,
+                format!("Create draft in {driver_label} (with PDFs)"),
+            ));
+        }
+        if let Some(open) = &delivery.open {
+            options.push(Choice::new(Pick::OpenPrimary, format!("{} ↗", open.label)));
+        }
+        if supports_inbox {
+            options.push(Choice::new(Pick::CheckReplies, "Check inbox for company replies"));
+        }
+        for (idx, field) in delivery.fields.iter().enumerate() {
+            options.push(Choice::new(Pick::Field(idx), format!("Copy / edit: {}", field.label)));
+        }
+        for (idx, file) in delivery.files.iter().enumerate() {
+            let suffix = if file.ready { "" } else { " (not ready)" };
+            options.push(Choice::new(
+                Pick::SavePdf(idx),
+                format!("Save PDF: {}{suffix}", file.label),
+            ));
+        }
+        for (idx, link) in delivery.links.iter().enumerate() {
+            options.push(Choice::new(
+                Pick::CopyLink(idx),
+                format!("Copy profile link: {} ({})", link.label, ui::fit_width(&link.value, 36)),
+            ));
+        }
+        options.push(Choice::new(Pick::Back, "← Back to match"));
+
+        match ui::choose(delivery.heading, &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Ok(Pick::CreateDraft) => {
+                let find = |fid: &str| {
+                    delivery
+                        .fields
+                        .iter()
+                        .zip(&values)
+                        .find(|(f, _)| f.id == fid)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                let req = ApplicationDraftRequest {
+                    match_id: id,
+                    to: find("delivery-to"),
+                    subject: find("delivery-subject"),
+                    body: find("delivery-body"),
+                    edited_application: edited_application.clone(),
+                    edited_resume: edited_resume.clone(),
+                    dry_run: false,
+                };
+                let res = ui::spin(
+                    &format!("Creating draft in {driver_label}…"),
+                    Box::pin(mail_service::create_application_draft(context, req)),
+                )
+                .await;
+                match res {
+                    Ok(out) => notice = Some((Tone::Ok, out.summary)),
+                    Err(err) => notice = Some((Tone::Err, err.message)),
+                }
+            }
+            Ok(Pick::OpenPrimary) => {
+                let href = if delivery.by == EMAIL {
+                    let find = |fid: &str| {
+                        delivery
+                            .fields
+                            .iter()
+                            .zip(&values)
+                            .find(|(f, _)| f.id == fid)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default()
+                    };
+                    application_delivery::mailto(find("delivery-to").trim(), find("delivery-subject").trim())
+                } else {
+                    delivery.open.as_ref().map(|o| o.href.clone()).unwrap_or_default()
+                };
+                match ui::open_in_browser(&href) {
+                    Ok(()) => notice = Some((Tone::Ok, "Opened in your default app.".into())),
+                    Err(err) => notice = Some((Tone::Warn, err)),
+                }
+            }
+            Ok(Pick::CheckReplies) => {
+                let res = ui::spin(
+                    "Checking inbox for replies…",
+                    Box::pin(mail_service::search_match_replies(context, id)),
+                )
+                .await;
+                match res {
+                    Ok(found) => {
+                        if found.messages.is_empty() {
+                            notice = Some((Tone::Muted, "No replies found in cached inbox for this match.".into()));
+                        } else {
+                            let mut opts: Vec<Choice<Option<usize>>> = found
+                                .messages
+                                .iter()
+                                .enumerate()
+                                .map(|(i, m)| {
+                                    let date = m.date.split('T').next().unwrap_or(&m.date);
+                                    Choice::new(Some(i), format!("{date} · {} — {}", m.from, m.subject))
+                                })
+                                .collect();
+                            opts.push(Choice::new(None, "← Back"));
+                            if let Ok(Some(i)) = ui::choose("Company replies", &opts, Some(0)) {
+                                let msg = &found.messages[i];
+                                match mail_service::read_message(context, &msg.id).await {
+                                    Ok(detail) => {
+                                        let body = format!(
+                                            "Subject: {}\nFrom:    {}\nDate:    {}\n\n{}",
+                                            detail.summary.subject,
+                                            detail.summary.from,
+                                            detail.summary.date,
+                                            detail.text_body
+                                        );
+                                        let _ = ui::pager(&detail.summary.subject, &body);
+                                    }
+                                    Err(err) => notice = Some((Tone::Err, err.message)),
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => notice = Some((Tone::Err, err.message)),
+                }
+            }
+            Ok(Pick::Field(idx)) => {
+                let field = &delivery.fields[idx];
+                let sub = vec![
+                    Choice::new(0, "Copy value to clipboard"),
+                    Choice::new(1, "Edit value"),
+                    Choice::new(2, "View full value"),
+                    Choice::new(3, "← Back"),
+                ];
+                match ui::choose(&field.label, &sub, Some(0)) {
+                    Ok(0) => match ui::copy_to_clipboard(&values[idx]) {
+                        Ok(_) => notice = Some((Tone::Ok, format!("Copied {}.", field.label))),
+                        Err(err) => notice = Some((Tone::Warn, err)),
+                    },
+                    Ok(1) => {
+                        let edited = if field.multiline {
+                            ui::write_text_initial(&field.label, "", &values[idx])
+                        } else {
+                            ui::input(&field.label, "", &values[idx], true)
+                        };
+                        if let Ok(val) = edited {
+                            values[idx] = val;
+                        }
+                    }
+                    Ok(2) => {
+                        let _ = ui::pager(&field.label, &values[idx]);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Pick::SavePdf(idx)) => {
+                let file = &delivery.files[idx];
+                if !file.ready {
+                    notice = Some((Tone::Warn, file.missing.to_string()));
+                } else {
+                    let edited = if file.kind == APPLICATION {
+                        edited_application.as_deref().unwrap_or("")
+                    } else if file.kind == RESUME {
+                        edited_resume.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    if let Some(msg) = save_pdf_flow(context, id, file.kind, edited, None).await? {
+                        notice = Some((Tone::Ok, msg));
+                    }
+                }
+            }
+            Ok(Pick::CopyLink(idx)) => {
+                let link = &delivery.links[idx];
+                match ui::copy_to_clipboard(&link.value) {
+                    Ok(_) => notice = Some((Tone::Ok, format!("Copied {} link.", link.label))),
+                    Err(err) => notice = Some((Tone::Warn, err)),
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jobnet Joblog (CVR address enrichment, status, logged toggle, fields, PDFs, AI prompt)
+// ---------------------------------------------------------------------------
+
+async fn joblog_menu(
+    context: &Context,
+    id: i64,
+    heading: &str,
+    edited_application: &str,
+    edited_resume: &str,
+) -> Result<Option<String>, String> {
+    let mut panel = match_service::joblog_panel(context, id)
+        .await
+        .map_err(|e| e.message)?;
+    let cvr_note = enrich_with_cvr(&mut panel).await;
+    let mut values: Vec<Vec<String>> = panel
+        .sections
+        .iter()
+        .map(|s| {
+            s.fields
+                .iter()
+                .map(|f| {
+                    if f.choice {
+                        f.options
+                            .iter()
+                            .find(|o| o.chosen)
+                            .map_or("", |o| o.value)
+                            .to_string()
+                    } else {
+                        f.value.clone()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut notice: Option<(Tone, String)> = None;
+
+    loop {
+        ui::draw_banner(Some(&format!("Jobnet joblog · #{id} · {heading}")));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        if let Some(note) = &cvr_note {
+            ui::notice(Tone::Muted, note);
+        }
+
+        let current_status = current_joblog_status(&panel, &values);
+        let status_label = joblog::search_status(current_status).unwrap_or(current_status);
+        let logged_text = if panel.logged.checked {
+            if panel.logged.at.is_empty() {
+                "✓ Entered on Jobnet".into()
+            } else {
+                format!("✓ Entered on {}", panel.logged.at)
+            }
+        } else {
+            "Not entered on Jobnet yet".into()
+        };
+        ui::kv_table(&[
+            ("Application status", status_label.to_string(), Tone::Accent),
+            ("Jobnet joblog", logged_text, if panel.logged.checked { Tone::Ok } else { Tone::Muted }),
+        ]);
+        println!();
+
+        #[derive(Clone)]
+        enum Pick {
+            SetStatus,
+            ToggleLogged,
+            BrowseFields,
+            SavePdf(usize),
+            CopyPrompt,
+            ViewPrompt,
+            Back,
+        }
+
+        let mut options = vec![
+            Choice::new(Pick::SetStatus, format!("Change status ({status_label})…")),
+            Choice::new(
+                Pick::ToggleLogged,
+                if panel.logged.checked {
+                    "Uncheck \"Entered on Jobnet\""
+                } else {
+                    "Check \"Entered on Jobnet\""
+                },
+            ),
+            Choice::new(Pick::BrowseFields, "Copy / edit Jobnet form fields…"),
+        ];
+        for (idx, file) in panel.files.iter().enumerate() {
+            let ready = if file.ready { "" } else { " (not ready)" };
+            options.push(Choice::new(
+                Pick::SavePdf(idx),
+                format!("Save PDF: {}{ready}", file.label),
+            ));
+        }
+        options.push(Choice::new(Pick::CopyPrompt, "Copy Jobnet AI prompt to clipboard"));
+        options.push(Choice::new(Pick::ViewPrompt, "View Jobnet AI prompt"));
+        options.push(Choice::new(Pick::Back, "← Back to match"));
+
+        match ui::choose("Jobnet joblog", &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Ok(Pick::SetStatus) => {
+                let status_opts: Vec<Choice<&'static str>> = joblog::SEARCH_STATUSES
+                    .iter()
+                    .map(|&(code, label)| Choice::new(code, label))
+                    .collect();
+                let def = joblog::SEARCH_STATUSES
+                    .iter()
+                    .position(|(code, _)| *code == current_status)
+                    .or(Some(0));
+                if let Ok(new_status) = ui::choose("Application status", &status_opts, def) {
+                    match match_service::save_joblog_status_synced(
+                        context,
+                        id,
+                        new_status,
+                        panel.logged.checked,
+                        false,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(logged) => {
+                            panel.logged = logged;
+                            update_joblog_values(&panel, &mut values, new_status);
+                            notice = Some((Tone::Ok, "Saved status with the match.".into()));
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+            Ok(Pick::ToggleLogged) => {
+                let next_logged = !panel.logged.checked;
+                match match_service::save_joblog_status_synced(
+                    context,
+                    id,
+                    current_status,
+                    next_logged,
+                    next_logged,
+                    None,
+                )
+                .await
+                {
+                    Ok(logged) => {
+                        panel.logged = logged;
+                        update_joblog_values(&panel, &mut values, current_status);
+                        notice = Some((Tone::Ok, "Saved Jobnet status.".into()));
+                    }
+                    Err(err) => notice = Some((Tone::Err, err.message)),
+                }
+            }
+            Ok(Pick::BrowseFields) => {
+                browse_joblog_fields(&panel, &mut values)?;
+            }
+            Ok(Pick::SavePdf(idx)) => {
+                let file = &panel.files[idx];
+                if !file.ready {
+                    notice = Some((Tone::Warn, file.title.to_string()));
+                } else {
+                    let edited = if file.kind == APPLICATION {
+                        edited_application
+                    } else if file.kind == RESUME {
+                        edited_resume
+                    } else {
+                        ""
+                    };
+                    if let Some(msg) = save_pdf_flow(context, id, file.kind, edited, None).await? {
+                        notice = Some((Tone::Ok, msg));
+                    }
+                }
+            }
+            Ok(Pick::CopyPrompt) => {
+                let prompt = build_joblog_prompt(&panel, &values);
+                match ui::copy_to_clipboard(&prompt) {
+                    Ok(_) => notice = Some((Tone::Ok, "Copied Jobnet AI prompt to clipboard.".into())),
+                    Err(_) => {
+                        let _ = ui::pager("Jobnet AI prompt", &prompt);
+                    }
+                }
+            }
+            Ok(Pick::ViewPrompt) => {
+                let prompt = build_joblog_prompt(&panel, &values);
+                let _ = ui::pager("Jobnet AI prompt", &prompt);
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+async fn enrich_with_cvr(panel: &mut JoblogPanel) -> Option<String> {
+    let find = |name: &str| {
+        panel
+            .sections
+            .iter()
+            .flat_map(|s| &s.fields)
+            .find(|f| f.name == name)
+            .map(|f| f.value.trim().to_string())
+    };
+    let address: Option<CvrAddress> = match (find(CVR_POSTCODE), find(CVR_COMPANY)) {
+        (Some(postcode), Some(company)) if postcode.is_empty() && !company.is_empty() => {
+            ui::spin("Looking up company address in CVR…", cvr::registered_address(&company)).await
+        }
+        _ => None,
+    };
+    let address = address?;
+    for field in panel.sections.iter_mut().flat_map(|s| &mut s.fields) {
+        match field.name {
+            CVR_POSTCODE => field.value = address.postal_code_and_city.clone(),
+            CVR_ADDRESS if field.value.is_empty() && !address.address.is_empty() => {
+                field.value = address.address.clone();
+            }
+            CVR_COUNTRY if field.value.is_empty() => field.value = "Danmark".into(),
+            CVR_UNKNOWN_POSTCODE => {
+                for opt in &mut field.options {
+                    opt.chosen = opt.value == "no";
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(address.note())
+}
+
+fn current_joblog_status(panel: &JoblogPanel, values: &[Vec<String>]) -> &'static str {
+    for (section, vals) in panel.sections.iter().zip(values) {
+        for (field, val) in section.fields.iter().zip(vals) {
+            if field.choose
+                && let Some((code, _)) = joblog::SEARCH_STATUSES.iter().find(|(c, _)| *c == val.as_str())
+            {
+                return code;
+            }
+        }
+    }
+    joblog::SEARCH_STATUSES[0].0
+}
+
+fn update_joblog_values(panel: &JoblogPanel, values: &mut [Vec<String>], status: &str) {
+    for (section, vals) in panel.sections.iter().zip(values.iter_mut()) {
+        for (field, val) in section.fields.iter().zip(vals.iter_mut()) {
+            if field.choose {
+                *val = status.to_string();
+            } else if field.name == "submissionDate" {
+                *val = panel.logged.applied_on.clone();
+            }
+        }
+    }
+}
+
+fn build_joblog_prompt(panel: &JoblogPanel, values: &[Vec<String>]) -> String {
+    let sections: Vec<(&str, Vec<(&str, String)>)> = panel
+        .sections
+        .iter()
+        .zip(values)
+        .map(|(section, vals)| {
+            let fields = section
+                .fields
+                .iter()
+                .zip(vals)
+                .map(|(field, val)| {
+                    let said = if field.choice {
+                        field
+                            .options
+                            .iter()
+                            .find(|o| o.value == val.as_str())
+                            .map(|o| o.prompt.clone())
+                            .unwrap_or_default()
+                    } else {
+                        val.clone()
+                    };
+                    (field.label, said)
+                })
+                .collect();
+            (section.heading, fields)
+        })
+        .collect();
+    joblog_panel::ai_prompt(&sections)
+}
+
+fn browse_joblog_fields(panel: &JoblogPanel, values: &mut [Vec<String>]) -> Result<(), String> {
+    let mut notice: Option<(Tone, String)> = None;
+    loop {
+        ui::draw_banner(Some("Jobnet joblog · Form fields"));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        let mut options: Vec<Choice<Option<(usize, usize)>>> = Vec::new();
+        for (si, (section, vals)) in panel.sections.iter().zip(values.iter()).enumerate() {
+            for (fi, (field, val)) in section.fields.iter().zip(vals.iter()).enumerate() {
+                if field.choose {
+                    continue;
+                }
+                let shown = if field.choice {
+                    field
+                        .options
+                        .iter()
+                        .find(|o| o.value == val.as_str())
+                        .map_or(val.as_str(), |o| o.text)
+                } else {
+                    val.as_str()
+                };
+                options.push(Choice::new(
+                    Some((si, fi)),
+                    format!("{} · {}: {}", section.heading, field.label, ui::fit_width(shown, 40)),
+                ));
+            }
+        }
+        options.push(Choice::new(None, "← Back to Jobnet joblog"));
+
+        let Some((si, fi)) = (match ui::choose("Select field to copy or edit", &options, Some(0)) {
+            Ok(v) => v,
+            Err(Abort::Back | Abort::Later) => return Ok(()),
+            Err(Abort::Error(err)) => return Err(err),
+        }) else {
+            return Ok(());
+        };
+        let field = &panel.sections[si].fields[fi];
+        let sub = vec![
+            Choice::new(0, "Copy value to clipboard"),
+            Choice::new(1, "Edit value"),
+            Choice::new(2, "← Back"),
+        ];
+        match ui::choose(field.label, &sub, Some(0)) {
+            Ok(0) => match ui::copy_to_clipboard(&values[si][fi]) {
+                Ok(_) => notice = Some((Tone::Ok, format!("Copied {}.", field.label))),
+                Err(err) => notice = Some((Tone::Warn, err)),
+            },
+            Ok(1) => {
+                if field.choice {
+                    let opts: Vec<Choice<String>> = field
+                        .options
+                        .iter()
+                        .map(|o| Choice::new(o.value.to_string(), o.text))
+                        .collect();
+                    if let Ok(v) = ui::choose(field.label, &opts, Some(0)) {
+                        values[si][fi] = v;
+                    }
+                } else if field.multiline {
+                    if let Ok(v) = ui::write_text_initial(field.label, "", &values[si][fi]) {
+                        values[si][fi] = if field.left.is_some() {
+                            v.chars().take(joblog::MAX_NOTES).collect()
+                        } else {
+                            v
+                        };
+                    }
+                } else if let Ok(v) = ui::input(field.label, "", &values[si][fi], true) {
+                    values[si][fi] = v;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls & Notes (Audio Recordings + Local Whisper Transcription)
+// ---------------------------------------------------------------------------
+
+async fn recordings_menu(context: &Arc<Context>, match_id: i64, heading: &str) -> Result<(), String> {
+    let mut notice: Option<(Tone, String)> = None;
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    loop {
+        let rows = recording_service::of_match(context, match_id)
+            .await
+            .map_err(|e| e.message)?;
+
+        ui::draw_banner(Some(&format!("Calls & notes · #{match_id} · {heading}")));
+        ui::paragraph(
+            "Recordings of calls and voice messages about this job, transcribed locally with Whisper.",
+            Tone::Muted,
+        );
+        println!();
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+
+        if rows.is_empty() {
+            ui::notice(Tone::Muted, "No recordings yet.");
+        } else {
+            let table_rows: Vec<Vec<Cell>> = rows
+                .iter()
+                .map(|r| {
+                    vec![
+                        Cell::styled(r.title.clone(), Tone::Bright),
+                        Cell::styled(
+                            if r.transcribed { "✓ Transcribed" } else { "Needs transcription" },
+                            if r.transcribed { Tone::Ok } else { Tone::Warn },
+                        ),
+                        Cell::plain(ui::fit_width(&r.transcript, 44)),
+                    ]
+                })
+                .collect();
+            ui::table(&["Recording", "Status", "Transcript"], &table_rows);
+        }
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            AddBrowse,
+            AddPath,
+            Open(usize),
+            Back,
+        }
+
+        let mut options = vec![
+            Choice::new(Pick::AddBrowse, "Add a recording (browse)…"),
+            Choice::new(Pick::AddPath, "Add a recording (enter path)…"),
+        ];
+        for (idx, r) in rows.iter().enumerate() {
+            options.push(Choice::new(Pick::Open(idx), format!("Open: {}", r.title)));
+        }
+        options.push(Choice::new(Pick::Back, "← Back to match"));
+
+        match ui::choose("Calls & notes", &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(()),
+            Ok(Pick::AddBrowse) => match ui::pick_file("Choose audio recording", &home, false) {
+                Ok(path) => {
+                    let res = ui::spin(
+                        "Adding & transcribing recording with Whisper…",
+                        Box::pin(context.running.within(recording_service::add_file(context, match_id, &path))),
+                    )
+                    .await;
+                    match res {
+                        Ok(_) => notice = Some((Tone::Ok, "Recording added and transcribed.".into())),
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+                Err(Abort::Back) => {}
+                Err(Abort::Later) => return Ok(()),
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Ok(Pick::AddPath) => match ui::input("Audio file path", &home.display().to_string(), "", false) {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let path = PathBuf::from(raw.trim());
+                    let res = ui::spin(
+                        "Adding & transcribing recording with Whisper…",
+                        Box::pin(context.running.within(recording_service::add_file(context, match_id, &path))),
+                    )
+                    .await;
+                    match res {
+                        Ok(_) => notice = Some((Tone::Ok, "Recording added and transcribed.".into())),
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+                Ok(_) | Err(Abort::Back) => {}
+                Err(Abort::Later) => return Ok(()),
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Ok(Pick::Open(idx)) => {
+                let rec = &rows[idx];
+                #[derive(Clone, Copy)]
+                enum Sub {
+                    Read,
+                    Copy,
+                    Transcribe,
+                    Delete,
+                    Back,
+                }
+                let mut sub = vec![
+                    Choice::new(Sub::Read, "Read full transcript"),
+                    Choice::new(Sub::Copy, "Copy transcript to clipboard"),
+                ];
+                if !rec.transcribed {
+                    sub.push(Choice::new(Sub::Transcribe, "Transcribe again"));
+                }
+                sub.push(Choice::new(Sub::Delete, "Delete recording"));
+                sub.push(Choice::new(Sub::Back, "← Back"));
+
+                match ui::choose(&rec.title, &sub, Some(0)) {
+                    Ok(Sub::Read) => {
+                        let _ = ui::pager(&rec.title, &rec.transcript);
+                    }
+                    Ok(Sub::Copy) => match ui::copy_to_clipboard(&rec.transcript) {
+                        Ok(_) => notice = Some((Tone::Ok, "Copied transcript.".into())),
+                        Err(err) => notice = Some((Tone::Warn, err)),
+                    },
+                    Ok(Sub::Transcribe) => {
+                        let res = ui::spin(
+                            "Transcribing recording…",
+                            Box::pin(context.running.within(recording_service::transcribe(context, rec.id))),
+                        )
+                        .await;
+                        match res {
+                            Ok(()) => notice = Some((Tone::Ok, "Recording transcribed.".into())),
+                            Err(err) => notice = Some((Tone::Err, err.message)),
+                        }
+                    }
+                    Ok(Sub::Delete) => {
+                        if matches!(ui::confirm("Delete this recording?", false, "Delete", "Cancel"), Ok(true)) {
+                            match recording_service::delete(context, rec.id).await {
+                                Ok(()) => notice = Some((Tone::Ok, "Recording deleted.".into())),
+                                Err(err) => notice = Some((Tone::Err, err.message)),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual Single & Batch Job Matching (`Match a job`)
+// ---------------------------------------------------------------------------
+
+struct QueuedJob {
+    label: String,
+    job_url: String,
+    job_text: String,
+}
+
+/// Match one or more job posts against your profile or a custom CV, with ranked batch view.
+pub(super) async fn match_new(context: &Arc<Context>) -> Result<Outcome, String> {
+    let saved_profile = profile::text_for_user(context.db()).await.ok().flatten();
+    let mut use_profile = saved_profile.is_some();
+    let mut custom_cv = String::new();
+    let mut custom_cv_name = String::new();
+    let mut read_cv: Option<ReadCv> = None;
+    let mut jobs: Vec<QueuedJob> = Vec::new();
+    let mut notice: Option<(Tone, String)> = None;
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    loop {
+        let cv_text = if use_profile {
+            saved_profile.as_deref().unwrap_or("")
+        } else {
+            custom_cv.as_str()
+        };
+
+        ui::draw_banner(Some("Match a job"));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+
+        let cv_label = if use_profile && saved_profile.is_some() {
+            "Saved profile from setup".to_string()
+        } else if !custom_cv.trim().is_empty() {
+            let chars = custom_cv.chars().count();
+            if custom_cv_name.is_empty() {
+                format!("Custom CV ({chars} chars)")
+            } else {
+                format!("{custom_cv_name} ({chars} chars)")
+            }
+        } else {
+            "No CV selected yet".to_string()
+        };
+        let mut summary = vec![(
+            "CV",
+            cv_label,
+            if cv_text.trim().is_empty() { Tone::Warn } else { Tone::Ok },
+        )];
+        summary.push((
+            "Job posts",
+            if jobs.is_empty() {
+                "None added yet".into()
+            } else {
+                format!("{} queued (max {MAX_JOBS})", jobs.len())
+            },
+            if jobs.is_empty() { Tone::Muted } else { Tone::Accent },
+        ));
+        ui::kv_table(&summary);
+
+        if !jobs.is_empty() {
+            println!();
+            let job_rows: Vec<Vec<Cell>> = jobs
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    vec![
+                        Cell::styled(format!("#{}", i + 1), Tone::Accent),
+                        Cell::styled(j.label.clone(), Tone::Bright),
+                        Cell::plain(format!("{} chars", j.job_text.chars().count())),
+                    ]
+                })
+                .collect();
+            ui::table(&["#", "Job post", "Length"], &job_rows);
+        }
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            RunMatch,
+            AddUrl,
+            AddPaste,
+            AddFile,
+            RemoveJob,
+            UseProfile,
+            CvFile,
+            CvPaste,
+            Back,
+        }
+
+        let mut options = Vec::new();
+        if !jobs.is_empty() && !cv_text.trim().is_empty() {
+            let label = if jobs.len() == 1 {
+                "Run match now →".into()
+            } else {
+                format!("Match {} jobs and rank →", jobs.len())
+            };
+            options.push(Choice::new(Pick::RunMatch, label));
+        }
+        if jobs.len() < MAX_JOBS {
+            options.push(Choice::new(Pick::AddUrl, "Add job post from URL (fetch)…"));
+            options.push(Choice::new(Pick::AddPaste, "Add job post by pasting text…"));
+            options.push(Choice::new(Pick::AddFile, "Add job post from file (PDF/text)…"));
+        }
+        if !jobs.is_empty() {
+            options.push(Choice::new(Pick::RemoveJob, "Remove a queued job post…"));
+        }
+        if saved_profile.is_some() && !use_profile {
+            options.push(Choice::new(Pick::UseProfile, "Switch back to saved profile CV"));
+        }
+        options.push(Choice::new(Pick::CvFile, "Choose another CV file (PDF/text)…"));
+        options.push(Choice::new(Pick::CvPaste, "Paste another CV text…"));
+        options.push(Choice::new(Pick::Back, "← Back"));
+
+        let action = match ui::choose("Match a job", &options, Some(0)) {
+            Ok(a) => a,
+            Err(Abort::Back | Abort::Later) => return Ok(Outcome::Back(None)),
+            Err(Abort::Error(err)) => return Err(err),
+        };
+
+        match action {
+            Pick::Back => return Ok(Outcome::Back(None)),
+            Pick::UseProfile => {
+                use_profile = true;
+                read_cv = None;
+                notice = Some((Tone::Ok, "Using saved profile.".into()));
+            }
+            Pick::CvFile => match pick_text_file(context, "Select CV file (PDF or text)", &home).await {
+                Ok(Some((name, text))) => {
+                    custom_cv = text;
+                    custom_cv_name = name;
+                    use_profile = false;
+                    read_cv = None;
+                    notice = Some((Tone::Ok, format!("Loaded CV from {custom_cv_name}.")));
+                }
+                Ok(None) => {}
+                Err(err) => notice = Some((Tone::Err, err)),
+            },
+            Pick::CvPaste => match ui::write_text("Paste CV text", "Paste your CV here…") {
+                Ok(text) if !text.trim().is_empty() => {
+                    custom_cv = text;
+                    custom_cv_name.clear();
+                    use_profile = false;
+                    read_cv = None;
+                    notice = Some((Tone::Ok, "Loaded pasted CV.".into()));
+                }
+                Ok(_) | Err(Abort::Back) => {}
+                Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Pick::AddUrl => match ui::input("Job post URL", "https://…", "", false) {
+                Ok(url) if !url.trim().is_empty() => {
+                    let url = url.trim().to_string();
+                    if !match_service::is_link(&url) {
+                        notice = Some((Tone::Warn, "Paste a link starting with http:// or https://.".into()));
+                        continue;
+                    }
+                    let fetched = ui::spin(
+                        "Fetching job post…",
+                        Box::pin(context.running.within(match_service::fetch_job(context, &url))),
+                    )
+                    .await;
+                    match fetched {
+                        Ok(page) => {
+                            let chars = page.text.chars().count();
+                            jobs.push(QueuedJob {
+                                label: page.url.clone(),
+                                job_url: page.url,
+                                job_text: page.text,
+                            });
+                            notice = Some((Tone::Ok, format!("Fetched job post ({chars} chars).")));
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+                Ok(_) | Err(Abort::Back) => {}
+                Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Pick::AddPaste => match ui::write_text("Paste job post text", "Paste the job description…") {
+                Ok(text) if !text.trim().is_empty() => {
+                    let first_line = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("Pasted job post");
+                    jobs.push(QueuedJob {
+                        label: ui::fit_width(first_line, 44),
+                        job_url: String::new(),
+                        job_text: text,
+                    });
+                    notice = Some((Tone::Ok, "Added pasted job post.".into()));
+                }
+                Ok(_) | Err(Abort::Back) => {}
+                Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Pick::AddFile => match pick_text_file(context, "Select job post file (PDF or text)", &home).await {
+                Ok(Some((name, text))) => {
+                    jobs.push(QueuedJob {
+                        label: name.clone(),
+                        job_url: String::new(),
+                        job_text: text,
+                    });
+                    notice = Some((Tone::Ok, format!("Added job post from {name}.")));
+                }
+                Ok(None) => {}
+                Err(err) => notice = Some((Tone::Err, err)),
+            },
+            Pick::RemoveJob => {
+                let mut opts: Vec<Choice<Option<usize>>> = jobs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, j)| Choice::new(Some(i), format!("#{}: {}", i + 1, j.label)))
+                    .collect();
+                opts.push(Choice::new(None, "Cancel"));
+                if let Ok(Some(i)) = ui::choose("Remove which job post?", &opts, Some(0)) {
+                    jobs.remove(i);
+                }
+            }
+            Pick::RunMatch => {
+                let say = |_: &str| {};
+                if jobs.len() == 1 {
+                    let job = &jobs[0];
+                    let ask = MatchAsk {
+                        job_text: &job.job_text,
+                        job_url: &job.job_url,
+                        cv_text,
+                        read_cv: read_cv.as_ref(),
+                    };
+                    let answer = ui::spin(
+                        "Matching job post with your CV…",
+                        Box::pin(context.running.within(match_service::match_job(context, ask, &say))),
+                    )
+                    .await;
+                    match answer {
+                        Ok(ans) => {
+                            if let Some(rc) = ans.read_cv {
+                                read_cv = Some(rc);
+                            }
+                            if let Some(err) = ans.save_error {
+                                notice = Some((Tone::Warn, format!("Matched, but couldn't save: {err}")));
+                            }
+                            if let Outcome::OpenLanguageModels = Box::pin(view_result(context, ans.result)).await? {
+                                return Ok(Outcome::OpenLanguageModels);
+                            }
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                } else {
+                    let asks: Vec<JobAsk> = jobs
+                        .iter()
+                        .map(|j| JobAsk {
+                            job_text: j.job_text.clone(),
+                            job_url: j.job_url.clone(),
+                        })
+                        .collect();
+                    let batch = ui::spin(
+                        &format!("Matching {} job posts…", asks.len()),
+                        Box::pin(context.running.within(match_service::match_jobs(
+                            context,
+                            &asks,
+                            cv_text,
+                            read_cv.clone(),
+                            &say,
+                        ))),
+                    )
+                    .await;
+                    match batch {
+                        Ok(answers) => {
+                            for ans in answers.iter().flatten() {
+                                if let Some(rc) = &ans.read_cv {
+                                    read_cv = Some(rc.clone());
+                                    break;
+                                }
+                            }
+                            if let Outcome::OpenLanguageModels =
+                                Box::pin(batch_results_menu(context, &asks, answers)).await?
+                            {
+                                return Ok(Outcome::OpenLanguageModels);
+                            }
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn batch_results_menu(
+    context: &Arc<Context>,
+    asks: &[JobAsk],
+    answers: Vec<Result<MatchAnswer, jobfinder::service_error::ServiceError>>,
+) -> Result<Outcome, String> {
+    struct Ranked {
+        row: Option<BatchRow>,
+        result: Option<MatchResult>,
+        error: Option<String>,
+        percent: i64,
+    }
+
+    let mut ranked: Vec<Ranked> = answers
+        .into_iter()
+        .enumerate()
+        .map(|(i, ans)| match ans {
+            Ok(ans) => {
+                let url = asks.get(i).map(|a| a.job_url.as_str()).unwrap_or("");
+                let row = BatchRow::from(&ans.result, url);
+                let percent = row.percent;
+                Ranked {
+                    row: Some(row),
+                    result: Some(ans.result),
+                    error: None,
+                    percent,
+                }
+            }
+            Err(err) => Ranked {
+                row: None,
+                result: None,
+                error: Some(err.message),
+                percent: -1,
+            },
+        })
+        .collect();
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.percent));
+
+    loop {
+        ui::draw_banner(Some("Jobs ranked by match"));
+        let table_rows: Vec<Vec<Cell>> = ranked
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match &item.row {
+                Some(row) => vec![
+                    Cell::styled(format!("#{}", i + 1), Tone::Accent),
+                    Cell::styled(format!("{}%", row.percent), tag_tone(&row.tag, row.percent)),
+                    Cell::styled(row.heading.clone(), Tone::Bright),
+                    Cell::plain(row.line.clone()),
+                ],
+                None => vec![
+                    Cell::styled(format!("#{}", i + 1), Tone::Muted),
+                    Cell::styled("ERR", Tone::Err),
+                    Cell::styled("Failed", Tone::Err),
+                    Cell::styled(item.error.clone().unwrap_or_default(), Tone::Warn),
+                ],
+            })
+            .collect();
+        ui::table(&["Rank", "Score", "Job", "Details"], &table_rows);
+        println!();
+
+        let mut options: Vec<Choice<Option<usize>>> = ranked
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                item.row.as_ref().map(|r| {
+                    Choice::new(Some(i), format!("#{} · {}% · {}", i + 1, r.percent, r.heading))
+                })
+            })
+            .collect();
+        options.push(Choice::new(None, "← Back"));
+
+        match ui::choose("Open a ranked result", &options, Some(0)) {
+            Ok(Some(i)) => {
+                if let Some(res) = ranked[i].result.clone()
+                    && let Outcome::OpenLanguageModels = Box::pin(view_result(context, res)).await?
+                {
+                    return Ok(Outcome::OpenLanguageModels);
+                }
+            }
+            Ok(None) | Err(Abort::Back | Abort::Later) => return Ok(Outcome::Back(None)),
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+async fn pick_text_file(context: &Context, header: &str, home: &Path) -> Result<Option<(String, String)>, String> {
+    let path = match ui::pick_file(header, home, false) {
+        Ok(p) => p,
+        Err(Abort::Back | Abort::Later) => return Ok(None),
+        Err(Abort::Error(err)) => return Err(err),
+    };
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    if bytes.len() > match_service::MAX_PDF_BYTES {
+        return Err("Choose a PDF or text file under 20 MB.".into());
+    }
+    let text = if bytes.starts_with(b"%PDF-") {
+        ui::spin("Extracting text from PDF…", Box::pin(match_service::read_pdf(context, bytes)))
+            .await
+            .map_err(|e| e.message)?
+    } else {
+        String::from_utf8(bytes).map_err(|e| format!("File must be UTF-8 text or PDF: {e}"))?
+    };
+    Ok(Some((name, text)))
+}
+
+/// Choose a match from Shortlist / All (used by Mail draft creation and similar prompts).
+pub(super) async fn pick_match_id(context: &Context, header: &str) -> Result<Option<i64>, String> {
+    let shortlist = match_service::search_saved_matches(context, Some(SHORTLIST), "", SortOrder::Best, "")
+        .await
+        .map_err(|e| e.message)?;
+    let list = if shortlist.matches.is_empty() {
+        match_service::search_saved_matches(context, Some("all"), "", SortOrder::Best, "")
+            .await
+            .map_err(|e| e.message)?
+    } else {
+        shortlist
+    };
+    let mut options: Vec<Choice<Option<i64>>> = list
+        .matches
+        .iter()
+        .map(|row| Choice::new(Some(row.id), format!("#{} · {}% · {}", row.id, row.percent, row.title)))
+        .collect();
+    options.push(Choice::new(Some(-1), "Enter a match ID manually…"));
+    options.push(Choice::new(None, "← Cancel"));
+
+    match ui::choose(header, &options, Some(0)) {
+        Ok(Some(-1)) => match ui::input("Match ID", "Numeric ID", "", false) {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| "Enter a numeric match ID.".to_string()),
+            Ok(_) | Err(Abort::Back | Abort::Later) => Ok(None),
+            Err(Abort::Error(err)) => Err(err),
+        },
+        Ok(id) => Ok(id),
+        Err(Abort::Back | Abort::Later) => Ok(None),
+        Err(Abort::Error(err)) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_list_meta_is_shortlist() {
+        let (key, label, _) = list_meta(SHORTLIST);
+        assert_eq!(key, SHORTLIST);
+        assert_eq!(label, "Shortlist");
+
+        let (fallback_key, fallback_label, _) = list_meta("nonexistent");
+        assert_eq!(fallback_key, SHORTLIST);
+        assert_eq!(fallback_label, "Shortlist");
+    }
+
+    #[test]
+    fn renders_word_diffs_clearly() {
+        let rendered = render_diff(&[
+            Change::Same("Hello ".into()),
+            Change::Removed("old ".into()),
+            Change::Added("new ".into()),
+            Change::Same("world".into()),
+        ]);
+        assert_eq!(rendered, "Hello [- old  -][+ new  +]world");
+    }
+
+    #[test]
+    fn formats_verdicts_with_filter_and_alternatives() {
+        let sections = vec![Section {
+            heading: "Requirements".into(),
+            note: String::new(),
+            rows: vec![
+                VerdictRow {
+                    verdict: "met",
+                    text: "Rust".into(),
+                    reason: "5 years in CV".into(),
+                    evidence: "Built Rust services".into(),
+                    decided_by: "taxonomy, exact".into(),
+                    alternatives: vec![],
+                },
+                VerdictRow {
+                    verdict: "missing",
+                    text: "Kubernetes".into(),
+                    reason: "Not mentioned".into(),
+                    evidence: String::new(),
+                    decided_by: "model".into(),
+                    alternatives: vec![],
+                },
+            ],
+        }];
+        let only_missing = format_verdicts(&sections, "missing");
+        assert!(only_missing.contains("[MISSING] Kubernetes"));
+        assert!(!only_missing.contains("[MET] Rust"));
+
+        let all = format_verdicts(&sections, "all");
+        assert!(all.contains("[MET] Rust"));
+        assert!(all.contains("CV evidence: \"Built Rust services\""));
+    }
+
+    #[test]
+    fn background_reeval_tracker_tracks_progress_deduplicates_and_drains_results() {
+        let mut state = ReevalState::default();
+        assert!(state.begin(42));
+        assert!(!state.begin(42), "duplicate re-eval for same match is ignored");
+        assert_eq!(state.step_of(42).as_deref(), Some("Starting…"));
+
+        state.update_step(42, "Reading the job post…");
+        assert_eq!(state.step_of(42).as_deref(), Some("Reading the job post…"));
+        assert_eq!(state.running_list(), vec![(42, "Reading the job post…".into())]);
+
+        state.finish(42, Tone::Ok, "Match #42: Re-evaluated: 100% → 42% (Poor match).".into());
+        assert!(state.step_of(42).is_none());
+        assert!(state.running_list().is_empty());
+
+        let (tone, msg) = state.take_for(42).expect("finished notice ready for match");
+        assert_eq!(tone, Tone::Ok);
+        assert!(msg.contains("100% → 42%"));
+        assert!(state.take_for(42).is_none());
+
+        assert!(state.begin(7));
+        state.finish(7, Tone::Err, "Match #7 re-evaluation failed: offline".into());
+        let drained = state.take_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, 7);
+        assert!(state.take_all().is_empty());
+    }
+}

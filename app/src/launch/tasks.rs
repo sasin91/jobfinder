@@ -1,22 +1,136 @@
+//! Live Task Manager screen for the terminal dashboard: lists local in-process tasks,
+//! loaded models (`llama-server`, Laya), external/scheduled scans, and (when running) tasks from
+//! the desktop instance — with interactive Pause/Resume, Stop/Unload, and Open link.
+
 use std::io::{self, Write};
 
 use crossterm::{
     cursor::MoveTo,
     queue,
-    style::{Attribute, Print, ResetColor, SetAttribute, SetForegroundColor},
+    style::{Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
-use jobfinder::{instance::LiveTask, job_scan::scan_status::Snapshot, task_manager::running_work::WorkKind};
+use jobfinder::context::Context;
+use jobfinder::instance::LiveTask;
+use jobfinder::job_scan::scan_status::Snapshot;
+use jobfinder::matches::dates;
+use jobfinder::task_manager::{self, Task, TaskRow, running_work::WorkKind};
 use unicode_width::UnicodeWidthChar;
 
 use super::ui::Theme;
 
-pub(super) fn include_external_scan(tasks: &mut Vec<LiveTask>, snapshot: &Snapshot) {
+/// A unified row rendered in the TUI Task Manager.
+#[derive(Debug, Clone)]
+pub(super) struct Entry {
+    pub local_task: Option<Task>,
+    pub depth: usize,
+    pub kind: String,
+    pub what: String,
+    pub process_id: Option<u32>,
+    pub started_at: Option<i64>,
+    pub stop_label: Option<&'static str>,
+    pub stopping: bool,
+    pub pausable: bool,
+    pub paused: bool,
+    pub link: Option<String>,
+}
+
+impl From<TaskRow> for Entry {
+    fn from(row: TaskRow) -> Self {
+        let link = row.link().map(ToOwned::to_owned);
+        Self {
+            local_task: Some(row.task),
+            depth: row.depth,
+            kind: row.kind.to_owned(),
+            what: row.what,
+            process_id: row.process_id,
+            started_at: row.started_at,
+            stop_label: row.stop,
+            stopping: row.stopping,
+            pausable: row.pausable,
+            paused: row.paused,
+            link,
+        }
+    }
+}
+
+impl From<LiveTask> for Entry {
+    fn from(task: LiveTask) -> Self {
+        let link = task
+            .what
+            .split_whitespace()
+            .find(|word| word.starts_with("https://") || word.starts_with("http://"))
+            .map(|word| word.trim_end_matches([',', '.', ')', ';']).to_owned());
+        Self {
+            local_task: None,
+            depth: task.depth,
+            kind: task.kind,
+            what: task.what,
+            process_id: task.process_id,
+            started_at: task.started_at,
+            stop_label: None,
+            stopping: task.stopping,
+            pausable: false,
+            paused: task.paused,
+            link,
+        }
+    }
+}
+
+/// Collect controllable local tasks plus any extra tasks reported by a running desktop instance.
+pub(super) async fn collect(
+    context: &Context,
+    desktop_tasks: Option<Vec<LiveTask>>,
+    snapshot: &Snapshot,
+) -> (Vec<Entry>, bool) {
+    let connected = desktop_tasks.is_some();
+    let local = task_manager::rows(context).await;
+    let mut entries: Vec<Entry> = local.into_iter().map(Entry::from).collect();
+
+    if let Some(remote) = desktop_tasks {
+        let has_local_scan = entries
+            .iter()
+            .any(|e| e.kind == WorkKind::Scan.label() && e.depth == 0);
+        for task in remote {
+            if task.kind == WorkKind::Scan.label() && task.depth == 0 && has_local_scan {
+                continue;
+            }
+            if let Some(pid) = task.process_id
+                && entries.iter().any(|e| e.process_id == Some(pid))
+            {
+                continue;
+            }
+            entries.push(Entry::from(task));
+        }
+    }
+
+    include_external_scan(&mut entries, snapshot);
+    (entries, connected)
+}
+
+pub(super) fn include_external_scan(tasks: &mut Vec<Entry>, snapshot: &Snapshot) {
     let Some(origin) = snapshot.origin.as_deref() else {
         return;
     };
     let kind = WorkKind::Scan.label();
-    if tasks.iter().any(|task| task.kind == kind && task.depth == 0) {
+    if let Some(existing) = tasks.iter_mut().find(|task| task.kind == kind && task.depth == 0) {
+        if let Some(activity) = &snapshot.activity {
+            let phase = if activity.waiting_for_game {
+                "waiting for gaming to end".to_owned()
+            } else {
+                activity.phase.replace('_', " ")
+            };
+            if !existing.what.contains(&phase) {
+                existing.what.push_str(&format!(" · {phase}"));
+            }
+            if let Some(model) = &activity.model
+                && !existing.what.contains(&model.name)
+            {
+                existing.what.push_str(&format!(" · {}", model.name));
+            }
+        }
+        existing.paused = snapshot.paused;
+        existing.stopping = snapshot.stopping;
         return;
     }
     let mut what = if origin == "scheduled" {
@@ -38,33 +152,50 @@ pub(super) fn include_external_scan(tasks: &mut Vec<LiveTask>, snapshot: &Snapsh
     }
     tasks.insert(
         0,
-        LiveTask {
+        Entry {
+            local_task: Some(Task::ScanElsewhere),
             depth: 0,
             kind: kind.to_owned(),
             what,
             process_id: None,
             started_at: snapshot.started_at,
-            paused: snapshot.paused,
+            stop_label: Some("Stop"),
             stopping: snapshot.stopping,
+            pausable: true,
+            paused: snapshot.paused,
+            link: None,
         },
     );
 }
 
 pub(super) fn page_size() -> io::Result<usize> {
-    Ok(usize::from(terminal::size()?.1.saturating_sub(5)).max(1))
+    Ok(usize::from(terminal::size()?.1.saturating_sub(6)).max(1))
 }
 
 pub(super) fn draw(
     out: &mut impl Write,
-    tasks: &[LiveTask],
+    tasks: &[Entry],
     connected: bool,
+    selected: &mut usize,
     offset: &mut usize,
     message: &str,
 ) -> io::Result<()> {
     let theme = Theme::load();
     let (width, height) = terminal::size()?;
-    let count = usize::from(height.saturating_sub(5));
-    *offset = (*offset).min(tasks.len().saturating_sub(count.max(1)));
+    let count = usize::from(height.saturating_sub(6)).max(1);
+    if tasks.is_empty() {
+        *selected = 0;
+        *offset = 0;
+    } else {
+        *selected = (*selected).min(tasks.len() - 1);
+        if *selected < *offset {
+            *offset = *selected;
+        } else if *selected >= *offset + count {
+            *offset = *selected + 1 - count;
+        }
+        *offset = (*offset).min(tasks.len().saturating_sub(count));
+    }
+
     queue!(
         out,
         MoveTo(0, 0),
@@ -81,12 +212,13 @@ pub(super) fn draw(
         Print(fit(" · Task Manager", width.saturating_sub(11))),
         ResetColor
     )?;
+
     let (summary, summary_color) = if tasks.is_empty() {
-        ("No running tasks.", theme.muted)
+        ("○ No running tasks.", theme.muted)
     } else if connected {
-        ("● Live JobFinder tasks", theme.green)
+        ("● Live JobFinder tasks (local + desktop)", theme.green)
     } else {
-        ("● Scan activity · desktop task list unavailable", theme.accent)
+        ("● Live JobFinder tasks", theme.green)
     };
     if height > 1 {
         queue!(
@@ -97,15 +229,33 @@ pub(super) fn draw(
             ResetColor
         )?;
     }
+    if height > 2 {
+        queue!(
+            out,
+            MoveTo(0, 2),
+            SetForegroundColor(theme.muted),
+            Print(fit(&"─".repeat(usize::from(width)), width)),
+            ResetColor
+        )?;
+    }
+
     let now = chrono::Utc::now().timestamp();
-    for (index, task) in tasks.iter().skip(*offset).take(count).enumerate() {
+    for (idx, task) in tasks.iter().enumerate().skip(*offset).take(count) {
+        let row_y = (idx - *offset) as u16 + 3;
+        let is_selected = idx == *selected;
         let (state, row_color) = if task.stopping {
             (" (stopping)", theme.red)
         } else if task.paused {
             (" (paused)", theme.yellow)
+        } else if is_selected {
+            ("", theme.bright)
         } else {
             ("", theme.fg)
         };
+        let started = task
+            .started_at
+            .map(|ts| format!(" {}", dates::clock(ts)))
+            .unwrap_or_default();
         let age = task
             .started_at
             .map(|started| {
@@ -115,22 +265,33 @@ pub(super) fn draw(
             .unwrap_or_default();
         let pid = task.process_id.map(|pid| format!(" PID {pid}")).unwrap_or_default();
         let indent = "  ".repeat(task.depth.min(6));
-        let line = format!("{indent}{}{state}{age}{pid}  {}", task.kind, task.what);
+        let cursor = if is_selected { "▸ " } else { "  " };
+        let line = format!("{cursor}{indent}{}{state}{started}{age}{pid}  {}", task.kind, task.what);
+
+        queue!(out, MoveTo(0, row_y))?;
+        if is_selected {
+            queue!(out, SetBackgroundColor(theme.selection_bg), SetAttribute(Attribute::Bold))?;
+        }
         queue!(
             out,
-            MoveTo(0, index as u16 + 2),
             SetForegroundColor(row_color),
             Print(fit(&line, width)),
+            SetAttribute(Attribute::Reset),
             ResetColor
         )?;
     }
-    if height > 2 {
+
+    let current = tasks.get(*selected);
+    if height > 3 {
         let status = if !message.is_empty() {
             message.to_owned()
-        } else if tasks.len() > count && count != 0 {
-            format!("{}–{} of {} · ↑/↓ scroll", *offset + 1, *offset + count, tasks.len())
-        } else if !connected && tasks.is_empty() {
-            "Open the desktop to see its tasks.".to_owned()
+        } else if tasks.len() > count {
+            format!(
+                "{}–{} of {} · ↑/↓ select",
+                *offset + 1,
+                (*offset + count).min(tasks.len()),
+                tasks.len()
+            )
         } else {
             String::new()
         };
@@ -142,12 +303,30 @@ pub(super) fn draw(
             ResetColor
         )?;
     }
+
     if height > 0 {
+        let mut hints = Vec::new();
+        if let Some(row) = current {
+            if row.local_task.is_some() && row.pausable && !row.stopping {
+                hints.push(if row.paused { "[p] Resume" } else { "[p] Pause" });
+            }
+            if row.local_task.is_some() && !row.stopping
+                && let Some(label) = row.stop_label
+            {
+                hints.push(if label == "Unload" { "[x] Unload" } else { "[x] Stop" });
+            }
+            if row.link.is_some() {
+                hints.push("[o] Open link");
+            }
+        }
+        hints.push("[g] GUI");
+        hints.push("[Esc] Back");
+        hints.push("[q] Quit");
         queue!(
             out,
             MoveTo(0, height - 1),
             SetForegroundColor(theme.muted),
-            Print(fit("[g] Full Task Manager in GUI   [Esc] Back   [q] Quit", width)),
+            Print(fit(&hints.join("   "), width)),
             ResetColor
         )?;
     }
