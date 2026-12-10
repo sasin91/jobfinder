@@ -44,6 +44,11 @@ const MIN_MAIN_TEXT: usize = 500;
 /// The least text a page read without its JavaScript has when it holds a job post, in
 /// characters; with less, it is read again in the browser.
 const MIN_PAGE_TEXT: usize = 300;
+/// The least visible text an HTML page read without JavaScript (and without a JSON-LD
+/// JobPosting) has when it likely holds a full job post, in characters. Shorter HTML pages are
+/// often nav, cookie or contact-form shells around a JS-loaded job widget, so they are tried in
+/// the browser too.
+const MIN_HTML_POST_TEXT: usize = 800;
 /// How far into a page its <meta charset> is looked for, in bytes.
 const CHARSET_SCAN_BYTES: usize = 4000;
 /// How far into a body the HTML markers are looked for, in bytes, when the server didn't say
@@ -147,6 +152,33 @@ static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect(
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").expect("spaces"));
 static AROUND_NEWLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" *\n *").expect("around newline"));
 static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").expect("blank lines"));
+static NOSCRIPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<noscript[^>]*>(.*?)</noscript>").expect("noscript"));
+static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").expect("html tag"));
+/// Page-level JavaScript-required notices (in `<noscript>` or visible text).
+static JS_REQUIRED_NOTICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:this page requires javascript|requires javascript|javascript is required|javascript must be enabled|please enable javascript|enable javascript to (?:view|run|see|continue|use)|kræver javascript|aktiver javascript|slå javascript til)\b",
+    )
+    .expect("js required")
+});
+/// Form-only JS warnings (e.g. WPForms contact forms in a site footer) that do not mean the job
+/// post itself needs JavaScript.
+static FORM_ONLY_JS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:complete|submit|use) this form\b").expect("form only js"));
+/// Loading placeholders left by client-side job widgets before JavaScript runs.
+static JS_LOADING_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:indlæser ledige stillinger|loading (?:open )?(?:jobs|positions|vacancies))\b")
+        .expect("js loading text")
+});
+/// Known JS-embedded recruitment widgets (e.g. HR-ON / HR-Skyen, Emply) whose job post is
+/// rendered client-side inside an otherwise normal CMS page.
+static JS_JOB_WIDGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:hr-on\.com/frame-api|hr-skyen\.dk/(?:hr/)?frame-api|[?&]hr=show-job\b|\bid=['"]hr(?:-on|skyen)['"]|\[hr-skyen\b|\bdata-emply\b|emply\.com/api/)"#,
+    )
+    .expect("js job widget")
+});
 
 /// The first HTTP status that is an error (client errors start at 400).
 const FIRST_ERROR_STATUS: u16 = 400;
@@ -220,7 +252,7 @@ pub async fn read(url: &str, readers: Readers<'_>) -> Result<Page, String> {
     // as it was found there (company_check), not from the page's first article.
     if opening {
         let text = whole_text(&fetched.body, &fetched.content_type);
-        if !is_too_short(&text) {
+        if !is_too_short(&text) && !has_js_placeholder(&fetched.body, &fetched.content_type, &fetched.url, &text) {
             let title = to_text(&fetched.body, &fetched.content_type, &fetched.url)
                 .map(|page| page.title)
                 .unwrap_or_default();
@@ -232,25 +264,71 @@ pub async fn read(url: &str, readers: Readers<'_>) -> Result<Page, String> {
     {
         fetched = get(&full, &PAGE).await?;
     }
-    let page = to_text(&fetched.body, &fetched.content_type, &fetched.url);
-    if needs_javascript(&page)
+    let html = to_utf8(&fetched.body, &fetched.content_type);
+    let extracted = extract_text(&html, &fetched.content_type, &fetched.url);
+    let (needs_browser, js_placeholder, page) = match extracted {
+        Ok(Extracted::Plain(text)) | Ok(Extracted::JsonLd(text)) => (false, false, Ok(text)),
+        Ok(Extracted::Html(text)) => {
+            let placeholder = html_has_js_placeholder(&html, &fetched.url, &text.text);
+            let short_html = text.text.chars().count() < MIN_HTML_POST_TEXT;
+            (placeholder || short_html, placeholder, Ok(text))
+        }
+        Err(why) => (why == NO_TEXT, false, Err(why)),
+    };
+    if needs_browser
         && let Some(pdf_reader) = readers.pdf_reader
         && let Some(rendered) = crate::job_sites::browser::render(&fetched.url, pdf_reader)
             .await
             .map_err(|stopped| stopped.to_string())?
     {
-        let rendered = Ok(PageText {
-            title: page.as_ref().map(|page| page.title.clone()).unwrap_or_default(),
-            text: tidy(&rendered),
-        });
-        if !needs_javascript(&rendered) {
-            return rendered.map(|text| Page {
+        let rendered_text = tidy(&rendered);
+        if use_rendered(&page, js_placeholder, &rendered_text) {
+            return Ok(Page {
                 read_with: ReadWith::Browser,
-                ..Page::of(fetched.url, text)
+                ..Page::of(
+                    fetched.url,
+                    PageText {
+                        title: page.as_ref().map(|page| page.title.clone()).unwrap_or_default(),
+                        text: rendered_text,
+                    },
+                )
             });
         }
     }
     page.map(|text| Page::of(fetched.url, text))
+}
+
+/// Renders url directly in the computer's headless browser (after checking it is a public web
+/// address), returning None when no browser/PDF reader is available or the rendered page is still
+/// too short. Used as a fallback when a plain HTTP read turned out to contain no job post.
+pub async fn render_in_browser(url: &str, title: &str, readers: Readers<'_>) -> Result<Option<Page>, String> {
+    let Some(pdf_reader) = readers.pdf_reader else {
+        return Ok(None);
+    };
+    let checking = url.trim().to_string();
+    let target = tokio::task::spawn_blocking(move || check_url(&checking, resolve))
+        .await
+        .map_err(|e| format!("Couldn't check the address: {e}"))??;
+    let Some(rendered) = crate::job_sites::browser::render(&target.url, pdf_reader)
+        .await
+        .map_err(|stopped| stopped.to_string())?
+    else {
+        return Ok(None);
+    };
+    let text = tidy(&rendered);
+    if is_too_short(&text) {
+        return Ok(None);
+    }
+    Ok(Some(Page {
+        read_with: ReadWith::Browser,
+        ..Page::of(
+            target.url,
+            PageText {
+                title: title.to_string(),
+                text,
+            },
+        )
+    }))
 }
 
 /// What a post is read with besides fetching its page: the app's PDF reader, for the computer's
@@ -294,11 +372,38 @@ pub fn is_too_short(text: &str) -> bool {
     text.chars().count() < MIN_PAGE_TEXT
 }
 
-/// Whether a page read without running its JavaScript has too little text to be its post.
-fn needs_javascript(page: &Result<PageText, String>) -> bool {
-    match page {
-        Ok(page) => is_too_short(&page.text),
-        Err(why) => why == NO_TEXT,
+/// Whether raw HTML (or its URL or visible text) shows signs of a JavaScript-loaded job widget or
+/// JavaScript-required placeholder, even when surrounding CMS/footer boilerplate exceeds
+/// MIN_PAGE_TEXT.
+pub fn has_js_placeholder(body: &[u8], content_type: &str, url: &str, visible: &str) -> bool {
+    let html = to_utf8(body, content_type);
+    html_has_js_placeholder(&html, url, visible)
+}
+
+fn html_has_js_placeholder(html: &str, url: &str, visible: &str) -> bool {
+    if JS_JOB_WIDGET.is_match(url) || JS_JOB_WIDGET.is_match(html) || JS_LOADING_TEXT.is_match(visible) {
+        return true;
+    }
+    if JS_REQUIRED_NOTICE.is_match(visible) && !FORM_ONLY_JS.is_match(visible) {
+        return true;
+    }
+    NOSCRIPT.captures_iter(html).any(|block| {
+        let plain = HTML_TAG.replace_all(&block[1], " ");
+        let plain = html_escape::decode_html_entities(&plain);
+        JS_REQUIRED_NOTICE.is_match(&plain) && !FORM_ONLY_JS.is_match(&plain)
+    })
+}
+
+/// Whether browser-rendered text should replace the plain HTTP read.
+fn use_rendered(static_page: &Result<PageText, String>, js_placeholder: bool, rendered_text: &str) -> bool {
+    if is_too_short(rendered_text) {
+        return false;
+    }
+    match static_page {
+        Err(_) => true,
+        Ok(page) => {
+            is_too_short(&page.text) || js_placeholder || rendered_text.chars().count() > page.text.chars().count()
+        }
     }
 }
 
@@ -562,25 +667,37 @@ fn too_large() -> String {
     "The page is too large to read.".to_string()
 }
 
+enum Extracted {
+    Plain(PageText),
+    JsonLd(PageText),
+    Html(PageText),
+}
+
 /// The page's job post as plain text. url is where it was read from, which picks its own post on
 /// a page listing several.
 pub fn to_text(body: &[u8], content_type: &str, url: &str) -> Result<PageText, String> {
     let html = to_utf8(body, content_type);
-    let start = prefix(&html, HTML_SCAN_BYTES);
+    extract_text(&html, content_type, url).map(|extracted| match extracted {
+        Extracted::Plain(text) | Extracted::JsonLd(text) | Extracted::Html(text) => text,
+    })
+}
+
+fn extract_text(html: &str, content_type: &str, url: &str) -> Result<Extracted, String> {
+    let start = prefix(html, HTML_SCAN_BYTES);
     if !content_type.to_ascii_lowercase().contains("html") && !HTML_MARKER.is_match(start) {
-        return Ok(PageText {
+        return Ok(Extracted::Plain(PageText {
             title: String::new(),
-            text: tidy(&html),
-        });
+            text: tidy(html),
+        }));
     }
-    if let Some(posting) = job_posting(&html, url) {
-        return Ok(posting);
+    if let Some(posting) = job_posting(html, url) {
+        return Ok(Extracted::JsonLd(posting));
     }
-    let text = visible_text(&html);
+    let text = visible_text(html);
     if text.text.is_empty() {
         return Err(NO_TEXT.to_string());
     }
-    Ok(text)
+    Ok(Extracted::Html(text))
 }
 
 /// The visible text of the page's post: its <main> or <article> when that has the post in it,
@@ -1069,5 +1186,58 @@ mod tests {
             ("jobs.example.com", 443, "93.184.215.14")
         );
         assert!(check_url("https://example.com:443/", |_| ips(&public)).is_ok());
+    }
+
+    #[test]
+    fn js_job_widgets_and_noscript_notices_trigger_browser_rendering() {
+        let karsberg_html = r#"<html><body>
+            <div id="hr-on-status">Indlæser ledige stillinger …</div>
+            <script src="https://recruit.hr-on.com/frame-api/hr.js"></script>
+            <div id="hr-on"><noscript>This page requires javascript</noscript></div>
+            <p>Bliv kontaktet. Søger du nye medarbejdere? Udfyld dine informationer nedenfor.</p>
+            <p>Please enable JavaScript in your browser to complete this form.</p>
+        </body></html>"#;
+        let visible = visible_text(karsberg_html).text;
+        assert!(html_has_js_placeholder(
+            karsberg_html,
+            "https://karsberg.net/stillinger/?hr=show-job%2F363466%26locale%3Dda_DK",
+            &visible
+        ));
+
+        let gtm_and_wpforms_html = format!(
+            r#"<html><body>
+                <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-123"></iframe></noscript>
+                <main><h1>Backend-udvikler</h1><p>{}</p></main>
+                <noscript>Please enable JavaScript in your browser to complete this form.</noscript>
+            </body></html>"#,
+            "Vi søger en dygtig udvikler til vores backend-team i Aarhus med erfaring i Rust og SQL. ".repeat(15)
+        );
+        let visible_ssr = visible_text(&gtm_and_wpforms_html).text;
+        assert!(!html_has_js_placeholder(
+            &gtm_and_wpforms_html,
+            "https://acme.dk/jobs/backend",
+            &visible_ssr
+        ));
+
+        let generic_spa = r#"<html><body><noscript>You need to enable JavaScript to run this app.</noscript><div id="root">Company footer boilerplate</div></body></html>"#;
+        assert!(html_has_js_placeholder(
+            generic_spa,
+            "https://acme.dk/careers/42",
+            "Company footer boilerplate"
+        ));
+    }
+
+    #[test]
+    fn browser_rendered_text_replaces_short_or_placeholder_html() {
+        let static_page = Ok(PageText {
+            title: "Ledige stillinger".into(),
+            text: "a".repeat(450),
+        });
+        let full_rendered = "b".repeat(4000);
+        assert!(use_rendered(&static_page, false, &full_rendered));
+        assert!(use_rendered(&static_page, true, &"b".repeat(350)));
+        assert!(!use_rendered(&static_page, false, &"b".repeat(350)));
+        assert!(!use_rendered(&static_page, true, "short"));
+        assert!(use_rendered(&Err(NO_TEXT.to_string()), false, &"b".repeat(350)));
     }
 }

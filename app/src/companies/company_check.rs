@@ -135,7 +135,9 @@ async fn read_page(context: &Context, url: &str) -> Result<(String, Vec<Link>), 
     let fetched = page_reader::get(url, &page_reader::PAGE).await?;
     // The whole page: its openings may each be an article of their own.
     let text = page_reader::whole_text(&fetched.body, &fetched.content_type);
-    if !page_reader::is_too_short(&text) {
+    if !page_reader::is_too_short(&text)
+        && !page_reader::has_js_placeholder(&fetched.body, &fetched.content_type, &fetched.url, &text)
+    {
         let links = page_links(&String::from_utf8_lossy(&fetched.body), &fetched.url);
         return Ok((text, links));
     }

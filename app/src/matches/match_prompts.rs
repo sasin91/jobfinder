@@ -26,7 +26,8 @@ level: the career level the post is for, when it says so: "student" (studiejob, 
 field: the role's functional field or discipline in English, a few words ("software development", "civil construction, earthworks and sewer", "elder care", "retail"). Name the role's own craft rather than the employer's industry when they differ (a software developer at a construction company is "software development"); empty when the post doesn't say.
 
 responsibilities: at most 6, a few words each.
-job_title_en and english: the job title and each value in English (the same text when it already is English)."#;
+job_title_en and english: the job title and each value in English (the same text when it already is English).
+If the text is not a job post (for example a loading placeholder, cookie notice, error page or expired archive notice), leave job_title, job_title_en, company, field, requirements and responsibilities empty."#;
 
 const READ_CV: &str = r#"You read a CV and list what it shows the candidate can do. Use only what the CV says or directly shows: a bullet like "Upgraded Symfony from 6 to 7" shows Symfony and PHP.
 
@@ -132,7 +133,39 @@ pub async fn read_job(llm: &Llm, text: &str) -> Result<Job, LlmException> {
             READ_JOB_TOKENS,
         )
         .await?;
-    shaped(answer, "job post")
+    shaped(answer, "job post").map(clean_job)
+}
+
+/// Drops placeholder strings models sometimes return instead of empty strings ("None", "N/A",
+/// "Not available") when a page has no job post.
+fn clean_job(mut job: Job) -> Job {
+    clear_placeholder(&mut job.job_title);
+    clear_placeholder(&mut job.job_title_en);
+    clear_placeholder(&mut job.company);
+    clear_placeholder(&mut job.field);
+    job
+}
+
+fn clear_placeholder(text: &mut String) {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_lowercase().as_str(),
+            "none"
+                | "n/a"
+                | "na"
+                | "null"
+                | "unknown"
+                | "not available"
+                | "not specified"
+                | "not stated"
+                | "ingen"
+                | "ikke angivet"
+                | "-"
+        )
+    {
+        text.clear();
+    }
 }
 
 /// A CV as a profile: { name, location, title, skill, language, certificate, education,
@@ -389,5 +422,20 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["candidate_field", "job_field", "role_field_fit", "verdicts"]);
+    }
+
+    #[test]
+    fn placeholder_job_fields_are_cleared() {
+        let cleaned = clean_job(Job {
+            job_title: "None".into(),
+            job_title_en: "N/A".into(),
+            company: "KARSBERG".into(),
+            field: "Not available".into(),
+            ..Job::default()
+        });
+        assert_eq!(cleaned.job_title, "");
+        assert_eq!(cleaned.job_title_en, "");
+        assert_eq!(cleaned.company, "KARSBERG");
+        assert_eq!(cleaned.field, "");
     }
 }

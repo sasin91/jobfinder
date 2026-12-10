@@ -1474,10 +1474,15 @@ async fn matched_post(
     timeline: Timeline<'_>,
 ) -> Result<Matched, ServiceError> {
     const MISSING_JOB: &str = "The page says the job post could not be found.";
-    if still_open::missing_job_notice(&page.title) || still_open::missing_job_notice(job_text) {
-        return Ok(Matched::NotAJob(MISSING_JOB));
+    const CLOSED_JOB: &str = "The page says the job post is closed or expired.";
+    const NO_JOB_POST: &str =
+        "This page has no job post the match could read. It may need JavaScript, or the post is gone.";
+    let mut page = page.clone();
+    let mut job_text = job_text.to_string();
+    if let Some(reason) = closed_or_missing_notice(&page.title, &job_text, MISSING_JOB, CLOSED_JOB) {
+        return Ok(Matched::NotAJob(reason));
     }
-    if let Some(existing) = match_service::already_matched(context, &cv.text, job_text).await? {
+    if let Some(existing) = match_service::already_matched(context, &cv.text, &job_text).await? {
         let started = timeline.start(run_steps::MATCH);
         timeline
             .keep(
@@ -1489,23 +1494,63 @@ async fn matched_post(
             .await;
         return Ok(Matched::Saved(existing, FoundAbout::default()));
     }
-    super::scan_status::phase("reading_post").await;
-    let started = timeline.start(run_steps::EXTRACT);
-    let (job, calls) = transcript::recording(match_service::extract_job(context, job_text)).await;
-    let read_as = job
-        .as_ref()
-        .map(extract_text)
-        .map_err(|e| format!("Reading the post failed: {}", e.message));
-    let said = read_as.clone().unwrap_or_else(|why| why);
-    timeline.keep(started, &said, read_as.is_err(), &calls).await;
-    let job = job?;
+    let mut job = extract_job_step(context, &job_text, timeline).await?;
+    // If a plain HTTP read yielded no job details at all, retry once in the headless browser so
+    // JS-rendered job widgets embedded in larger CMS pages still get read.
+    if has_no_job_post(&job) && page.read_with == ReadWith::Page && context.pdf_reader.is_some() {
+        super::scan_status::phase("fetching_post").await;
+        let started = timeline.start(run_steps::READ);
+        let browser_read = page_reader::render_in_browser(&page.url, &page.title, context.readers()).await;
+        match browser_read {
+            Ok(Some(rendered)) => {
+                timeline
+                    .keep(started, &read_text(&page.url, &Ok(rendered.clone())), false, &[])
+                    .await;
+                let rendered_text = company_check::opening_text(&page.url, page_text(&rendered));
+                if let Some(reason) = closed_or_missing_notice(&rendered.title, &rendered_text, MISSING_JOB, CLOSED_JOB)
+                {
+                    return Ok(Matched::NotAJob(reason));
+                }
+                if rendered_text != job_text {
+                    if let Some(existing) = match_service::already_matched(context, &cv.text, &rendered_text).await? {
+                        let started = timeline.start(run_steps::MATCH);
+                        timeline
+                            .keep(
+                                started,
+                                "Matched before: the same post with the same profile.",
+                                false,
+                                &[],
+                            )
+                            .await;
+                        return Ok(Matched::Saved(existing, FoundAbout::default()));
+                    }
+                    let retried = extract_job_step(context, &rendered_text, timeline).await?;
+                    if company_check::inline_opening(&page.url).is_none() {
+                        page.url = rendered.url;
+                    }
+                    page.title = rendered.title;
+                    page.text = rendered.text;
+                    page.read_with = rendered.read_with;
+                    job_text = rendered_text;
+                    job = retried;
+                }
+            }
+            Ok(None) => {}
+            Err(why) if read_was_stopped(&why) => {
+                return Err(ServiceError::failed("job_scan/read", Stopped::SAID));
+            }
+            Err(why) => {
+                timeline
+                    .keep(started, &read_text(&page.url, &Err(why)), true, &[])
+                    .await;
+            }
+        }
+    }
     if still_open::missing_job_notice(&job.job_title) {
         return Ok(Matched::NotAJob(MISSING_JOB));
     }
-    if job.job_title.trim().is_empty() && job.requirements.is_empty() {
-        return Ok(Matched::NotAJob(
-            "This page has no job post the match could read. It may need JavaScript, or the post is gone.",
-        ));
+    if has_no_job_post(&job) {
+        return Ok(Matched::NotAJob(NO_JOB_POST));
     }
     let found = FoundAbout {
         title: if job.job_title.is_empty() {
@@ -1518,7 +1563,7 @@ async fn matched_post(
     let request = MatchRequest {
         job,
         profile: cv.profile.clone(),
-        job_text: job_text.to_string(),
+        job_text,
         job_url: page.url.clone(),
         cv_name: PROFILE_CV_NAME.to_string(),
         cv_text: cv.text.clone(),
@@ -1542,6 +1587,45 @@ async fn matched_post(
                 .unwrap_or_else(|| "The match wasn't saved.".to_string()),
         )),
     }
+}
+
+async fn extract_job_step(
+    context: &Context,
+    job_text: &str,
+    timeline: Timeline<'_>,
+) -> Result<crate::matches::Job, ServiceError> {
+    super::scan_status::phase("reading_post").await;
+    let started = timeline.start(run_steps::EXTRACT);
+    let (job, calls) = transcript::recording(match_service::extract_job(context, job_text)).await;
+    let read_as = job
+        .as_ref()
+        .map(extract_text)
+        .map_err(|e| format!("Reading the post failed: {}", e.message));
+    let said = read_as.clone().unwrap_or_else(|why| why);
+    timeline.keep(started, &said, read_as.is_err(), &calls).await;
+    job
+}
+
+fn closed_or_missing_notice(
+    title: &str,
+    text: &str,
+    missing: &'static str,
+    closed: &'static str,
+) -> Option<&'static str> {
+    if still_open::missing_job_notice(title) || still_open::missing_job_notice(text) {
+        Some(missing)
+    } else if still_open::says_closed(title) || still_open::says_closed(text) {
+        Some(closed)
+    } else {
+        None
+    }
+}
+
+/// Whether an extracted job has no actual job post details to match against: no requirements and
+/// no responsibilities (for example a JS loading shell, error page or archive notice). Scoring a
+/// title alone can turn an empty page into a 100% match.
+fn has_no_job_post(job: &crate::matches::Job) -> bool {
+    job.requirements.is_empty() && job.responsibilities.is_empty()
 }
 
 /// "Read https://… from Jobnet's API." (or as a page, or in the browser), or why it couldn't be.
@@ -2076,6 +2160,45 @@ mod tests {
         assert_eq!(
             during_a_search.summary(),
             format!("Scanned 1 search: 3 posts found, 3 new, 1 matched. {busy}")
+        );
+    }
+
+    #[test]
+    fn a_post_with_no_requirements_or_responsibilities_is_not_a_job_post() {
+        let title_only = crate::matches::Job {
+            job_title: "None".into(),
+            company: "KARSBERG".into(),
+            ..Default::default()
+        };
+        assert!(has_no_job_post(&title_only));
+
+        let with_responsibility = crate::matches::Job {
+            responsibilities: vec!["Build backend services".into()],
+            ..title_only.clone()
+        };
+        assert!(!has_no_job_post(&with_responsibility));
+
+        let with_requirement = crate::matches::Job {
+            requirements: vec![crate::matches::Requirement {
+                value: "Rust".into(),
+                ..Default::default()
+            }],
+            ..title_only
+        };
+        assert!(!has_no_job_post(&with_requirement));
+
+        assert_eq!(
+            closed_or_missing_notice(
+                "Jobannoncearkiv | Jobindex",
+                "Bemærk, at jobannoncen ikke længere er aktuel.",
+                "missing",
+                "closed",
+            ),
+            Some("closed")
+        );
+        assert_eq!(
+            closed_or_missing_notice("Kunne ikke finde det pågældende job", "", "missing", "closed"),
+            Some("missing")
         );
     }
 }
