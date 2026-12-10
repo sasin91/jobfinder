@@ -261,7 +261,7 @@ pub struct ScheduleStep {
 }
 
 /// The optional Laya step: whether Laya's exported ONNX model is in place, where JobFinder
-/// looks for it, and the one-time export instructions.
+/// looks for it, the one-time export instructions, and an agent-ready prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayaStep {
     pub ready: bool,
@@ -269,6 +269,7 @@ pub struct LayaStep {
     pub files: &'static [&'static str],
     pub steps: &'static [&'static str],
     pub export_commands: String,
+    pub agent_prompt: String,
 }
 
 pub const LAYA_FILES: [&str; 4] = [
@@ -368,13 +369,46 @@ pub fn laya(context: &Context) -> LayaStep {
             .to_string(),
     };
     let export_commands = laya_export_commands(&folder);
+    let agent_prompt = laya_agent_prompt(&folder);
     LayaStep {
         ready: context.laya.is_some(),
         folder,
         files: &LAYA_FILES,
         steps: &LAYA_STEPS,
         export_commands,
+        agent_prompt,
     }
+}
+
+/// Self-contained prompt that can be pasted into any AI coding agent (Claude Code, Codex,
+/// Antigravity, OpenCode, etc.) to export and install Laya's ONNX model into `folder`.
+pub fn laya_agent_prompt(folder: &str) -> String {
+    let commands = laya_export_commands(folder);
+    format!(
+        "Set up the optional Laya ONNX model for JobFinder so it loads automatically on next start.\n\
+\n\
+Goal:\n\
+Export the pinned English Laya checkpoint (convaiinnovations/laya, revision 7b928d828b7b0e022f929d9bd2e44165aa270148) to ONNX and install the resulting files into:\n\
+  {folder}\n\
+\n\
+Requirements:\n\
+1. Locate `laya-server/export/export.py` in the local JobFinder repo (or clone https://github.com/sasin91/jobfinder into a temporary directory if it is not checked out locally).\n\
+2. Use an isolated Python 3 virtual environment (`.venv`) so system Python packages stay untouched, and install CPU PyTorch, `laya[serve,onnx]==0.4.0`, and `onnxscript`.\n\
+3. Download only the pinned checkpoint files (`config.json`, `model.safetensors`, `rl_agent_config.json`, `encoder/*`, `tokenizer/*`) from Hugging Face repo `convaiinnovations/laya` at revision `7b928d828b7b0e022f929d9bd2e44165aa270148`.\n\
+4. Run `export.py` and confirm the output ends with `VERIFY PASSED`.\n\
+5. Copy these exact artifacts into `{folder}`:\n\
+   - `rl_agent_config.json`\n\
+   - `tokenizer/` (directory)\n\
+   - `laya.onnx`\n\
+   - `laya.onnx.data` (~1.7 GB; must stay next to `laya.onnx`)\n\
+6. Verify all four entries exist and are non-empty in `{folder}` (with `laya.onnx.data` ~1.7 GB). Do not commit any downloaded weights, ONNX artifacts, or `.venv` to git.\n\
+7. Let me know once verified so I can restart JobFinder.\n\
+\n\
+Reference commands for this platform:\n\
+```\n\
+{commands}\n\
+```"
+    )
 }
 
 /// One-time shell commands to export Laya's pinned English checkpoint to ONNX and copy the
@@ -589,5 +623,18 @@ mod tests {
         assert!(commands.contains("7b928d828b7b0e022f929d9bd2e44165aa270148"));
         assert!(commands.contains("export.py"));
         assert!(commands.contains("/home/user/.local/share/JobFinder/laya"));
+    }
+
+    #[test]
+    fn laya_agent_prompt_is_self_contained_and_references_target_and_verification() {
+        let folder = "/home/user/.local/share/JobFinder/laya";
+        let prompt = laya_agent_prompt(folder);
+        assert!(prompt.contains(folder));
+        assert!(prompt.contains("convaiinnovations/laya"));
+        assert!(prompt.contains("7b928d828b7b0e022f929d9bd2e44165aa270148"));
+        assert!(prompt.contains("export.py"));
+        assert!(prompt.contains("VERIFY PASSED"));
+        assert!(prompt.contains("rl_agent_config.json"));
+        assert!(prompt.contains("laya.onnx.data"));
     }
 }

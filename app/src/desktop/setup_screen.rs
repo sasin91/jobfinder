@@ -174,6 +174,7 @@ pub enum Msg {
     ToggleLayaInstructions,
     CopyLayaFolder(String),
     CopyLayaCommands(String),
+    CopyLayaAgentPrompt(String),
 }
 
 pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -531,6 +532,13 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::CopyLayaCommands(commands) => {
             state.said = Some((Health::Ready, "Copied the Laya export commands.".into()));
             return iced::clipboard::write(commands);
+        }
+        Msg::CopyLayaAgentPrompt(prompt) => {
+            state.said = Some((
+                Health::Ready,
+                "Copied the AI agent prompt for setting up Laya.".into(),
+            ));
+            return iced::clipboard::write(prompt);
         }
         Msg::ShowLanguageModels
         | Msg::ShowLocalModel
@@ -974,6 +982,9 @@ fn laya_step<'a>(laya: &'a LayaStep, state: &'a State) -> Element<'a, Msg> {
                 button(text("Copy export commands").size(style::BODY_SIZE))
                     .style(style::standard_button)
                     .on_press(Msg::CopyLayaCommands(laya.export_commands.clone())),
+                button(text("Copy AI agent prompt").size(style::BODY_SIZE))
+                    .style(style::standard_button)
+                    .on_press(Msg::CopyLayaAgentPrompt(laya.agent_prompt.clone())),
             ]
             .spacing(8),
         );
