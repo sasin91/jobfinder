@@ -91,6 +91,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0026_ranking_priorities",
         include_str!("../migrations/0026_ranking_priorities.sql"),
     ),
+    (
+        "0027_mail_preferences",
+        include_str!("../migrations/0027_mail_preferences.sql"),
+    ),
+    (
+        "0028_mail_reply_tracking",
+        include_str!("../migrations/0028_mail_reply_tracking.sql"),
+    ),
 ];
 
 // Accept databases opened by earlier versions of this PR without creating their tables

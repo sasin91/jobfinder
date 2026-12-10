@@ -20,7 +20,7 @@ use crate::job_scan::{
     search_service::{self, SaveError, SearchForm},
 };
 use crate::scan_schedule::{DEFAULT_INTERVAL_HOURS, INTERVALS};
-use crate::setup::setup_steps::{self, CvStep, DatabaseStep, ScheduleStep, Step};
+use crate::setup::setup_steps::{self, CvStep, DatabaseStep, LayaStep, ScheduleStep, Step};
 
 /// The CV box's height.
 const CV_BOX_HEIGHT: f32 = 220.0;
@@ -29,9 +29,10 @@ const PICK_WIDTH: f32 = 220.0;
 /// The years box's width: room for a two-digit number.
 const YEARS_BOX_WIDTH: f32 = 80.0;
 
-/// The four steps as read.
+/// The setup steps' data as read.
 pub struct Steps {
     database: DatabaseStep,
+    laya: LayaStep,
     cv: CvStep,
     schedule: ScheduleStep,
     search: setup_steps::SearchStep,
@@ -99,6 +100,16 @@ pub struct State {
     /// Why Finish setup didn't finish, beside the button, since the page's message bar is
     /// scrolled out of sight at the last step.
     finish_error: Option<String>,
+    /// Whether Laya's setup instructions are expanded when Laya is already ready.
+    laya_instructions_open: bool,
+}
+
+impl State {
+    /// Opens Setup directly on a specific step (e.g. from a dashboard link like `setup#laya`).
+    pub fn open_stage(&mut self, stage: Step) {
+        self.stage = stage;
+        self.stage_loaded = true;
+    }
 }
 
 #[derive(Clone)]
@@ -160,6 +171,9 @@ pub enum Msg {
     Finish,
     /// What another screen's work came to, said here (a key saved during setup).
     Tell(String),
+    ToggleLayaInstructions,
+    CopyLayaFolder(String),
+    CopyLayaCommands(String),
 }
 
 pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -187,6 +201,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     let cv = setup_steps::cv(&context).await?;
                     Ok(Arc::new(Steps {
                         database: setup_steps::database(&context),
+                        laya: setup_steps::laya(&context),
                         cv,
                         schedule: setup_steps::schedule(&context).await,
                         search: setup_steps::search_step(&context).await.map_err(|e| e.message)?,
@@ -508,6 +523,15 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         }
         // The shell changes screens.
         Msg::Tell(said) => state.said = Some((Health::Ready, said)),
+        Msg::ToggleLayaInstructions => state.laya_instructions_open = !state.laya_instructions_open,
+        Msg::CopyLayaFolder(folder) => {
+            state.said = Some((Health::Ready, "Copied the Laya model folder path.".into()));
+            return iced::clipboard::write(folder);
+        }
+        Msg::CopyLayaCommands(commands) => {
+            state.said = Some((Health::Ready, "Copied the Laya export commands.".into()));
+            return iced::clipboard::write(commands);
+        }
         Msg::ShowLanguageModels
         | Msg::ShowLocalModel
         | Msg::ShowWritingWizard
@@ -586,6 +610,8 @@ pub fn view(state: &State) -> Element<'_, Msg> {
         Step::Models => step("Choose your models", done[1], column![
             widgets::message_bar(Health::Attention, crate::dashboard::PRIVACY_GUIDANCE),
             local_model::setup_view(&state.models).map(Msg::Models),
+            widgets::divider(),
+            laya_step(&steps.laya, state),
         ].spacing(12).into()),
         Step::Cv => step("Import and review your CV", done[2], column![
             cv_step(&steps.cv, state),
@@ -897,6 +923,76 @@ fn database_step(database: &DatabaseStep) -> Element<'_, Msg> {
     ]
     .spacing(6)
     .into()
+}
+
+fn laya_step<'a>(laya: &'a LayaStep, state: &'a State) -> Element<'a, Msg> {
+    let mut body = column![
+        widgets::section_title("Laya (optional)"),
+        widgets::note(
+            "Laya reads a match's requirement verdicts and adds a second reading (likelihood of meeting every requirement and a 0–4 fit score). Matching and scoring work normally without it."
+        ),
+    ]
+    .spacing(8);
+
+    if laya.ready {
+        let toggle_label = if state.laya_instructions_open {
+            "▾ Hide setup instructions"
+        } else {
+            "▸ Show setup instructions"
+        };
+        body = body
+            .push(
+                row![
+                    style::dot(Health::Ready),
+                    text(format!(
+                        "Ready: Laya's model is in {}. It loads for a match and unloads when idle.",
+                        laya.folder
+                    ))
+                    .size(style::BODY_SIZE),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .push(
+                button(text(toggle_label).size(style::BODY_SIZE))
+                    .style(style::standard_button)
+                    .on_press(Msg::ToggleLayaInstructions),
+            );
+        if !state.laya_instructions_open {
+            return body.into();
+        }
+    }
+
+    body = body
+        .push(text("Model folder (or start JobFinder with --laya <folder>):").size(style::BODY_SIZE))
+        .push(text(laya.folder.as_str()).font(style::semibold()).size(style::BODY_SIZE))
+        .push(
+            row![
+                button(text("Copy folder path").size(style::BODY_SIZE))
+                    .style(style::standard_button)
+                    .on_press(Msg::CopyLayaFolder(laya.folder.clone())),
+                button(text("Copy export commands").size(style::BODY_SIZE))
+                    .style(style::standard_button)
+                    .on_press(Msg::CopyLayaCommands(laya.export_commands.clone())),
+            ]
+            .spacing(8),
+        );
+
+    let mut steps = Column::new().spacing(6);
+    for (index, line) in laya.steps.iter().enumerate() {
+        steps = steps.push(
+            row![
+                text(format!("{}.", index + 1)).size(style::BODY_SIZE).width(20),
+                text(*line).size(style::BODY_SIZE).width(Fill),
+            ]
+            .align_y(Center),
+        );
+    }
+    let mut files = Column::new().spacing(4).push(widgets::caption("Files expected in the folder:"));
+    for file in laya.files {
+        files = files.push(widgets::caption(format!("• {file}")));
+    }
+    body.push(steps).push(files).into()
 }
 
 fn cv_step<'a>(cv: &'a CvStep, state: &'a State) -> Element<'a, Msg> {

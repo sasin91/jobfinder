@@ -1,3 +1,4 @@
+mod integrations;
 mod omarchy;
 mod setup;
 mod tasks;
@@ -113,7 +114,6 @@ fn terminal_app(
     let mut task_offset = 0usize;
 
     let mut offer = omarchy::available();
-    let mut confirm = false;
     let mut message = String::new();
     if !runtime.block_on(progress::read(&pool))?.completed && setup::run(&runtime, &database)? {
         message = "Setup complete.".into();
@@ -147,7 +147,7 @@ fn terminal_app(
             tasks::include_external_scan(&mut rows, &snapshot);
             tasks::draw(&mut screen.0, &rows, desktop_connected, &mut task_offset, &message)?;
         } else {
-            screen.draw(&snapshot, offer, confirm, manual_scan.is_some(), &message)?;
+            screen.draw(&snapshot, offer, manual_scan.is_some(), &message)?;
         }
         if !event::poll(Duration::from_secs(1))? {
             continue;
@@ -163,21 +163,6 @@ fn terminal_app(
         };
         if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
             break;
-        }
-        if confirm {
-            match code {
-                KeyCode::Char('y' | 'Y') => {
-                    message = match omarchy::install(&database, Some(port)) {
-                        Ok(()) => "JobFinder was added to the Omarchy bar.".into(),
-                        Err(error) => error,
-                    };
-                    offer = omarchy::available();
-                    confirm = false;
-                }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => confirm = false,
-                _ => {}
-            }
-            continue;
         }
         if show_tasks {
             match code {
@@ -228,7 +213,16 @@ fn terminal_app(
                 screen = next;
                 message = answer.err().unwrap_or_default();
             }
-            KeyCode::Char('i') if offer => confirm = true,
+            KeyCode::Char('i') => {
+                let (next, answer) = screen.suspend(|| integrations::run(&runtime, &pool, &database, port))?;
+                screen = next;
+                offer = omarchy::available();
+                message = match answer {
+                    Ok(Some(note)) => note,
+                    Ok(None) => String::new(),
+                    Err(error) => error,
+                };
+            }
             KeyCode::Char('z') => {
                 runtime.block_on(scan_status::snooze(&pool))?;
                 message = "Scheduled scans snoozed for one hour.".into();
@@ -309,7 +303,6 @@ impl Screen {
         &mut self,
         snapshot: &scan_status::Snapshot,
         offer: bool,
-        confirm: bool,
         starting_scan: bool,
         message: &str,
     ) -> io::Result<()> {
@@ -343,23 +336,22 @@ impl Screen {
             queue!(self.0, Print(format!("Scheduled scans snoozed until {time}\r\n")))?;
         }
         queue!(self.0, Print("\r\n"))?;
-        if confirm {
-            queue!(self.0, Print(INSTALL_QUESTION), Print(" [y/N]\r\n"))?;
-        } else {
-            if snapshot.origin.is_none() && !starting_scan {
-                queue!(self.0, Print("[m] Manual scan\r\n"))?;
-            }
-            queue!(
-                self.0,
-                Print(
-                    "[z] Snooze scheduled scans for one hour\r\n[t] Task Manager\r\n[j] Saved matches\r\n[s] Setup\r\n[d] Open desktop app\r\n"
-                )
-            )?;
-            if offer {
-                queue!(self.0, Print("[i] Install Omarchy scan widget\r\n"))?;
-            }
-            queue!(self.0, Print("[q] Quit\r\n"))?;
+        if snapshot.origin.is_none() && !starting_scan {
+            queue!(self.0, Print("[m] Manual scan\r\n"))?;
         }
+        let integrations_label = if offer {
+            "[i] Integrations (Omarchy widget available)\r\n"
+        } else {
+            "[i] Integrations\r\n"
+        };
+        queue!(
+            self.0,
+            Print(
+                "[z] Snooze scheduled scans for one hour\r\n[t] Task Manager\r\n[j] Saved matches\r\n[s] Setup\r\n"
+            ),
+            Print(integrations_label),
+            Print("[d] Open desktop app\r\n[q] Quit\r\n")
+        )?;
         if !message.is_empty() {
             queue!(self.0, Print("\r\n"), Print(clean(message)))?;
         }

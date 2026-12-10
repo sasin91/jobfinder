@@ -41,17 +41,20 @@ pub enum Kind {
     FollowUp,
     /// A followed company's career page changed, with no opening found on it (companies).
     CompanyChanged,
+    /// An email reply from a company updated an application's status (mail::replies).
+    ApplicationReply,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::GoodMatch,
         Kind::ScanFinished,
         Kind::ScanFailed,
         Kind::JobsClosed,
         Kind::FollowUp,
         Kind::CompanyChanged,
+        Kind::ApplicationReply,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -62,6 +65,7 @@ impl Kind {
             Kind::JobsClosed => "jobs_closed",
             Kind::FollowUp => "follow_up",
             Kind::CompanyChanged => "company_changed",
+            Kind::ApplicationReply => "application_reply",
         }
     }
 

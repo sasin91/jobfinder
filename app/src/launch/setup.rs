@@ -134,10 +134,19 @@ async fn models(context: &Arc<Context>) -> Result<()> {
             };
             println!("{}  {}", row.task.label, display(model));
         }
-        let action = ask("Choose local models [local], a provider [openai/anthropic/local-api], or continue [Enter]")?;
+        let laya = setup_steps::laya(context);
+        if laya.ready {
+            println!("Laya (optional)  Ready ({})", display(&laya.folder));
+        } else {
+            println!("Laya (optional)  No model in {}", display(&laya.folder));
+        }
+        let action = ask(
+            "Choose local models [local], a provider [openai/anthropic/local-api], Laya setup [laya], or continue [Enter]",
+        )?;
         match action.as_str() {
             "" if plan.configured() => return Ok(()),
             "" => println!("Choose models for CV reading and job evaluation first."),
+            "laya" => print_laya_instructions(&laya),
             "local" => {
                 let mut choices = Vec::new();
                 for row in plan.rows.iter().filter(|row| plan.fresh || row.runtime.is_some()) {
@@ -160,6 +169,22 @@ async fn models(context: &Arc<Context>) -> Result<()> {
             _ => println!("Choose one of the listed actions."),
         }
     }
+}
+
+fn print_laya_instructions(laya: &setup_steps::LayaStep) {
+    println!("\nLaya (optional)");
+    println!(
+        "Laya reads a match's requirement verdicts and adds a second reading. Matching and scoring work normally without it."
+    );
+    println!("Model folder: {} (or pass --laya <folder>)", display(&laya.folder));
+    for (index, step) in laya.steps.iter().enumerate() {
+        println!("{}. {step}", index + 1);
+    }
+    println!("Files expected in the folder:");
+    for file in laya.files {
+        println!("  - {file}");
+    }
+    println!("\nOne-time export commands:\n{}\n", laya.export_commands);
 }
 
 async fn save_provider(context: &Context, provider: &str) -> Result<()> {

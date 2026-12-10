@@ -98,4 +98,50 @@ with tempfile.TemporaryDirectory() as folder:
     assert status()["snoozed_until"] is None
     restarted = call("scan", "--scheduled", check=False)
     assert restarted.returncode != 0 and "snoozed" not in restarted.stdout.lower()
-print("Linux cross-process status, gaming wait, pause/resume, scheduled snooze, manual stop and expiry passed")
+
+    # Widget notifications: read, sanitize control characters, mark one read, mark up-to/all read.
+    now = int(time.time()) + 10
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO notifications(kind,title,text,link,created_at) VALUES(?,?,?,?,?)",
+            ("good_match", "Good match: <img src=x>\x00Dev", "91%, Acme\nInc", "match/7", now + 1),
+        )
+        conn.execute(
+            "INSERT INTO notifications(kind,title,text,link,created_at) VALUES(?,?,?,?,?)",
+            ("scan_failed", "The job scan failed", "No key.", "job_scan", now + 2),
+        )
+        conn.execute(
+            "INSERT INTO notifications(kind,title,text,link,created_at) VALUES(?,?,?,?,?)",
+            ("scan_finished", "Job scan: 2 new posts", "Scanned 1 search.", "job_scan", now + 3),
+        )
+    notes = json.loads(call("widget-notifications").stdout)
+    assert notes["unread"] >= 3
+    titles = [item["title"] for item in notes["items"]]
+    assert "Good match: <img src=x>Dev" in titles
+    assert all("\x00" not in item["title"] and "\n" not in item["text"] for item in notes["items"])
+    newest_id = notes["items"][0]["id"]
+    after_one = json.loads(call("widget-notifications-read", "--id", str(newest_id)).stdout)
+    assert after_one["unread"] == notes["unread"] - 1
+    assert after_one["items"][0]["read"] is True
+    after_all = json.loads(call("widget-notifications-read", "--up-to", str(newest_id)).stdout)
+    assert after_all["unread"] == 0
+    assert all(item["read"] for item in after_all["items"])
+
+    # Widget shortlist: includes id, supports rejecting a match and undoing rejection.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO matches(job_title,company,job_url,job_text,score,points,max_points,tag,created_at,ranking_score) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("Backend Dev", "Acme", "https://example.com/1", "desc", 0.95, 19, 20, "top", now + 1, 0.95),
+        )
+        conn.execute(
+            "INSERT INTO matches(job_title,company,job_url,job_text,score,points,max_points,tag,created_at,ranking_score) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("Platform Dev", "Beta", "https://example.com/2", "desc", 0.88, 17, 20, "top", now + 2, 0.88),
+        )
+    shortlist = json.loads(call("widget-shortlist").stdout)
+    assert [row["title"] for row in shortlist] == ["Backend Dev", "Platform Dev"]
+    first_id = shortlist[0]["id"]
+    after_reject = json.loads(call("widget-match-reject", "--id", str(first_id)).stdout)
+    assert [row["title"] for row in after_reject] == ["Platform Dev"]
+    after_undo = json.loads(call("widget-match-reject", "--id", str(first_id), "--undo").stdout)
+    assert [row["title"] for row in after_undo] == ["Backend Dev", "Platform Dev"]
+print("Linux cross-process status, gaming wait, pause/resume, scheduled snooze, manual stop, expiry, notifications and shortlist reject passed")

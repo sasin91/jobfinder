@@ -7,8 +7,11 @@ the task settings or gaming standby. When a game blocks the scan, it shows why
 the scan is waiting. The widget polls locally every two seconds during a scan
 or while the card is open, and every ten seconds while idle.
 
-Use the card to pause, resume or stop the active scan, snooze scheduled scans,
-or open the desktop Task Manager. The card also shows the live desktop task
+Use the card to start a manual scan, pause, resume or stop the active scan,
+snooze scheduled scans, view and mark notifications read, or open the desktop
+Task Manager. Unread notifications also appear as a count beside the bar icon;
+clicking a notification opens its page in the desktop app and marks it read. The
+card also shows the live desktop task
 tree for this database, including subtasks, elapsed time and pause or stop
 state. The list refreshes every two seconds while the card is open. An
 in-flight step can finish before the scan pauses. The Task Manager shortcut uses
@@ -16,8 +19,11 @@ the desktop port saved at installation
 or the default port. Set the widget's `port` option for a custom desktop port.
 
 The card shows the same top three shortlisted matches as the desktop dashboard,
-with company and score. Click a job with a saved web link to open the posting.
-The shortlist is read locally and is available while the desktop is closed.
+with company and score. Click **Open shortlist** to jump straight to the
+shortlist in the desktop app, click a job to open that match in JobFinder, use
+its web-link button to open the posting in the browser, or reject a match
+directly (with inline Undo). The shortlist is read locally and is available while
+the desktop is closed.
 
 On a running Omarchy session, JobFinder offers to install the widget on startup.
 In the terminal dashboard, press `i` and confirm with `y`. On the desktop, accept

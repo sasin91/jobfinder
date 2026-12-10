@@ -90,6 +90,25 @@ pub async fn mark_read(db: &SqlitePool, up_to_id: i64, now: i64) -> sqlx::Result
     Ok(())
 }
 
+/// Marks a single notification as read at now, when it has not been read yet.
+pub async fn mark_one_read(db: &SqlitePool, id: i64, now: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE notifications SET read_at = ?2 WHERE read_at IS NULL AND id = ?1")
+        .bind(id)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Marks every currently unread notification as read at now.
+pub async fn mark_all_read(db: &SqlitePool, now: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE notifications SET read_at = ?1 WHERE read_at IS NULL")
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Deletes notifications older than KEEP_DAYS; how many.
 pub async fn forget_old(db: &SqlitePool, now: i64) -> sqlx::Result<u64> {
     let before = now - KEEP_DAYS * DAY_SECONDS;
@@ -125,6 +144,15 @@ mod tests {
         mark_read(&db, first, 300).await.unwrap();
         assert_eq!(unread(&db).await.unwrap(), 1);
         assert!(newest(&db).await.unwrap()[1].read);
+
+        let third = add(&db, &notice("Third"), 250).await.unwrap();
+        assert_eq!(unread(&db).await.unwrap(), 2);
+        mark_one_read(&db, third, 310).await.unwrap();
+        assert_eq!(unread(&db).await.unwrap(), 1);
+        assert!(newest(&db).await.unwrap()[0].read);
+
+        mark_all_read(&db, 320).await.unwrap();
+        assert_eq!(unread(&db).await.unwrap(), 0);
     }
 
     #[tokio::test]

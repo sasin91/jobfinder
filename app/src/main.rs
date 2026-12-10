@@ -67,10 +67,15 @@ const USAGE: &str = "usage: jobfinder [--database <file>]
        jobfinder scan-status [--database <file>]
        jobfinder scan-pause | scan-resume | scan-stop [--database <file>]
        jobfinder task-manager [--database <file>] [--port <port>]
+       jobfinder open <link> [--database <file>] [--port <port>]
        jobfinder browser-service install [--database <file>]
        jobfinder live-tasks [--port <port>] [--database <file>]
        jobfinder widget-shortlist [--database <file>]
+       jobfinder widget-match-reject --id <id> [--undo] [--database <file>]
+       jobfinder widget-notifications [--database <file>]
+       jobfinder widget-notifications-read [--id <id> | --up-to <id>] [--database <file>]
        jobfinder scan-snooze [--database <file>]
+       jobfinder mail status | draft <match-id> [--dry-run] | inbox [replies|alerts|<query>] | sync-replies | digest [--dry-run] [--database <file>]
        jobfinder read-pdf   (a PDF on stdin, its text on stdout; the app runs it)
 
 In an interactive terminal, jobfinder opens the TUI. Use --desktop for the desktop app.
@@ -86,14 +91,20 @@ fn main() -> ExitCode {
         }
         Some("scan") => run_scan(&args[1..]),
         Some("tui") => launch::tui(&args[1..]),
-        Some("--desktop") => run_server(&args[1..], false),
-        Some("task-manager") => run_server(&args[1..], true),
+        Some("--desktop") => run_server(&args[1..], instance::FrontTarget::Window),
+        Some("task-manager") => run_server(&args[1..], instance::FrontTarget::TaskManager),
+        Some("open") => open_page(&args[1..]),
         Some("live-tasks") => live_tasks(&args[1..]),
         Some("browser-service") => browser_service::run(&args[1..]),
         Some("cleanup") => run_cleanup(&args[1..]),
         Some("scan-status" | "scan-snooze" | "scan-pause" | "scan-resume" | "scan-stop" | "widget-shortlist") => {
             scan_control(&args[0], &args[1..])
         }
+        Some("widget-notifications" | "widget-notifications-read") => {
+            widget_notifications(&args[0], &args[1..])
+        }
+        Some("widget-match-reject") => widget_match_reject(&args[1..]),
+        Some("mail") => run_mail(&args[1..]),
         #[cfg(windows)]
         Some(jobfinder::app_update::FINISH_UPDATE) => match jobfinder::app_update::finish_windows_update() {
             Ok(()) => ExitCode::SUCCESS,
@@ -102,7 +113,7 @@ fn main() -> ExitCode {
         Some(jobfinder::pdf_text::child::SUBCOMMAND) => jobfinder::pdf_text::child::run(),
         None | Some("--database") if launch::terminal_launch()
             && (args.is_empty() || args.len() == 2) => launch::tui(&args),
-        _ => run_server(&args, false),
+        _ => run_server(&args, instance::FrontTarget::Window),
     }
 }
 
@@ -250,6 +261,174 @@ fn hide_own_console() {
 #[cfg(not(windows))]
 fn hide_own_console() {}
 
+/// CLI entry point for email workflows (`jobfinder mail ...`).
+fn run_mail(args: &[String]) -> ExitCode {
+    use jobfinder::mail::service::{self, InboxPreset};
+
+    const MAIL_USAGE: &str = "usage: jobfinder mail status [--database <file>]
+       jobfinder mail draft <match-id> [--dry-run] [--database <file>]
+       jobfinder mail inbox [replies|alerts|<query>] [--database <file>]
+       jobfinder mail sync-replies [--database <file>]
+       jobfinder mail digest [--dry-run] [--database <file>]";
+
+    let mut database: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("{MAIL_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "-h" | "--help" | "help" => {
+                println!("{MAIL_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(sub) = positional.first().cloned() else {
+        println!("{MAIL_USAGE}");
+        return ExitCode::SUCCESS;
+    };
+    let db_path = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(rt) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+
+    let result: Result<(), String> = rt.block_on(async move {
+        let pool = db::open(&db_path).await.map_err(|e| e.to_string())?;
+        let taxonomy = Arc::new(Taxonomy::load());
+        let vault = KeyVault::of_database(&db_path);
+        let context = Context::new(pool, taxonomy, vault);
+
+        match sub.as_str() {
+            "status" => {
+                let ov = service::overview(&context).await.map_err(|e| e.message)?;
+                println!("Configured driver: {} (resolved: {})", ov.config.driver, ov.resolved_driver);
+                println!("Status: {}", ov.status.summary);
+                let caps = ov.status.capabilities.summary_labels().join(", ");
+                println!("Capabilities: {}", if caps.is_empty() { "none" } else { &caps });
+                if !ov.status.accounts.is_empty() {
+                    println!("Accounts:");
+                    for acc in &ov.status.accounts {
+                        let def = if acc.is_default { " (default)" } else { "" };
+                        println!("  - {} [{}]{def}", acc.display_label(), acc.id);
+                    }
+                }
+                println!(
+                    "Digests: {} (min score: {}%, to: {})",
+                    if ov.config.digest_enabled { "enabled" } else { "disabled" },
+                    ov.config.digest_min_score,
+                    if ov.config.digest_to.trim().is_empty() {
+                        "account default"
+                    } else {
+                        ov.config.digest_to.trim()
+                    }
+                );
+                Ok(())
+            }
+            "draft" => {
+                let Some(raw_id) = positional.get(1) else {
+                    return Err(MAIL_USAGE.to_string());
+                };
+                let match_id = raw_id
+                    .parse::<i64>()
+                    .map_err(|_| format!("Invalid match id: {raw_id}"))?;
+                let outcome = service::create_application_draft_for_match(&context, match_id, dry_run)
+                    .await
+                    .map_err(|e| e.message)?;
+                println!("{}", outcome.summary);
+                if let Some(id) = outcome.draft_id {
+                    println!("Draft ID: {id}");
+                }
+                Ok(())
+            }
+            "inbox" => {
+                let preset = match positional.get(1).map(String::as_str) {
+                    None | Some("replies") => InboxPreset::CompanyReplies,
+                    Some("alerts") => InboxPreset::JobAlerts,
+                    Some(_) => InboxPreset::Custom(positional[1..].join(" ")),
+                };
+                let found = service::search_inbox(&context, preset).await.map_err(|e| e.message)?;
+                println!("{} ({})", found.heading, found.driver);
+                println!("{}", found.note);
+                for msg in &found.messages {
+                    let unread = if msg.read { " " } else { "*" };
+                    let tag = msg
+                        .matched_tag
+                        .as_deref()
+                        .map(|t| format!("[{t}] "))
+                        .unwrap_or_default();
+                    let date = msg.date.split('T').next().unwrap_or(&msg.date);
+                    println!("{unread} {} | {date} | {tag}{} — {}", msg.id, msg.from, msg.subject);
+                }
+                if found.messages.is_empty() {
+                    println!("No matching messages.");
+                }
+                Ok(())
+            }
+            "sync-replies" => {
+                let report = jobfinder::mail::replies::sync_replies(&context)
+                    .await
+                    .map_err(|e| e.message)?;
+                println!("{}", report.summary());
+                for u in &report.updates {
+                    println!(
+                        "  #{} {} ({}): {} -> {} (from: {} — {})",
+                        u.match_id, u.job_title, u.company, u.previous_status, u.new_status_label, u.sender, u.subject
+                    );
+                }
+                if !report.updates.is_empty() {
+                    println!("Reported in JobFinder notifications.");
+                }
+                Ok(())
+            }
+            "digest" => {
+                let res = service::send_manual_digest(&context, dry_run)
+                    .await
+                    .map_err(|e| e.message)?;
+                println!("{}", res.outcome.summary);
+                println!("To: {}", res.recipient);
+                println!("Subject: {}", res.subject);
+                println!("\n{}", res.body);
+                Ok(())
+            }
+            _ => Err(MAIL_USAGE.to_string()),
+        }
+    });
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The desktop's read-only task list for the widget. No desktop on this database yields null.
 fn live_tasks(args: &[String]) -> ExitCode {
     let (port, args) = match args {
@@ -284,6 +463,239 @@ fn live_tasks(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Opens the desktop window (or brings the running one to the front) on a JobFinder link.
+fn open_page(args: &[String]) -> ExitCode {
+    let Some((raw_link, rest)) = args.split_first() else {
+        jobfinder::log_line!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let link: String = raw_link
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect();
+    if link.is_empty() {
+        jobfinder::log_line!("{USAGE}");
+        return ExitCode::FAILURE;
+    }
+    run_server(rest, instance::FrontTarget::Page(link))
+}
+
+/// Lightweight widget notifications read/acknowledge commands: never initialize model services.
+fn widget_notifications(command: &str, args: &[String]) -> ExitCode {
+    use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+
+    let mark_read = command == "widget-notifications-read";
+    let mut database: Option<PathBuf> = None;
+    let mut one_id: Option<i64> = None;
+    let mut up_to_id: Option<i64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    jobfinder::log_line!("{USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--id" if mark_read => {
+                let Some(Ok(id)) = args.get(i + 1).map(|value| value.parse::<i64>()) else {
+                    eprintln!("--id needs a number");
+                    return ExitCode::FAILURE;
+                };
+                one_id = Some(id);
+                i += 2;
+            }
+            "--up-to" if mark_read => {
+                let Some(Ok(id)) = args.get(i + 1).map(|value| value.parse::<i64>()) else {
+                    eprintln!("--up-to needs a number");
+                    return ExitCode::FAILURE;
+                };
+                up_to_id = Some(id);
+                i += 2;
+            }
+            _ => {
+                jobfinder::log_line!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let path = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                jobfinder::log_line!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(rt) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async {
+        let options = SqliteConnectOptions::new().filename(&path).read_only(!mark_read);
+        let db = SqlitePool::connect_with(options).await?;
+        let has_table: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications')",
+        )
+        .fetch_one(&db)
+        .await?;
+        if !has_table {
+            println!("{}", serde_json::json!({ "unread": 0, "items": [] }));
+            return Ok(());
+        }
+        if mark_read {
+            let now = chrono::Utc::now().timestamp();
+            if let Some(id) = one_id {
+                notification_model::mark_one_read(&db, id, now).await?;
+            } else if let Some(id) = up_to_id {
+                notification_model::mark_read(&db, id, now).await?;
+            } else {
+                notification_model::mark_all_read(&db, now).await?;
+            }
+        }
+        let unread = notification_model::unread(&db).await?;
+        let mut newest = notification_model::newest(&db).await?;
+        newest.truncate(15);
+        let clean = |value: &str, max: usize| {
+            value
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(max)
+                .collect::<String>()
+        };
+        let items: Vec<_> = newest
+            .into_iter()
+            .map(|item| {
+                serde_json::json!({
+                    "id": item.id,
+                    "kind": item.kind.map(jobfinder::notifications::Kind::as_str).unwrap_or(""),
+                    "title": clean(&item.title, 160),
+                    "text": clean(&item.text, 280),
+                    "link": clean(&item.link, 120),
+                    "created_at": item.created_at,
+                    "read": item.read,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::json!({ "unread": unread, "items": items }));
+        Ok(())
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Notifications unavailable: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn print_widget_shortlist(db: &sqlx::SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
+    let clean = |value: &str| value.chars().filter(|ch| !ch.is_control()).take(160).collect::<String>();
+    let best = jobfinder::dashboard::widget_shortlist(db).await?;
+    let shortlist: Vec<_> = best
+        .into_iter()
+        .map(|job| {
+            let url = job
+                .job_url
+                .as_deref()
+                .and_then(|url| url::Url::parse(url).ok())
+                .filter(|url| {
+                    matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none()
+                });
+            serde_json::json!({
+                "id": job.id,
+                "title": clean(&job.job_title),
+                "company": clean(&job.company),
+                "score": jobfinder::matches::match_score::percent(job.score),
+                "url": url.map(|url| url.to_string()),
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string(&shortlist)?);
+    Ok(())
+}
+
+/// Lightweight widget reject/undo command for shortlisted matches: never initializes model services.
+fn widget_match_reject(args: &[String]) -> ExitCode {
+    use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+
+    let mut database: Option<PathBuf> = None;
+    let mut match_id: Option<i64> = None;
+    let mut undo = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    jobfinder::log_line!("{USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--id" => {
+                let Some(Ok(id)) = args.get(i + 1).map(|value| value.parse::<i64>()) else {
+                    eprintln!("--id needs a number");
+                    return ExitCode::FAILURE;
+                };
+                match_id = Some(id);
+                i += 2;
+            }
+            "--undo" => {
+                undo = true;
+                i += 1;
+            }
+            _ => {
+                jobfinder::log_line!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(id) = match_id else {
+        jobfinder::log_line!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let path = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                jobfinder::log_line!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(rt) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let result: Result<(), Box<dyn std::error::Error>> = rt.block_on(async {
+        let options = SqliteConnectOptions::new().filename(&path).read_only(false);
+        let db = SqlitePool::connect_with(options).await?;
+        let done = if undo {
+            jobfinder::matches::match_model::bring_back(&db, id).await?
+        } else {
+            let now = chrono::Utc::now().timestamp();
+            jobfinder::matches::match_model::reject(&db, id, &[], now).await?
+        };
+        if done {
+            jobfinder::job_scan::job_scan_model::follow_match(&db, id, undo).await?;
+        }
+        print_widget_shortlist(&db).await
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Match update failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Lightweight widget commands: use the existing database and never initialize model services.
 fn scan_control(command: &str, args: &[String]) -> ExitCode {
     use jobfinder::job_scan::scan_status;
@@ -297,19 +709,7 @@ fn scan_control(command: &str, args: &[String]) -> ExitCode {
         let options = SqliteConnectOptions::new().filename(&path).read_only(!update);
         let db = SqlitePool::connect_with(options).await?;
         if command == "widget-shortlist" {
-            let clean = |value: &str| value.chars().filter(|ch| !ch.is_control()).take(160).collect::<String>();
-            let best = jobfinder::dashboard::widget_shortlist(&db).await?;
-            let shortlist: Vec<_> = best.into_iter().map(|job| {
-                let url = job.job_url.as_deref().and_then(|url| url::Url::parse(url).ok())
-                    .filter(|url| matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none());
-                serde_json::json!({
-                    "title": clean(&job.job_title),
-                    "company": clean(&job.company),
-                    "score": jobfinder::matches::match_score::percent(job.score),
-                    "url": url.map(|url| url.to_string()),
-                })
-            }).collect();
-            println!("{}", serde_json::to_string(&shortlist)?);
+            print_widget_shortlist(&db).await?;
             return Ok(());
         }
         use jobfinder::job_scan::scan_lock;
@@ -572,7 +972,7 @@ async fn former_user_id_in(database: &std::path::Path) -> Option<i64> {
     id
 }
 
-fn run_server(args: &[String], task_manager: bool) -> ExitCode {
+fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
     let mut port = server::DEFAULT_PORT;
     let mut database = None;
     let mut laya_folder = None;
@@ -632,7 +1032,7 @@ fn run_server(args: &[String], task_manager: bool) -> ExitCode {
     match runtime.block_on(instance::running_on(port, &db::shown_path(&database))) {
         Running::None => {}
         Running::Same => {
-            if runtime.block_on(instance::bring_to_front(port, task_manager)) {
+            if runtime.block_on(instance::bring_to_front_target(port, &open_target)) {
                 jobfinder::say!("JobFinder is already running; its window is brought to the front.");
                 return ExitCode::SUCCESS;
             }
@@ -655,8 +1055,9 @@ fn run_server(args: &[String], task_manager: bool) -> ExitCode {
     };
     launch::offer_widget(&database, port);
     let handle = runtime.handle().clone();
-    let startup =
-        runtime.spawn_blocking(move || start_services(handle, port, &database, laya_folder, llama_folder, remember, task_manager));
+    let startup = runtime.spawn_blocking(move || {
+        start_services(handle, port, &database, laya_folder, llama_folder, remember, open_target)
+    });
     let (staged, update) = std::sync::mpsc::channel();
     let shown = desktop::run(startup, staged);
     runtime.shutdown_timeout(SHUTDOWN_WAIT);
@@ -695,7 +1096,7 @@ fn start_services(
     laya_folder: Option<PathBuf>,
     llama_folder: Option<PathBuf>,
     remember: bool,
-    task_manager: bool,
+    open_target: instance::FrontTarget,
 ) -> Result<desktop::Launch, String> {
     let mut context = app_context(&runtime, database, laya_folder, llama_folder)?;
     let data_folder = database.parent().unwrap_or(Path::new("."));
@@ -737,7 +1138,7 @@ fn start_services(
         context,
         runtime,
         show_setup,
-        task_manager,
+        open_target,
         front,
     })
 }

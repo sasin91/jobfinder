@@ -398,10 +398,16 @@ async fn a_second_start_brings_the_window_to_the_front_or_is_told_there_is_none(
     state.front = Some(window);
     let app = server::router(Arc::new(state));
     assert_eq!(send_to(&app, front()).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(asked.try_recv(), Ok(false));
+    assert_eq!(asked.try_recv(), Ok(jobfinder::instance::FrontTarget::Window));
     let task_manager = post_json("/instance/front?task_manager=true", "");
     assert_eq!(send_to(&app, task_manager).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(asked.try_recv(), Ok(true));
+    assert_eq!(asked.try_recv(), Ok(jobfinder::instance::FrontTarget::TaskManager));
+    let link = post_json("/instance/front?link=match/42", "");
+    assert_eq!(send_to(&app, link).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        asked.try_recv(),
+        Ok(jobfinder::instance::FrontTarget::Page("match/42".to_string()))
+    );
 }
 
 #[tokio::test]

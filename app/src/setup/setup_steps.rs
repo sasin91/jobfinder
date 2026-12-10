@@ -9,6 +9,7 @@ use crate::account::account_model::{self, RESUME};
 use crate::account::model_advice::ModelAdvice;
 use crate::context::Context;
 use crate::job_scan::{job_scan_model, scan_service, search_service};
+use crate::laya::laya_client;
 use crate::llm::Effort;
 use crate::matches::free_reader::YearMonth;
 use crate::matches::llm_key::{self, KeyedLlm};
@@ -20,7 +21,7 @@ use crate::scan_schedule::INTERVALS;
 use crate::service_error::{ErrorKind, ServiceError};
 use serde_json::json;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
     #[default]
     Storage,
@@ -259,6 +260,30 @@ pub struct ScheduleStep {
     pub task_run: String,
 }
 
+/// The optional Laya step: whether Laya's exported ONNX model is in place, where JobFinder
+/// looks for it, and the one-time export instructions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayaStep {
+    pub ready: bool,
+    pub folder: String,
+    pub files: &'static [&'static str],
+    pub steps: &'static [&'static str],
+    pub export_commands: String,
+}
+
+pub const LAYA_FILES: [&str; 4] = [
+    "rl_agent_config.json (from the checkpoint folder)",
+    "tokenizer/ (from the checkpoint folder)",
+    "laya.onnx (from export.py)",
+    "laya.onnx.data (~1.7 GB, kept beside laya.onnx)",
+];
+
+pub const LAYA_STEPS: [&str; 3] = [
+    "Export the pinned English checkpoint (convaiinnovations/laya) to ONNX once with Python using laya-server/export/export.py (see laya-server/README.md). Upstream distributes PyTorch weights rather than ONNX, so JobFinder doesn't download it automatically.",
+    "Copy rl_agent_config.json, tokenizer/, laya.onnx and laya.onnx.data (~1.7 GB) into the folder above (or start JobFinder with --laya <folder>).",
+    "Restart JobFinder. Laya loads on the first match and unloads again after sitting idle.",
+];
+
 /// Whether this database's first-run setup has not been explicitly completed.
 pub async fn is_first_run(context: &Context) -> sqlx::Result<bool> {
     Ok(!super::progress::read(context.db()).await?.completed)
@@ -328,6 +353,57 @@ pub fn database(context: &Context) -> DatabaseStep {
         made_now: context.database.made_now,
         system,
         storage,
+    }
+}
+
+pub fn laya(context: &Context) -> LayaStep {
+    let folder = match &context.laya {
+        Some(laya) => laya.folder().display().to_string(),
+        None => std::path::Path::new(&context.database.path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."))
+            .join(laya_client::FOLDER)
+            .display()
+            .to_string(),
+    };
+    let export_commands = laya_export_commands(&folder);
+    LayaStep {
+        ready: context.laya.is_some(),
+        folder,
+        files: &LAYA_FILES,
+        steps: &LAYA_STEPS,
+        export_commands,
+    }
+}
+
+/// One-time shell commands to export Laya's pinned English checkpoint to ONNX and copy the
+/// resulting files into `folder`.
+pub fn laya_export_commands(folder: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "cd laya-server\\export\n\
+py -3 -m venv .venv\n\
+.venv\\Scripts\\python -m pip install torch --index-url https://download.pytorch.org/whl/cpu\n\
+.venv\\Scripts\\python -m pip install \"laya[serve,onnx]==0.4.0\" onnxscript\n\
+.venv\\Scripts\\python -c \"from huggingface_hub import snapshot_download; snapshot_download('convaiinnovations/laya', revision='7b928d828b7b0e022f929d9bd2e44165aa270148', local_dir='english-7b928d82', allow_patterns=['config.json', 'model.safetensors', 'rl_agent_config.json', 'encoder/*', 'tokenizer/*'])\"\n\
+$env:PYTHONUTF8 = 1\n\
+.venv\\Scripts\\python export.py english-7b928d82 out\\laya.onnx\n\
+New-Item -ItemType Directory -Force -Path \"{folder}\" | Out-Null\n\
+Copy-Item english-7b928d82\\rl_agent_config.json, out\\laya.onnx, out\\laya.onnx.data \"{folder}\"\n\
+Copy-Item -Recurse -Force english-7b928d82\\tokenizer \"{folder}\\tokenizer\""
+        )
+    } else {
+        format!(
+            "cd laya-server/export\n\
+python3 -m venv .venv\n\
+.venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu\n\
+.venv/bin/python -m pip install \"laya[serve,onnx]==0.4.0\" onnxscript\n\
+.venv/bin/python -c \"from huggingface_hub import snapshot_download; snapshot_download('convaiinnovations/laya', revision='7b928d828b7b0e022f929d9bd2e44165aa270148', local_dir='english-7b928d82', allow_patterns=['config.json', 'model.safetensors', 'rl_agent_config.json', 'encoder/*', 'tokenizer/*'])\"\n\
+.venv/bin/python export.py english-7b928d82 out/laya.onnx\n\
+mkdir -p \"{folder}\"\n\
+cp -r english-7b928d82/rl_agent_config.json english-7b928d82/tokenizer out/laya.onnx out/laya.onnx.data \"{folder}/\""
+        )
     }
 }
 
@@ -500,4 +576,18 @@ pub async fn learn_writing_style(model: &KeyedLlm, samples: Vec<String>) -> Resu
         .filter(|style| !style.is_empty() && style.chars().count() <= 8000)
         .map(str::to_owned)
         .ok_or_else(|| "The model did not return a usable style profile. Try again.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn laya_export_commands_reference_the_target_folder_and_checkpoint() {
+        let commands = laya_export_commands("/home/user/.local/share/JobFinder/laya");
+        assert!(commands.contains("convaiinnovations/laya"));
+        assert!(commands.contains("7b928d828b7b0e022f929d9bd2e44165aa270148"));
+        assert!(commands.contains("export.py"));
+        assert!(commands.contains("/home/user/.local/share/JobFinder/laya"));
+    }
 }

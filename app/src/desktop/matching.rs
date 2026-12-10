@@ -1231,10 +1231,11 @@ fn applying(state: &mut State, id: i64, view: u64, msg: ApplyMsg, runner: &Runne
         return save_pdf(state, id, kind, text, None, runner);
     }
     let application = edited(APPLICATION);
+    let resume = edited(RESUME);
     let Some(sections) = shown.applying.as_mut() else {
         return Task::none();
     };
-    let (task, said) = sections.update(msg, runner, application);
+    let (task, said) = sections.update(msg, runner, application, resume);
     if said.is_some() {
         state.said = said;
     }

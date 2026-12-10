@@ -1,4 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Status {
+    Installed(PathBuf),
+    Available,
+    Unavailable,
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -46,6 +53,19 @@ mod linux {
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
         } else {
             Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
+    pub(super) fn status() -> super::Status {
+        if let Some(path) = destination()
+            && path.symlink_metadata().is_ok()
+        {
+            return super::Status::Installed(path);
+        }
+        if available() {
+            super::Status::Available
+        } else {
+            super::Status::Unavailable
         }
     }
 
@@ -120,6 +140,13 @@ mod linux {
         fs::remove_dir_all(target)
             .map_err(|e| format!("Could not remove the incomplete widget at {}: {e}", target.display()))
     }
+}
+
+pub(super) fn status() -> Status {
+    #[cfg(target_os = "linux")]
+    return linux::status();
+    #[cfg(not(target_os = "linux"))]
+    Status::Unavailable
 }
 
 pub(super) fn available() -> bool {
