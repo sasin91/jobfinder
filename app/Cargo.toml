@@ -50,6 +50,11 @@ zeroize = "1"
 # The language models' APIs over HTTPS (rustls, with Windows' own certificate store), through
 # the system's proxy when one is set; job post pages (Page_reader), compressed as servers send them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "system-proxy", "gzip", "brotli", "deflate"] }
+# Read application confirmations over IMAP/TLS using the same system trust as HTTPS.
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = "0.7"
+mail-parser = { version = "0.11", features = ["full_encoding"] }
 # Job posts fetched from a pasted link (Page_reader): the page's HTML as a tree, its entities
 # and the encodings older sites still send.
 scraper = "0.29"

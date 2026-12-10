@@ -170,6 +170,23 @@ Chrome (extensions page, Developer mode, "Load unpacked"); Settings, Jobnet exte
 folder and the steps. After an update, press
 Reload on the extension. Its manifest `key` fixes its ID, the one `src/extension.rs` lets in.
 
+## Import applications from your Inbox
+
+Open **Settings → Application inbox** and connect your mailbox using IMAP over TLS. For
+Gmail, use `imap.gmail.com`, port `993`, your full email address, and a Google app
+password. Google app passwords require 2-Step Verification and may be unavailable on
+some accounts.
+
+Manual and scheduled scans check the Inbox for Danish confirmations such as “Din
+ansøgning er blevet sendt til …”. JobFinder keeps the employer, job title and recognised job ad
+link when present, and uses the confirmation date as the application date. Find the results
+under **Applied, not on Jobnet yet** in JobFinder and in the extension on Jobnet's **Opret
+joblog** form. Review the filled fields, complete any missing details, and press **Gem**.
+
+The connection is read-only. JobFinder stores the app password in its encrypted local
+vault and does the import locally. Use **Disconnect Inbox** to stop checking mail and
+remove the saved password.
+
 ## Database
 
 The app keeps its data in one SQLite file, `%APPDATA%\JobFinder\jobfinder.sqlite` on Windows.

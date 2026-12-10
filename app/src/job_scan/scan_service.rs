@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::inbox;
 use super::job_scan_model::{
     self as model, DISMISSED, FAILED, FoundAbout, MATCHED, MATCHING, NOT_A_JOB, NewPost, RecentPost, RunEnd,
 };
@@ -156,6 +157,8 @@ pub struct ScanReport {
     pub posts_new: i64,
     /// New posts matched and saved.
     pub matched: usize,
+    /// Application confirmations imported by the Inbox check, when configured.
+    pub inbox: Option<inbox::Report>,
     /// Why a search's scan or a post's match failed, in words to show.
     pub problems: Vec<String>,
     /// Why the scan stopped before it was done (the user stayed busy), in words to show.
@@ -186,6 +189,10 @@ impl ScanReport {
         if let Some(why) = self.stopped.as_ref().filter(|_| self.scanned > 0) {
             said.push(' ');
             said.push_str(why);
+        }
+        if let Some(inbox) = &self.inbox {
+            said.push(' ');
+            said.push_str(&inbox.summary());
         }
         if let Some(checked) = self.still_open.as_ref().filter(|checked| checked.did_anything()) {
             said.push(' ');
@@ -234,6 +241,7 @@ pub async fn scan_problem(context: &Context) -> Result<Option<String>, ServiceEr
 pub struct ScanStatus {
     /// Searches switched on.
     pub active_searches: i64,
+    pub inbox_connected: bool,
     /// Why nothing can be scanned now (scan_problem), or the first search's pause.
     pub problem: Option<String>,
     pub running: bool,
@@ -273,6 +281,7 @@ pub async fn status(context: &Context) -> Result<ScanStatus, ServiceError> {
     });
     Ok(ScanStatus {
         active_searches: model::active_count(db).await?,
+        inbox_connected: inbox::configured(db).await?,
         problem,
         running,
         last_scan,
@@ -416,9 +425,45 @@ async fn scan_then_check_open(context: &Arc<Context>, started: Started) -> Resul
     }
     running_work::until_resumed().await;
     if running_work::stop_asked() {
-        return Ok(ScanReport { stopped: Some(STOPPED_SCAN.into()), ..Default::default() });
+        return Ok(ScanReport {
+            stopped: Some(STOPPED_SCAN.into()),
+            ..Default::default()
+        });
     }
-    let mut report = Box::pin(scan_searches(context, started)).await?;
+    let inbox_connected = started != Started::Setup && inbox::configured(context.db()).await?;
+    let mut report = match Box::pin(scan_searches(context, started)).await {
+        Ok(report) => report,
+        Err(e) if inbox_connected && e.kind == ErrorKind::NeedKey => ScanReport {
+            problems: if model::active_count(context.db()).await? > 0 {
+                vec![e.message]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        },
+        Err(e) => return Err(e),
+    };
+    if inbox_connected && report.stopped.is_none() {
+        running_work::until_resumed().await;
+        super::scan_status::phase("checking_inbox").await;
+        let mut imported = inbox::Report::default();
+        let read = tokio::select! {
+            result = Box::pin(inbox::scan(context, &mut imported)) => result,
+            () = running_work::until_stop_asked() => {
+                report.stopped = Some(STOPPED_SCAN.to_string());
+                return Ok(report);
+            }
+        };
+        match read {
+            Ok(()) => report.inbox = Some(imported),
+            Err(why) => {
+                report.problems.push(why);
+                if imported.imported > 0 {
+                    report.inbox = Some(imported);
+                }
+            }
+        }
+    }
     if report.stopped.is_none() && started != Started::Setup {
         super::scan_status::phase("checking_open").await;
         match Box::pin(still_open::check(context, still_open::PAUSE_BETWEEN_READS)).await {
@@ -1646,11 +1691,14 @@ async fn write_document(
 /// Starts a scan in the background (scan()), for Scan now; Ok is what to say. A scan that can't
 /// run (no model picked, no profile) or one running already is said now rather than later.
 pub async fn scan_now(context: Arc<Context>) -> Result<&'static str, ServiceError> {
-    if let Some(problem) = scan_problem(&context).await? {
+    if !inbox::configured(context.db()).await?
+        && let Some(problem) = scan_problem(&context).await?
+    {
         return Err(ServiceError::need_key(problem));
     }
-    if let Some(running) = running_scan(&context).await? {
-        return Err(ServiceError::new(ErrorKind::TooMany, running_text(Some(&running))));
+    if is_running(&context)? {
+        let running = running_scan(&context).await?;
+        return Err(ServiceError::new(ErrorKind::TooMany, running_text(running.as_ref())));
     }
     context.running.clone().spawn(async move {
         match scan(context, Started::ByHand).await {

@@ -46,11 +46,15 @@ pub fn tag_name(tag: &str) -> &str {
         "good" => "Good match",
         "medium" => "Medium match",
         "poor" => "Weak match",
+        super::match_model::INBOX_APPLICATION => "Inbox application",
         other => other,
     }
 }
 
 /// "81% good".
 pub fn short_label(score: f64, tag: &str) -> String {
+    if tag == super::match_model::INBOX_APPLICATION {
+        return tag_name(tag).to_string();
+    }
     format!("{}% {tag}", percent(score))
 }

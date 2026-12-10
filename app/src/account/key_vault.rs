@@ -27,6 +27,8 @@ pub enum Secret<'a> {
     LlmKey(&'a str),
     /// The one key the app kept before it kept a key per provider; see key_from_before_providers().
     KeyFromBeforeProviders,
+    /// The app password used to read application confirmations over IMAP.
+    ApplicationInboxPassword,
     /// The hash of the token of the paired device with this id (devices). The token itself is
     /// never kept on this computer.
     DeviceTokenHash(i64),
@@ -38,6 +40,7 @@ impl Secret<'_> {
         match self {
             Secret::LlmKey(provider) => format!("llm_key:{provider}"),
             Secret::KeyFromBeforeProviders => "llm_key_from_before_providers".to_string(),
+            Secret::ApplicationInboxPassword => "application_inbox_password".to_string(),
             Secret::DeviceTokenHash(device_id) => format!("device_token_hash:{device_id}"),
         }
     }

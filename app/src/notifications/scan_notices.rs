@@ -54,7 +54,10 @@ pub fn scan_ended(scanned: &Result<ScanReport, ServiceError>) -> Vec<Notice> {
 /// and nothing went wrong. A scan that found and matched nothing because each search or post
 /// failed is a failed one (all_failed).
 fn finished(report: &ScanReport) -> Option<Notice> {
-    let did_nothing = report.scanned == 0 && report.matched == 0 && report.problems.is_empty();
+    let imported = report.inbox.as_ref().map_or(0, |inbox| inbox.imported);
+    let inbox_more = report.inbox.as_ref().is_some_and(|inbox| inbox.more);
+    let did_nothing =
+        report.scanned == 0 && report.matched == 0 && imported == 0 && !inbox_more && report.problems.is_empty();
     if did_nothing || report.stopped.as_deref() == Some(STOPPED_SCAN) {
         return None;
     }
@@ -67,23 +70,28 @@ fn finished(report: &ScanReport) -> Option<Notice> {
             pops_up: true,
         });
     }
-    let title = match report.posts_new {
-        0 => "Job scan: nothing new".to_string(),
-        1 => "Job scan: 1 new post".to_string(),
-        new => format!("Job scan: {new} new posts"),
+    let title = match (report.posts_new, imported) {
+        (0, 0) => "Job scan: nothing new".to_string(),
+        (0, 1) => "Job scan: 1 application imported".to_string(),
+        (0, count) => format!("Job scan: {count} applications imported"),
+        (1, _) => "Job scan: 1 new post".to_string(),
+        (new, _) => format!("Job scan: {new} new posts"),
     };
     Some(Notice {
         kind: Kind::ScanFinished,
         title,
         text: report.summary(),
-        link: SEARCHES_LINK.to_string(),
-        pops_up: report.posts_new > 0,
+        link: if imported > 0 { MATCHES_LINK } else { SEARCHES_LINK }.to_string(),
+        pops_up: report.posts_new > 0 || imported > 0,
     })
 }
 
 /// Whether something went wrong and nothing came of the scan: no post found, none matched.
 fn all_failed(report: &ScanReport) -> bool {
-    !report.problems.is_empty() && report.posts_found == 0 && report.matched == 0
+    !report.problems.is_empty()
+        && report.posts_found == 0
+        && report.matched == 0
+        && report.inbox.as_ref().is_none_or(|inbox| inbox.imported == 0)
 }
 
 /// "2 saved jobs have closed", when the still-open check after the scan found any.

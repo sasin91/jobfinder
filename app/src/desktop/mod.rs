@@ -18,6 +18,7 @@ mod documents;
 mod drawings;
 mod extension_screen;
 mod history;
+mod inbox_screen;
 mod job_searches;
 mod language_models;
 mod local_model;
@@ -92,6 +93,7 @@ pub enum Screen {
     LanguageModels,
     LocalModel,
     JobSearches,
+    ApplicationInbox,
     TaskManager,
     Settings,
     Writing,
@@ -136,6 +138,7 @@ pub struct Shell {
     said: Option<String>,
     language_models: language_models::State,
     job_searches: job_searches::State,
+    inbox: inbox_screen::State,
     matching: matching::State,
     task_manager: task_manager::State,
     taxonomy: taxonomy_screen::State,
@@ -174,6 +177,7 @@ pub enum Message {
     LanguageModels(language_models::Msg),
     LocalModel(local_model::Msg),
     JobSearches(job_searches::Msg),
+    Inbox(inbox_screen::Msg),
     Matching(matching::Msg),
     TaskManager(task_manager::Msg),
     Taxonomy(taxonomy_screen::Msg),
@@ -238,6 +242,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         said: None,
         language_models: language_models::State::default(),
         job_searches: job_searches::State::default(),
+        inbox: inbox_screen::State::default(),
         matching: matching::State::default(),
         task_manager: task_manager::State::default(),
         taxonomy: taxonomy_screen::State::default(),
@@ -549,6 +554,7 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
                     shell.job_searches.show_list();
                     return Task::done(Message::JobSearches(job_searches::Msg::Load));
                 }
+                Screen::ApplicationInbox => return Task::done(Message::Inbox(inbox_screen::Msg::Load)),
                 // The sidebar's Match is the overview, read again.
                 Screen::Match => {
                     shell.matching.page = matching::Page::Overview;
@@ -636,6 +642,10 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
         Message::JobSearches(msg) => {
             let runner = shell.runner();
             return job_searches::update(&mut shell.job_searches, msg, &runner).map(Message::JobSearches);
+        }
+        Message::Inbox(msg) => {
+            let runner = shell.runner();
+            return inbox_screen::update(&mut shell.inbox, msg, &runner).map(Message::Inbox);
         }
         Message::LocalModel(local_model::Msg::ModelInUse {
             message,
@@ -777,6 +787,7 @@ fn place_for(path: &str) -> Option<Place> {
         "account" => Place::Screen(Screen::LanguageModels),
         "llama_setup" => Place::Screen(Screen::LocalModel),
         "joblog_extension" => Place::Screen(Screen::JoblogExtension),
+        "application_inbox" => Place::Screen(Screen::ApplicationInbox),
         "devices" => Place::Screen(Screen::Devices),
         "job_scan" => Place::JobSearches(job_searches::Page::List),
         "job_scan/create" => Place::JobSearches(job_searches::Page::Form(0)),
@@ -830,6 +841,7 @@ fn view(shell: &Shell) -> Element<'_, Message> {
         Screen::LanguageModels => language_models::view(&shell.language_models).map(Message::LanguageModels),
         Screen::LocalModel => local_model::view(&shell.setup.models).map(Message::LocalModel),
         Screen::JobSearches => job_searches::view(&shell.job_searches).map(Message::JobSearches),
+        Screen::ApplicationInbox => inbox_screen::view(&shell.inbox).map(Message::Inbox),
         Screen::TaskManager => task_manager::view(&shell.task_manager).map(Message::TaskManager),
         Screen::WritingWizard => writing_screen::wizard(&shell.writing).map(Message::Writing),
         Screen::Writing => writing_screen::view(&shell.writing).map(Message::Writing),

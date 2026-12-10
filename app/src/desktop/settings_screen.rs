@@ -11,7 +11,7 @@ use crate::context::Context;
 const CARD_PADDING: f32 = 16.0;
 
 /// The settings pages: label, what it sets, and its screen.
-const PAGES: [(&str, &str, Screen); 8] = [
+const PAGES: [(&str, &str, Screen); 9] = [
     (
         "Writing",
         "Edit document prompts and teach Jobfinder your writing style.",
@@ -36,6 +36,11 @@ const PAGES: [(&str, &str, Screen); 8] = [
         "Job searches",
         "What the job scan searches for, and the posts it found.",
         Screen::JobSearches,
+    ),
+    (
+        "Application inbox",
+        "Import applications from confirmation emails during job scans.",
+        Screen::ApplicationInbox,
     ),
     (
         "Setup wizard",
