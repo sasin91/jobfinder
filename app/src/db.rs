@@ -95,6 +95,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0027_application_inbox",
         include_str!("../migrations/0027_application_inbox.sql"),
     ),
+    (
+        "0028_application_inbox_source",
+        include_str!("../migrations/0028_application_inbox_source.sql"),
+    ),
 ];
 
 /// How long a write waits for another connection's write to finish, in milliseconds.

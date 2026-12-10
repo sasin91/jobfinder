@@ -172,10 +172,14 @@ Reload on the extension. Its manifest `key` fixes its ID, the one `src/extension
 
 ## Import applications from your Inbox
 
-Open **Settings → Application inbox** and connect your mailbox using IMAP over TLS. For
-Gmail, use `imap.gmail.com`, port `993`, your full email address, and a Google app
-password. Google app passwords require 2-Step Verification and may be unavailable on
-some accounts.
+Open **Settings → Application inbox**. If you already use TideMail, choose **Use TideMail**
+to read its local Inbox cache using your configured accounts. Set `messages.search` and
+`messages.read` in TideMail's [agent permissions](https://github.com/allisonhere/tidemail/blob/v1.12.0/docs/cli.md#agent-permissions-and-approval).
+TideMail must sync the messages before JobFinder can import them.
+
+With **Direct IMAP**, connect your mailbox using IMAP over TLS. For Gmail, use
+`imap.gmail.com`, port `993`, your full email address, and a Google app password.
+Google app passwords require 2-Step Verification and may be unavailable on some accounts.
 
 Manual and scheduled scans check the Inbox for Danish confirmations such as “Din
 ansøgning er blevet sendt til …”. JobFinder keeps the employer, job title and recognised job ad
@@ -183,9 +187,9 @@ link when present, and uses the confirmation date as the application date. Find 
 under **Applied, not on Jobnet yet** in JobFinder and in the extension on Jobnet's **Opret
 joblog** form. Review the filled fields, complete any missing details, and press **Gem**.
 
-The connection is read-only. JobFinder stores the app password in its encrypted local
-vault and does the import locally. Use **Disconnect Inbox** to stop checking mail and
-remove the saved password.
+Both sources are read-only and the import runs locally. JobFinder stores a direct IMAP
+app password in its encrypted local vault. Use **Disconnect Inbox** to stop checking mail
+and remove any saved password.
 
 ## Database
 

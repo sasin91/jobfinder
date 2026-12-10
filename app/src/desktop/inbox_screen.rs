@@ -5,14 +5,14 @@ use iced::{Element, Fill, Task};
 
 use super::{GAP, Runner, style, widgets};
 use crate::dashboard::Health;
-use crate::job_scan::inbox::{self, Account};
+use crate::job_scan::inbox::{self, Account, Source};
 
 pub(super) struct State {
     host: String,
     port: String,
     username: String,
     password: String,
-    connected: bool,
+    connected: Option<Source>,
     busy: bool,
     said: Option<Result<&'static str, String>>,
 }
@@ -24,7 +24,7 @@ impl Default for State {
             port: "993".into(),
             username: String::new(),
             password: String::new(),
-            connected: false,
+            connected: None,
             busy: false,
             said: None,
         }
@@ -34,14 +34,15 @@ impl Default for State {
 #[derive(Clone)]
 pub enum Msg {
     Load,
-    Loaded(Result<Option<Account>, String>),
+    Loaded(Result<Option<Source>, String>),
     Host(String),
     Port(String),
     Username(String),
     Password(String),
     Connect,
+    UseTideMail,
     Disconnect,
-    Changed(Result<bool, String>),
+    Changed(Result<Option<Source>, String>),
 }
 
 pub(super) fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -49,20 +50,21 @@ pub(super) fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> 
         Msg::Load if !state.busy => {
             state.busy = true;
             return runner.run(
-                |context| async move { inbox::account(context.db()).await },
-                |result| Msg::Loaded(result.and_then(|account| account.map_err(|e| e.to_string()))),
+                |context| async move { inbox::source(context.db()).await },
+                |result| Msg::Loaded(result.and_then(|source| source.map_err(|e| e.to_string()))),
             );
         }
         Msg::Loaded(result) => {
             state.busy = false;
             match result {
-                Ok(Some(account)) => {
-                    state.host = account.host;
-                    state.port = account.port.to_string();
-                    state.username = account.username;
-                    state.connected = true;
+                Ok(source) => {
+                    if let Some(Source::Imap(account)) = &source {
+                        state.host = account.host.clone();
+                        state.port = account.port.to_string();
+                        state.username = account.username.clone();
+                    }
+                    state.connected = source;
                 }
-                Ok(None) => state.connected = false,
                 Err(why) => state.said = Some(Err(why)),
             }
         }
@@ -85,7 +87,16 @@ pub(super) fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> 
             state.busy = true;
             return runner.run(
                 move |context| async move { inbox::connect(&context, account, password).await },
-                |result| Msg::Changed(result.and_then(|saved| saved.map(|()| true))),
+                |result| Msg::Changed(result.and_then(|saved| saved.map(|account| Some(Source::Imap(account))))),
+            );
+        }
+        Msg::UseTideMail if !state.busy => {
+            state.password.clear();
+            state.said = None;
+            state.busy = true;
+            return runner.run(
+                |context| async move { inbox::connect_tidemail(&context).await },
+                |result| Msg::Changed(result.and_then(|saved| saved.map(|()| Some(Source::TideMail)))),
             );
         }
         Msg::Disconnect if !state.busy => {
@@ -94,18 +105,15 @@ pub(super) fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> 
             state.busy = true;
             return runner.run(
                 |context| async move { inbox::disconnect(&context).await },
-                |result| Msg::Changed(result.and_then(|saved| saved.map(|()| false))),
+                |result| Msg::Changed(result.and_then(|saved| saved.map(|()| None))),
             );
         }
         Msg::Changed(result) => {
             state.busy = false;
             state.said = Some(result.map(|connected| {
+                let message = source_message(connected.as_ref());
                 state.connected = connected;
-                if connected {
-                    "Inbox connected."
-                } else {
-                    "Inbox disconnected."
-                }
+                message
             }));
         }
         _ => {}
@@ -116,15 +124,28 @@ pub(super) fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> 
 pub(super) fn view(state: &State) -> Element<'_, Msg> {
     let can_connect =
         !state.busy && !state.host.trim().is_empty() && !state.username.trim().is_empty() && !state.password.is_empty();
+    let using_tidemail = matches!(state.connected, Some(Source::TideMail));
     let mut page = column![
         text("Application inbox").font(style::title_font()).size(style::TITLE_SIZE),
         text("Job scans look for application confirmations in your Inbox and add them to Applied, not on Jobnet yet.")
             .size(style::BODY_SIZE),
-        text("Use your provider's IMAP app password. For Gmail, use your full email address with imap.gmail.com and port 993.")
-            .style(style::secondary)
-            .size(style::BODY_SIZE),
         widgets::card(
             column![
+                widgets::section_title("TideMail"),
+                text("Use the Inbox already synced by TideMail on this computer.")
+                    .style(style::secondary)
+                    .size(style::BODY_SIZE),
+                button(if using_tidemail { "Using TideMail" } else { "Use TideMail" })
+                    .style(style::primary_button)
+                    .on_press_maybe((!state.busy && !using_tidemail).then_some(Msg::UseTideMail)),
+            ].spacing(8).into(),
+        ),
+        widgets::card(
+            column![
+                widgets::section_title("Direct IMAP"),
+                text("Use your provider's IMAP app password. For Gmail, use your full email address with imap.gmail.com and port 993.")
+                    .style(style::secondary)
+                    .size(style::BODY_SIZE),
                 row![
                     column![
                         text("IMAP server"),
@@ -142,14 +163,9 @@ pub(super) fn view(state: &State) -> Element<'_, Msg> {
                 text_input("", &state.password)
                     .secure(true)
                     .on_input_maybe((!state.busy).then_some(Msg::Password)),
-                row![
-                    button(if state.connected { "Update connection" } else { "Connect Inbox" })
+                    button(if matches!(state.connected, Some(Source::Imap(_))) { "Update connection" } else { "Connect IMAP" })
                         .style(style::primary_button)
                         .on_press_maybe(can_connect.then_some(Msg::Connect)),
-                    button("Disconnect Inbox")
-                        .style(style::row_button)
-                        .on_press_maybe((state.connected && !state.busy).then_some(Msg::Disconnect)),
-                ].spacing(GAP),
             ].spacing(8).into(),
         ),
     ].spacing(GAP);
@@ -160,8 +176,26 @@ pub(super) fn view(state: &State) -> Element<'_, Msg> {
             Ok(text) => widgets::message_bar(Health::Ready, *text),
             Err(text) => widgets::message_bar(Health::Attention, text.as_str()),
         });
-    } else if state.connected {
-        page = page.push(widgets::message_bar(Health::Ready, "Inbox connected."));
+    } else if state.connected.is_some() {
+        page = page.push(widgets::message_bar(
+            Health::Ready,
+            source_message(state.connected.as_ref()),
+        ));
+    }
+    if state.connected.is_some() {
+        page = page.push(
+            button("Disconnect Inbox")
+                .style(style::row_button)
+                .on_press_maybe((!state.busy).then_some(Msg::Disconnect)),
+        );
     }
     page.into()
+}
+
+fn source_message(source: Option<&Source>) -> &'static str {
+    match source {
+        Some(Source::TideMail) => "Using the TideMail Inbox cache.",
+        Some(Source::Imap(_)) => "Inbox connected over IMAP.",
+        None => "Inbox disconnected.",
+    }
 }

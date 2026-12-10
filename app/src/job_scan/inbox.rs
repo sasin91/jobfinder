@@ -1,6 +1,7 @@
-//! Import application receipts from an opt-in IMAP Inbox into the existing Jobnet queue.
+//! Import application receipts from an opt-in Inbox into the existing Jobnet queue.
 
 mod confirmation;
+mod tidemail;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +39,12 @@ pub struct Account {
     pub username: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum Source {
+    Imap(Account),
+    TideMail,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
     pub imported: usize,
@@ -65,10 +72,18 @@ impl Report {
     }
 }
 
-pub(crate) async fn account(db: &SqlitePool) -> sqlx::Result<Option<Account>> {
-    sqlx::query_as("SELECT host, port, username FROM application_inbox WHERE id = 1")
-        .fetch_optional(db)
-        .await
+pub(crate) async fn source(db: &SqlitePool) -> sqlx::Result<Option<Source>> {
+    let row: Option<(String, String, u16, String)> =
+        sqlx::query_as("SELECT source, host, port, username FROM application_inbox WHERE id = 1")
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(|(source, host, port, username)| {
+        if source == "tidemail" {
+            Source::TideMail
+        } else {
+            Source::Imap(Account { host, port, username })
+        }
+    }))
 }
 
 pub(crate) async fn configured(db: &SqlitePool) -> sqlx::Result<bool> {
@@ -79,7 +94,7 @@ pub(crate) async fn configured(db: &SqlitePool) -> sqlx::Result<bool> {
 
 /// Validate the connection before replacing a stored account. The settings and password are
 /// committed together so a scheduled scan can never pair them with a previous account.
-pub(crate) async fn connect(context: &Context, account: Account, password: String) -> Result<(), String> {
+pub(crate) async fn connect(context: &Context, account: Account, password: String) -> Result<Account, String> {
     let password = Zeroizing::new(password);
     let account = Account {
         host: account.host.trim().to_ascii_lowercase(),
@@ -115,20 +130,37 @@ pub(crate) async fn connect(context: &Context, account: Account, password: Strin
     let mut tx = crate::db::write_transaction(context.db())
         .await
         .map_err(database_error)?;
-    let previous: Option<Account> = sqlx::query_as("SELECT host, port, username FROM application_inbox WHERE id = 1")
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database_error)?;
+    let previous: Option<Account> =
+        sqlx::query_as("SELECT host, port, username FROM application_inbox WHERE id = 1 AND source = 'imap'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database_error)?;
     if previous.as_ref() != Some(&account) {
         sqlx::query("REPLACE INTO application_inbox (id, host, port, username) VALUES (1, ?, ?, ?)")
-            .bind(account.host)
+            .bind(&account.host)
             .bind(account.port)
-            .bind(account.username)
+            .bind(&account.username)
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
     }
     context.key_vault.keep(&mut *tx, &SECRET, &password).await?;
+    tx.commit().await.map_err(database_error)?;
+    Ok(account)
+}
+
+pub(crate) async fn connect_tidemail(context: &Context) -> Result<(), String> {
+    timeout(INBOX_TIMEOUT, tidemail::check())
+        .await
+        .map_err(|_| "Checking the TideMail Inbox timed out.")??;
+    let mut tx = crate::db::write_transaction(context.db())
+        .await
+        .map_err(database_error)?;
+    sqlx::query("REPLACE INTO application_inbox (id, host, port, username, source) VALUES (1, '', 0, '', 'tidemail')")
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+    context.key_vault.forget(&mut *tx, &SECRET).await?;
     tx.commit().await.map_err(database_error)
 }
 
@@ -190,7 +222,7 @@ async fn examine_inbox<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Sen
 }
 
 pub(crate) async fn scan(context: &Context, report: &mut Report) -> Result<(), String> {
-    running_work::timeout_unpaused(INBOX_TIMEOUT, read(context, report))
+    Box::pin(running_work::timeout_unpaused(INBOX_TIMEOUT, read(context, report)))
         .await
         .map_err(|_| "Checking the Inbox timed out.".to_string())?
 }
@@ -198,14 +230,19 @@ pub(crate) async fn scan(context: &Context, report: &mut Report) -> Result<(), S
 async fn read(context: &Context, report: &mut Report) -> Result<(), String> {
     let db = context.db();
     let mut snapshot = db.begin().await.map_err(database_error)?;
-    let row: Option<(String, u16, String, u32, u32)> =
-        sqlx::query_as("SELECT host, port, username, uid_validity, last_uid FROM application_inbox WHERE id = 1")
-            .fetch_optional(&mut *snapshot)
-            .await
-            .map_err(database_error)?;
-    let Some((host, port, username, previous_validity, previous_uid)) = row else {
+    let row: Option<(String, String, u16, String, u32, u32)> = sqlx::query_as(
+        "SELECT source, host, port, username, uid_validity, last_uid FROM application_inbox WHERE id = 1",
+    )
+    .fetch_optional(&mut *snapshot)
+    .await
+    .map_err(database_error)?;
+    let Some((source, host, port, username, previous_validity, previous_uid)) = row else {
         return Ok(());
     };
+    if source == "tidemail" {
+        snapshot.commit().await.map_err(database_error)?;
+        return tidemail::scan(db, report).await;
+    }
     let password = context.key_vault.kept(&mut *snapshot, &SECRET).await?;
     snapshot.commit().await.map_err(database_error)?;
     let password = Zeroizing::new(password.ok_or("Reconnect the Inbox in Settings to restore its app password.")?);
@@ -283,7 +320,7 @@ async fn import<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
         let mut tx = crate::db::write_transaction(db).await.map_err(database_error)?;
         let still_connected = sqlx::query(
             "UPDATE application_inbox SET uid_validity = ?, last_uid = ?
-             WHERE id = 1 AND host = ? AND port = ? AND username = ?",
+             WHERE id = 1 AND source = 'imap' AND host = ? AND port = ? AND username = ?",
         )
         .bind(uid_validity)
         .bind(batch.last().copied())

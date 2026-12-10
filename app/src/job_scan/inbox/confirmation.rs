@@ -36,14 +36,35 @@ pub(super) struct Confirmation {
 
 pub(super) fn read(raw: &[u8], received_at: i64) -> Option<Confirmation> {
     let message = MessageParser::default().parse(raw)?;
-    let subject = message.subject().unwrap_or("").trim();
+    let receipt = message_key(message.message_id()).unwrap_or_else(|| format!("mail:{:x}", Sha256::digest(raw)));
+    decoded(
+        message.subject().unwrap_or(""),
+        &message.body_text(0).unwrap_or_default(),
+        message.body_html(0).as_deref(),
+        receipt,
+        message.date().map_or(received_at, |date| date.to_timestamp()),
+    )
+}
+
+pub(super) fn message_key(id: Option<&str>) -> Option<String> {
+    let id = id?.trim().trim_start_matches('<').trim_end_matches('>').trim();
+    (!id.is_empty()).then(|| format!("id:{:x}", Sha256::digest(id.as_bytes())))
+}
+
+pub(super) fn decoded(
+    subject: &str,
+    body: &str,
+    html: Option<&str>,
+    receipt: String,
+    applied_at: i64,
+) -> Option<Confirmation> {
+    let subject = subject.trim();
     // Replies and forwards can quote a receipt without being a new application.
     if subject.split_once(':').is_some_and(|(prefix, _)| {
         ["re", "fw", "fwd", "sv", "vs"].contains(&prefix.trim().to_ascii_lowercase().as_str())
     }) {
         return None;
     }
-    let body = message.body_text(0).unwrap_or_default();
     let lines: Vec<&str> = body.lines().map(str::trim).collect();
     let sent: Vec<_> = std::iter::once(subject)
         .chain(lines.iter().copied())
@@ -52,7 +73,7 @@ pub(super) fn read(raw: &[u8], received_at: i64) -> Option<Confirmation> {
     if sent.is_empty() {
         return None;
     }
-    let (link, link_title) = post_details(&body, message.body_html(0).as_deref());
+    let (link, link_title) = post_details(body, html);
     let company = lines
         .iter()
         .find_map(|line| field(&COMPANY, line))
@@ -78,16 +99,12 @@ pub(super) fn read(raw: &[u8], received_at: i64) -> Option<Confirmation> {
         .or_else(|| lines.iter().find_map(|line| field(&ROLE, line)))
         .or(link_title)
         .unwrap_or_default();
-    let receipt = match message.message_id().filter(|id| !id.is_empty()) {
-        Some(id) => format!("id:{:x}", Sha256::digest(id.as_bytes())),
-        None => format!("mail:{:x}", Sha256::digest(raw)),
-    };
     Some(Confirmation {
         receipt,
         company,
         title,
         link,
-        applied_at: message.date().map_or(received_at, |date| date.to_timestamp()),
+        applied_at,
     })
 }
 
