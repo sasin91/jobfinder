@@ -16,18 +16,33 @@ use crate::matches::joblog::{APPLIED_STATUS, NOT_APPLIED};
 use crate::matches::match_model::{INBOX_APPLICATION, JOBNET_JOBLOG};
 use crate::service_error::ServiceError;
 
-static CONFIRMATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^[ \t]*din ansøgning(?: til stillingen (?:som )?(?P<title>.+?))? er (?:blevet )?sendt til\b[: \t]*(?P<company>[^\r\n]+)").unwrap()
+static CONFIRMATIONS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    [
+        r"(?im)^[ \t]*din ansøgning(?: til stillingen (?:som )?(?P<title>.+?))? er (?:blevet )?sendt til\b[: \t]*(?P<company>[^\r\n]+)",
+        r"(?im)^[ \t]*(?:your )?(?:job )?application(?: for (?:(?:the )?(?:position|role) (?:of |as )?)?(?P<title>.+?))? (?:has been |was )?(?:successfully )?(?:sent|submitted) to\b[: \t]*(?P<company>[^\r\n]+)",
+        r"(?im)^[ \t]*you (?:have )?(?:successfully )?applied(?: for (?:(?:the )?(?:position|role) (?:of |as )?)?(?P<title>.+?) at| to)\b[: \t]*(?P<company>[^\r\n]+)",
+    ]
+    .map(|pattern| Regex::new(pattern).unwrap())
 });
-static INLINE_TITLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\s+(?:vedrørende|til|om) stillingen (?:som )?").unwrap());
-static TITLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?im)^[ \t]*(?:stilling(?:sbetegnelse)?|jobtitel|job)\s*:[ \t]*([^\r\n]+)").unwrap());
+static INLINE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s+(?:(?:vedrørende|til|om) stillingen (?:som )?|(?:for|regarding) (?:the )?(?:role|position) (?:of |as )?)").unwrap()
+});
+static TITLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*(?:stilling(?:sbetegnelse)?|jobtitel|job(?: title)?|position|role)[ \t]*:[ \t]*([^\r\n]+)")
+        .unwrap()
+});
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"\]]+"#).unwrap());
 static ANCHOR: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
 
 const INTEGRATION: &str = "tidemail";
 const PAGE_SIZE: usize = 50;
+const SEARCHES: &[&str] = &[
+    "\"din ansøgning\" \"sendt til\"",
+    "application \"sent to\"",
+    "application \"submitted to\"",
+    "\"applied for\"",
+    "\"applied to\"",
+];
 
 struct Receipt {
     id: String,
@@ -43,7 +58,9 @@ fn confirmation<'a>(subject: &'a str, body: &'a str) -> Option<regex::Captures<'
     }) {
         return None;
     }
-    CONFIRMATION.captures(subject).or_else(|| CONFIRMATION.captures(body))
+    [subject, body]
+        .into_iter()
+        .find_map(|text| CONFIRMATIONS.iter().find_map(|pattern| pattern.captures(text)))
 }
 
 pub(super) fn is_confirmation(subject: &str, body: &str) -> bool {
@@ -85,8 +102,18 @@ impl Receipt {
                     .map(|a| field(&a.text().collect::<Vec<_>>().join(" ")))
                     .find(|label| {
                         !label.is_empty()
-                            && !["se jobbet", "se jobannoncen", "klik her", "læs mere"]
-                                .contains(&label.to_lowercase().as_str())
+                            && ![
+                                "se jobbet",
+                                "se jobannoncen",
+                                "klik her",
+                                "læs mere",
+                                "view job",
+                                "view the job",
+                                "view job posting",
+                                "click here",
+                                "read more",
+                            ]
+                            .contains(&label.to_lowercase().as_str())
                     })
             })
             .unwrap_or_default();
@@ -138,12 +165,26 @@ pub(super) async fn import(
     imported: &mut usize,
 ) -> Result<(), ServiceError> {
     let preview_receipts = preview_receipts(db).await?;
+    for query in SEARCHES {
+        import_search(db, driver, query, own_emails, &preview_receipts, imported).await?;
+    }
+    Ok(())
+}
+
+async fn import_search(
+    db: &SqlitePool,
+    driver: &dyn MailDriver,
+    query: &str,
+    own_emails: &[String],
+    preview_receipts: &HashSet<String>,
+    imported: &mut usize,
+) -> Result<(), ServiceError> {
     let mut offset = 0;
     let mut seen_messages = HashSet::new();
     loop {
         let page = driver
             .search_inbox(&InboxQuery {
-                query: Some("\"din ansøgning\" \"sendt til\"".into()),
+                query: Some(query.into()),
                 mailbox: Some("INBOX".into()),
                 offset,
                 limit: PAGE_SIZE,

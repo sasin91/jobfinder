@@ -101,8 +101,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
-// Accept databases opened by earlier versions of this PR without creating their tables
-// on new installations.
+// The Inbox preview used IMAP as its initial source. Preserve the exact DDL recorded in
+// preview databases so they can open. These snapshots are only checked, never applied.
 const INBOX_PREVIEW_MIGRATIONS: &[(&str, &str)] = &[
     ("0027_application_inbox", include_str!("db/preview_inbox.sql")),
     (
@@ -269,10 +269,8 @@ async fn apply(connection: &mut SqliteConnection, name: &str, sql: &'static str)
     tx.commit().await
 }
 
-/// Fails when a migration schema_migrations lists isn't one of MIGRATIONS with the same text: the
-/// database was made from another version of migrations/ (changed in place while the app is
-/// new), so its tables aren't the ones the queries expect. A schema_migrations without the text
-/// is from before it was kept, so from another version too.
+/// This database must have the recorded SQL for each migration. The current schema and
+/// recognized preview snapshots are both accepted when the SQL matches exactly.
 async fn refuse_another_schema(db: &SqlitePool) -> sqlx::Result<()> {
     let keeps_text: bool = sqlx::query_scalar(
         r#"SELECT EXISTS (SELECT 1 FROM pragma_table_info('schema_migrations') WHERE name = 'sql')"#,
