@@ -23,6 +23,7 @@ pub mod job_sites;
 pub mod laya;
 pub mod llama;
 pub mod llm;
+pub mod mail;
 pub mod matches;
 pub mod no_window;
 pub mod notifications;

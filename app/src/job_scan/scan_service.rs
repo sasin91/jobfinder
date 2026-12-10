@@ -346,6 +346,7 @@ pub const STOPPED_SCAN: &str = "The scan was stopped in the task manager.";
 /// file), after the post it is on is marked failed. How it went is told when it ends
 /// (scan_notices::scan_ended).
 pub async fn scan(context: Arc<Context>, started: Started) -> Result<ScanReport, ServiceError> {
+    let scan_started_at = chrono::Utc::now().timestamp();
     let list = Arc::clone(&context.running);
     let scanned = match list
         .run(
@@ -368,6 +369,10 @@ pub async fn scan(context: Arc<Context>, started: Started) -> Result<ScanReport,
     };
     if !matches!(&scanned, Ok(report) if report.stopped.as_deref() == Some("Scheduled scans are snoozed.")) {
         notifications::tell_all(&context, scan_notices::scan_ended(&scanned)).await;
+        if let Ok(report) = &scanned {
+            crate::mail::service::send_scan_digest(&context, report, scan_started_at).await;
+        }
+        crate::mail::replies::sync_replies_quietly(&context).await;
     }
     scanned
 }

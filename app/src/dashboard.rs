@@ -328,7 +328,10 @@ fn laya_row(context: &Context) -> StatusRow {
             name: "Laya",
             health: Health::Neutral,
             text: "No model found, so matches go on without Laya's line.".to_string(),
-            fix: None,
+            fix: Some(Fix {
+                href: "setup#laya",
+                label: "Set up Laya",
+            }),
             action: None,
         },
     }

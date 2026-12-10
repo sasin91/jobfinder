@@ -453,6 +453,7 @@ pub async fn best_first(db: &SqlitePool, limit: usize, after: &str, list: &str) 
 
 #[derive(sqlx::FromRow)]
 pub struct ShortlistJob {
+    pub id: i64,
     pub job_title: String,
     pub company: String,
     pub score: f64,
@@ -471,6 +472,7 @@ pub(crate) async fn shortlist_jobs_read_only(db: &SqlitePool, limit: usize) -> s
             .rows
             .into_iter()
             .map(|job| ShortlistJob {
+                id: job.id,
                 job_title: job.job_title,
                 company: job.company,
                 score: job.score,
@@ -481,7 +483,7 @@ pub(crate) async fn shortlist_jobs_read_only(db: &SqlitePool, limit: usize) -> s
 
     // The pre-priorities shortlist from best_first.sql, using the original CV score.
     sqlx::query_as(
-        "SELECT m.job_title, m.company, m.score, m.job_url
+        "SELECT m.id, m.job_title, m.company, m.score, m.job_url
          FROM matches m
          LEFT JOIN match_integrations j ON j.match_id = m.id AND j.integration = ?1
          WHERE m.rejected_at IS NULL AND m.closed_at IS NULL AND m.tag IN ('top', 'good')

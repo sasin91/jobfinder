@@ -42,7 +42,7 @@ pub struct AppState {
     pub(crate) port: u16,
     extension_only: bool,
     /// Tells the desktop window to come to the front (instance::front), once it is open.
-    pub front: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+    pub front: Option<tokio::sync::mpsc::UnboundedSender<instance::FrontTarget>>,
 }
 
 impl AppState {

@@ -17,9 +17,11 @@ use iced::widget::{Column, button, checkbox, column, container, row, text, text_
 use iced::{Center, Element, Fill, Task};
 
 use super::style;
-use super::widgets::{self, CARD_PADDING};
+use super::widgets::{self, CARD_PADDING, ROW_PADDING};
 use super::{GAP, Runner};
 use crate::dashboard::Health;
+use crate::mail::DraftOutcome;
+use crate::mail::service::{self as mail_service, ApplicationDraftRequest, InboxSearchResult, MailOverview};
 use crate::matches::application_delivery::{self, ApplicationDelivery, EMAIL};
 use crate::matches::cvr::{self, CvrAddress};
 use crate::matches::document_box::APPLICATION;
@@ -38,9 +40,10 @@ const COUNTRY: &str = "companyCountry";
 const COUNTRY_DENMARK: &str = "Danmark";
 const UNKNOWN_POSTCODE: &str = "unknownPostalOrCity";
 const UNKNOWN_POSTCODE_NO: &str = "no";
-/// The Apply fields the email link is made from (application_delivery's ids).
+/// The Apply fields the email link / draft are made from (application_delivery's ids).
 const TO: &str = "delivery-to";
 const SUBJECT: &str = "delivery-subject";
+const BODY: &str = "delivery-body";
 /// The joblog's date field, which follows the status when it is saved.
 const APPLIED_ON: &str = "submissionDate";
 
@@ -76,6 +79,12 @@ struct Delivery {
     delivery: ApplicationDelivery,
     /// Each field's value as edited, in delivery.fields' order.
     values: Vec<Value>,
+    mail_driver_label: String,
+    supports_attachments: bool,
+    supports_inbox: bool,
+    drafting: bool,
+    checking_replies: bool,
+    replies: Option<Result<InboxSearchResult, String>>,
 }
 
 struct Joblog {
@@ -117,7 +126,7 @@ pub enum ApplyMsg {
     ToggleApply,
     Delivered {
         read: u64,
-        answer: Arc<Result<ApplicationDelivery, String>>,
+        answer: Arc<Result<(ApplicationDelivery, Option<MailOverview>), String>>,
     },
     DeliveryLine(usize, String),
     DeliveryArea(usize, text_editor::Action),
@@ -130,6 +139,12 @@ pub enum ApplyMsg {
     OpenLink(String),
     /// The email app, with To and Subject as edited.
     OpenEmail,
+    /// Create a draft through the active mail driver (with PDFs attached when supported).
+    CreateDraft,
+    DraftCreated(Arc<Result<DraftOutcome, String>>),
+    /// Check the active inbox driver for replies from this company / address.
+    CheckReplies,
+    RepliesFound(Arc<Result<InboxSearchResult, String>>),
     ToggleJoblog,
     JoblogRead(Arc<Result<(JoblogPanel, Option<CvrAddress>), String>>),
     /// The joblog read again after writing: only its PDFs are new.
@@ -223,7 +238,11 @@ impl Applying {
         self.apply_reading = true;
         let (id, read) = (self.id, self.apply_read);
         runner.run(
-            move |context| async move { match_service::application_delivery(&context, id).await },
+            move |context| async move {
+                let delivery = match_service::application_delivery(&context, id).await?;
+                let mail = mail_service::overview(&context).await.ok();
+                Ok::<_, crate::service_error::ServiceError>((delivery, mail))
+            },
             move |answer| ApplyMsg::Delivered {
                 read,
                 answer: Arc::new(answer.and_then(|answer| answer.map_err(|e| e.message))),
@@ -231,8 +250,14 @@ impl Applying {
         )
     }
 
-    /// application: the application as edited in its box, for the email's body.
-    pub fn update(&mut self, msg: ApplyMsg, runner: &Runner, application: Option<String>) -> (Task<ApplyMsg>, Said) {
+    /// application / resume: the documents as edited in their boxes, for the email body and PDFs.
+    pub fn update(
+        &mut self,
+        msg: ApplyMsg,
+        runner: &Runner,
+        application: Option<String>,
+        resume: Option<String>,
+    ) -> (Task<ApplyMsg>, Said) {
         let copied = |value: String| {
             (
                 iced::clipboard::write(value),
@@ -264,8 +289,8 @@ impl Applying {
                 self.apply_reading = false;
                 let kept = std::mem::take(&mut self.apply_lines_kept);
                 self.apply = Some(match answer.as_ref() {
-                    Ok(delivery) => {
-                        let mut shown = Delivery::new(delivery.clone(), application);
+                    Ok((delivery, mail)) => {
+                        let mut shown = Delivery::new(delivery.clone(), mail.as_ref(), application);
                         shown.with_lines(kept);
                         Ok(shown)
                     }
@@ -295,7 +320,76 @@ impl Applying {
             ApplyMsg::Unavailable(why) => return (Task::none(), Some((Health::Attention, why.to_string()))),
             ApplyMsg::OpenEmail => {
                 if let Some(href) = self.delivery_mut().map(|delivery| delivery.mailto()) {
-                    return self.update(ApplyMsg::OpenLink(href), runner, application);
+                    return self.update(ApplyMsg::OpenLink(href), runner, application, resume);
+                }
+            }
+            ApplyMsg::CreateDraft => {
+                let id = self.id;
+                let Some(delivery) = self.delivery_mut() else {
+                    return (Task::none(), None);
+                };
+                if delivery.drafting {
+                    return (Task::none(), None);
+                }
+                let to = delivery.field_value(TO);
+                let subject = delivery.field_value(SUBJECT);
+                let body = delivery.field_value(BODY);
+                delivery.drafting = true;
+                let request = ApplicationDraftRequest {
+                    match_id: id,
+                    to,
+                    subject,
+                    body,
+                    edited_application: application,
+                    edited_resume: resume,
+                    dry_run: false,
+                };
+                return (
+                    runner.run(
+                        move |context| async move {
+                            mail_service::create_application_draft(&context, request)
+                                .await
+                                .map_err(|e| e.message)
+                        },
+                        |res| ApplyMsg::DraftCreated(Arc::new(res.and_then(|res| res))),
+                    ),
+                    None,
+                );
+            }
+            ApplyMsg::DraftCreated(answer) => {
+                if let Some(delivery) = self.delivery_mut() {
+                    delivery.drafting = false;
+                }
+                return match answer.as_ref() {
+                    Ok(outcome) => (Task::none(), Some((Health::Ready, outcome.summary.clone()))),
+                    Err(why) => (Task::none(), Some((Health::Attention, why.clone()))),
+                };
+            }
+            ApplyMsg::CheckReplies => {
+                let id = self.id;
+                let Some(delivery) = self.delivery_mut() else {
+                    return (Task::none(), None);
+                };
+                if delivery.checking_replies {
+                    return (Task::none(), None);
+                }
+                delivery.checking_replies = true;
+                return (
+                    runner.run(
+                        move |context| async move {
+                            mail_service::search_match_replies(&context, id)
+                                .await
+                                .map_err(|e| e.message)
+                        },
+                        |res| ApplyMsg::RepliesFound(Arc::new(res.and_then(|res| res))),
+                    ),
+                    None,
+                );
+            }
+            ApplyMsg::RepliesFound(answer) => {
+                if let Some(delivery) = self.delivery_mut() {
+                    delivery.checking_replies = false;
+                    delivery.replies = Some((*answer).clone());
                 }
             }
             ApplyMsg::OpenLink(href) => {
@@ -507,29 +601,47 @@ fn field_of<'a>(panel: &'a JoblogPanel, name: &str) -> Option<&'a PanelField> {
 }
 
 impl Delivery {
-    fn new(delivery: ApplicationDelivery, application: Option<String>) -> Self {
+    fn new(delivery: ApplicationDelivery, mail: Option<&MailOverview>, application: Option<String>) -> Self {
         let values = delivery
             .fields
             .iter()
             .map(|field| Value::new(&field.value, field.multiline))
             .collect();
-        let mut shown = Delivery { delivery, values };
+        let (mail_driver_label, supports_attachments, supports_inbox) = match mail {
+            Some(ov) if ov.status.available => (
+                ov.status.driver_label.clone(),
+                ov.status.capabilities.create_draft && ov.status.capabilities.attachments,
+                ov.status.capabilities.read_inbox,
+            ),
+            _ => ("email app".to_string(), false, false),
+        };
+        let mut shown = Delivery {
+            delivery,
+            values,
+            mail_driver_label,
+            supports_attachments,
+            supports_inbox,
+            drafting: false,
+            checking_replies: false,
+            replies: None,
+        };
         shown.with_application(application);
         shown
     }
 
+    fn field_value(&self, id: &str) -> String {
+        self.delivery
+            .fields
+            .iter()
+            .zip(&self.values)
+            .find(|(field, _)| field.id == id)
+            .map(|(_, value)| value.text())
+            .unwrap_or_default()
+    }
+
     /// The mailto link with To and Subject as edited.
     fn mailto(&self) -> String {
-        let value = |id: &str| {
-            self.delivery
-                .fields
-                .iter()
-                .zip(&self.values)
-                .find(|(field, _)| field.id == id)
-                .map(|(_, value)| value.text().trim().to_string())
-                .unwrap_or_default()
-        };
-        application_delivery::mailto(&value(TO), &value(SUBJECT))
+        application_delivery::mailto(self.field_value(TO).trim(), self.field_value(SUBJECT).trim())
     }
 
     /// The one-line values as edited, by field id.
@@ -789,21 +901,97 @@ fn delivery_view(delivery: &Delivery, busy: bool) -> Element<'_, ApplyMsg> {
     for missing in &d.missing {
         body = body.push(widgets::caption(missing.as_str()));
     }
-    if let Some(open) = &d.open {
+    if d.by == EMAIL {
+        if delivery.supports_attachments {
+            let draft_label = if delivery.drafting {
+                format!("Creating draft in {}…", delivery.mail_driver_label)
+            } else {
+                format!("Create draft in {} (with PDFs)", delivery.mail_driver_label)
+            };
+            let mut actions = row![
+                button(text(draft_label).size(style::BODY_SIZE))
+                    .style(style::primary_button)
+                    .on_press_maybe((!busy && !delivery.drafting).then_some(ApplyMsg::CreateDraft)),
+            ]
+            .spacing(8);
+            if let Some(open) = &d.open {
+                actions = actions.push(
+                    button(text(open.label).size(style::BODY_SIZE))
+                        .style(style::standard_button)
+                        .on_press(ApplyMsg::OpenEmail),
+                );
+            }
+            body = body.push(actions).push(widgets::caption(format!(
+                "Saves an editable draft in {} with the ready PDFs attached so you can review and send it there.",
+                delivery.mail_driver_label
+            )));
+        } else {
+            if let Some(open) = &d.open {
+                body = body.push(
+                    button(text(open.label).size(style::BODY_SIZE))
+                        .style(style::primary_button)
+                        .on_press(ApplyMsg::OpenEmail),
+                );
+            }
+            body = body.push(widgets::caption(
+                "An email link can't carry files: attach the PDFs in your email app. Configure TideMail in Settings → Email to attach PDFs automatically.",
+            ));
+        }
+    } else if let Some(open) = &d.open {
         body = body.push(
             button(text(open.label).size(style::BODY_SIZE))
                 .style(style::primary_button)
-                .on_press(if d.by == EMAIL {
-                    ApplyMsg::OpenEmail
-                } else {
-                    ApplyMsg::OpenLink(open.href.clone())
-                }),
+                .on_press(ApplyMsg::OpenLink(open.href.clone())),
         );
     }
-    if d.by == EMAIL {
-        body = body.push(widgets::caption(
-            "An email link can't carry files: attach the PDFs in your email app.",
-        ));
+    if delivery.supports_inbox {
+        body = body.push(widgets::divider()).push(
+            row![
+                button(
+                    text(if delivery.checking_replies {
+                        "Checking inbox…"
+                    } else {
+                        "Check inbox for replies"
+                    })
+                    .size(style::BODY_SIZE)
+                )
+                .style(style::standard_button)
+                .on_press_maybe((!delivery.checking_replies).then_some(ApplyMsg::CheckReplies)),
+            ]
+            .spacing(8),
+        );
+        if let Some(replies) = &delivery.replies {
+            match replies {
+                Err(why) => body = body.push(widgets::message_bar(Health::Attention, why.as_str())),
+                Ok(found) => {
+                    body = body.push(widgets::caption(found.note.as_str()));
+                    if found.messages.is_empty() {
+                        body = body.push(widgets::caption("No replies found in your cached inbox yet."));
+                    } else {
+                        let mut list = Column::new().spacing(6);
+                        for msg in found.messages.iter().take(5) {
+                            let unread = if msg.read { "" } else { "● " };
+                            let date = msg.date.split('T').next().unwrap_or(&msg.date);
+                            list = list.push(
+                                container(
+                                    column![
+                                        text(format!("{unread}{}", msg.subject))
+                                            .font(style::semibold())
+                                            .size(style::BODY_SIZE),
+                                        widgets::caption(format!("{} · {date}", msg.from)),
+                                    ]
+                                    .spacing(2),
+                                )
+                                .padding(ROW_PADDING)
+                                .width(Fill)
+                                .style(style::card),
+                            );
+                        }
+                        body = body.push(list);
+                    }
+                }
+            }
+        }
     }
     widgets::card(container(body).padding(CARD_PADDING).into())
 }
@@ -1094,7 +1282,7 @@ mod tests {
             links: Vec::new(),
             links_hint: "",
         };
-        let mut shown = Delivery::new(delivery, Some("Edited".into()));
+        let mut shown = Delivery::new(delivery, None, Some("Edited".into()));
         assert_eq!(shown.values[0].text(), "Saved");
         assert_eq!(shown.values[1].text(), "Edited");
         shown.with_application(Some("Edited again".into()));
@@ -1105,7 +1293,7 @@ mod tests {
         assert_eq!(shown.mailto(), "mailto:?subject=Ny%20overskrift");
         // Read again after writing: the subject as edited stays.
         let kept = shown.lines();
-        let mut again = Delivery::new(shown.delivery.clone(), None);
+        let mut again = Delivery::new(shown.delivery.clone(), None, None);
         again.with_lines(kept);
         assert_eq!(again.values[0].text(), "Ny overskrift");
         assert_eq!(again.values[1].text(), "Saved");

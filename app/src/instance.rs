@@ -56,17 +56,38 @@ pub async fn answer(State(state): State<Arc<AppState>>) -> Json<Instance> {
     })
 }
 
+/// What bringing the desktop window to the front should show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontTarget {
+    Window,
+    TaskManager,
+    Page(String),
+}
+
 /// POST instance/front: brings the window to the front; 404 when this app runs without one (in
 /// the browser), so the start opens the page instead.
 #[derive(Deserialize)]
 pub struct FrontRequest {
     #[serde(default)]
     task_manager: bool,
+    #[serde(default)]
+    link: Option<String>,
 }
 
 pub async fn front(State(state): State<Arc<AppState>>, Query(request): Query<FrontRequest>) -> StatusCode {
+    let target = if let Some(link) = request
+        .link
+        .map(|value| value.trim().chars().filter(|ch| !ch.is_control()).take(120).collect::<String>())
+        .filter(|value| !value.is_empty())
+    {
+        FrontTarget::Page(link)
+    } else if request.task_manager {
+        FrontTarget::TaskManager
+    } else {
+        FrontTarget::Window
+    };
     match &state.front {
-        Some(window) if window.send(request.task_manager).is_ok() => StatusCode::NO_CONTENT,
+        Some(window) if window.send(target).is_ok() => StatusCode::NO_CONTENT,
         _ => StatusCode::NOT_FOUND,
     }
 }
@@ -151,12 +172,30 @@ pub async fn live_tasks(client: &reqwest::Client, port: u16, database: &str) -> 
 /// Asks the JobFinder on 127.0.0.1:port to bring its window to the front; false when it has no
 /// window or didn't answer.
 pub async fn bring_to_front(port: u16, task_manager: bool) -> bool {
+    let target = if task_manager {
+        FrontTarget::TaskManager
+    } else {
+        FrontTarget::Window
+    };
+    bring_to_front_target(port, &target).await
+}
+
+/// Asks the JobFinder on 127.0.0.1:port to bring its window to the front and navigate to target.
+pub async fn bring_to_front_target(port: u16, target: &FrontTarget) -> bool {
     let Ok(client) = reqwest::Client::builder().no_proxy().timeout(ASK_TIMEOUT).build() else {
         return false;
     };
     let own_page = format!("http://127.0.0.1:{port}");
+    let params: [(&str, &str); 1] = match target {
+        FrontTarget::Window => [("task_manager", "false")],
+        FrontTarget::TaskManager => [("task_manager", "true")],
+        FrontTarget::Page(link) => [("link", link.as_str())],
+    };
+    let Ok(url) = reqwest::Url::parse_with_params(&format!("{own_page}{FRONT_PATH}"), &params) else {
+        return false;
+    };
     let sent = client
-        .post(format!("{own_page}{FRONT_PATH}?task_manager={task_manager}"))
+        .post(url)
         // The server takes changes only from its own pages (server::allowed).
         .header(reqwest::header::ORIGIN, &own_page)
         .send()

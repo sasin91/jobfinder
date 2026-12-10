@@ -11,10 +11,23 @@ Ui.BarWidget {
     property var snapshot: null
     property var desktopTasks: null
     property var shortlist: null
+    property var notifications: null
     property bool shortlistLoaded: false
     property bool tasksLoaded: false
+    property bool notificationsLoaded: false
+    property bool startingManualScan: false
+    property var pendingNotificationArgs: null
+    property var pendingShortlistArgs: null
+    property var lastRejectedJob: null
     property real tasksTime: 0
     readonly property var taskRows: desktopTasks ? desktopTasks.tasks : []
+    readonly property int unreadCount: notifications && typeof notifications.unread === "number"
+        ? Math.max(0, notifications.unread) : 0
+    readonly property var notificationItems: notifications && Array.isArray(notifications.items)
+        ? notifications.items : []
+    readonly property bool hasUrgentUnread: notificationItems.some(item => item && !item.read && item.kind === "scan_failed")
+    readonly property string unreadBadgeText: unreadCount > 99
+        ? strings.t("unreadOverflow") : Commons.I18n.formatNumber(unreadCount)
     property bool unavailable: false
     readonly property string origin: snapshot ? (snapshot.origin || "") : ""
     readonly property string title: unavailable ? strings.t("unavailable")
@@ -36,16 +49,58 @@ Ui.BarWidget {
     readonly property string statusText: (root.activeScan && (root.stopping || root.paused || root.waiting)
         ? root.phaseText : root.title)
         + (root.progress ? " · " + root.progressText("compactProgress", root.progress) : "")
+    readonly property string barLabelText: root.bar && root.bar.vertical ? ""
+        : root.activeScan ? root.statusText
+        : !root.unavailable && root.unreadCount > 0 ? root.unreadBadgeText : ""
+    readonly property string barTooltipText: !root.unavailable && root.unreadCount > 0
+        ? root.statusText + " · " + strings.tn("unreadTooltip", root.unreadCount).arg(Commons.I18n.formatNumber(root.unreadCount))
+        : root.statusText
     property string failedAction: ""
     readonly property var clockLocale: Qt.locale(Commons.I18n.formatLocale)
     property bool detailsOpen: false
     implicitWidth: button.implicitWidth
     implicitHeight: button.implicitHeight
 
-    function close() { detailsOpen = false }
+    onActiveScanChanged: {
+        if (activeScan) {
+            startingManualScan = false
+            manualScanTimer.stop()
+        }
+        pollNotifications()
+    }
+
+    function close() {
+        detailsOpen = false
+        lastRejectedJob = null
+    }
 
     function timeAt(timestamp) {
         return new Date(timestamp * 1000).toLocaleTimeString(clockLocale, Locale.ShortFormat)
+    }
+
+    function notificationTime(timestamp) {
+        if (!timestamp) return ""
+        const date = new Date(timestamp * 1000)
+        const now = new Date()
+        const sameDay = date.getFullYear() === now.getFullYear()
+            && date.getMonth() === now.getMonth()
+            && date.getDate() === now.getDate()
+        const clock = date.toLocaleTimeString(clockLocale, Locale.ShortFormat)
+        return sameDay ? clock : date.toLocaleDateString(clockLocale, Locale.ShortFormat) + " · " + clock
+    }
+
+    function notificationDotColor(kind) {
+        switch (kind) {
+        case "scan_failed": return Commons.Color.urgent
+        case "good_match":
+        case "scan_finished":
+        case "follow_up":
+        case "company_changed":
+        case "application_reply":
+            return Commons.Color.accent
+        default:
+            return Qt.alpha(Commons.Color.popups.text, 0.5)
+        }
     }
 
     Commons.Translations {
@@ -53,10 +108,13 @@ Ui.BarWidget {
         directory: Qt.resolvedUrl("i18n")
     }
 
-    function command(action) {
+    function command(action, extraArgs) {
         const defaults = installDefaults()
         const args = [setting("executable", defaults.executable || "jobfinder"), action]
-        if (action === "task-manager" || action === "live-tasks") {
+        if (extraArgs && extraArgs.length) {
+            for (let i = 0; i < extraArgs.length; i++) args.push(extraArgs[i])
+        }
+        if (action === "task-manager" || action === "live-tasks" || action === "open") {
             const port = setting("port", defaults.port || 0)
             if (port) args.push("--port", String(port))
         }
@@ -74,9 +132,89 @@ Ui.BarWidget {
         request.running = true
     }
 
-    function launch(action) {
-        Quickshell.execDetached(command(action))
-        if (action === "task-manager") close()
+    function launch(action, extraArgs) {
+        Quickshell.execDetached(command(action, extraArgs))
+        if (action === "task-manager" || action === "open") close()
+    }
+
+    function startManualScan() {
+        if (root.activeScan || root.startingManualScan) return
+        root.failedAction = ""
+        root.startingManualScan = true
+        manualScanTimer.restart()
+        Quickshell.execDetached(command("scan", ["--manual"]))
+    }
+
+    function runNotificationCommand(action, extraArgs) {
+        const cmd = command(action, extraArgs)
+        if (notificationRequest.running) {
+            if (action === "widget-notifications-read") {
+                pendingNotificationArgs = { action: action, extraArgs: extraArgs || [] }
+            }
+            return
+        }
+        notificationRequest.command = cmd
+        notificationRequest.running = true
+    }
+
+    function pollNotifications() {
+        runNotificationCommand("widget-notifications")
+    }
+
+    function markOneNotificationRead(id) {
+        if (!id) return
+        runNotificationCommand("widget-notifications-read", ["--id", String(id)])
+    }
+
+    function markAllNotificationsRead() {
+        let maxId = 0
+        for (let i = 0; i < notificationItems.length; i++) {
+            const item = notificationItems[i]
+            if (item && item.id > maxId) maxId = item.id
+        }
+        if (maxId > 0) {
+            runNotificationCommand("widget-notifications-read", ["--up-to", String(maxId)])
+        } else {
+            runNotificationCommand("widget-notifications-read")
+        }
+    }
+
+    function openNotification(item) {
+        if (!item) return
+        if (!item.read && item.id) markOneNotificationRead(item.id)
+        if (item.link) launch("open", [item.link])
+    }
+
+    function runShortlistCommand(action, extraArgs, rejectedJob) {
+        if (shortlistRequest.running) {
+            if (action === "widget-match-reject") {
+                pendingShortlistArgs = { action: action, extraArgs: extraArgs || [], rejectedJob: rejectedJob }
+            }
+            return
+        }
+        shortlistRequest.action = action
+        shortlistRequest.pendingRejectedJob = rejectedJob !== undefined ? rejectedJob : undefined
+        shortlistRequest.command = command(action, extraArgs)
+        shortlistRequest.running = true
+    }
+
+    function pollShortlist() {
+        runShortlistCommand("widget-shortlist")
+    }
+
+    function rejectShortlistJob(job) {
+        if (!job || !job.id) return
+        root.failedAction = ""
+        runShortlistCommand("widget-match-reject", ["--id", String(job.id)], {
+            id: job.id,
+            title: job.title || strings.t("untitledJob")
+        })
+    }
+
+    function undoRejectShortlistJob() {
+        if (!root.lastRejectedJob || !root.lastRejectedJob.id) return
+        root.failedAction = ""
+        runShortlistCommand("widget-match-reject", ["--id", String(root.lastRejectedJob.id), "--undo"], null)
     }
 
     function progressText(key, progress) {
@@ -148,15 +286,32 @@ Ui.BarWidget {
 
     Process {
         id: shortlistRequest
+        property string action: "widget-shortlist"
+        property var pendingRejectedJob: undefined
         stdout: StdioCollector { id: shortlistResponse; waitForEnd: true }
         onExited: code => {
             try {
-                const rows = code === 0 ? JSON.parse(shortlistResponse.text) : null
+                if (code !== 0) throw Error()
+                const rows = JSON.parse(shortlistResponse.text)
                 root.shortlist = Array.isArray(rows) ? rows : null
+                if (action === "widget-match-reject") {
+                    root.failedAction = ""
+                    if (pendingRejectedJob !== undefined) root.lastRejectedJob = pendingRejectedJob
+                }
             } catch (e) {
-                root.shortlist = null
+                if (action === "widget-shortlist") {
+                    root.shortlist = null
+                } else {
+                    root.failedAction = strings.t("actionFailed")
+                }
             }
+            pendingRejectedJob = undefined
             root.shortlistLoaded = true
+            if (root.pendingShortlistArgs) {
+                const next = root.pendingShortlistArgs
+                root.pendingShortlistArgs = null
+                root.runShortlistCommand(next.action, next.extraArgs, next.rejectedJob)
+            }
         }
     }
 
@@ -165,11 +320,7 @@ Ui.BarWidget {
         running: root.detailsOpen
         repeat: true
         triggeredOnStart: true
-        onTriggered: {
-            if (shortlistRequest.running) return
-            shortlistRequest.command = root.command("widget-shortlist")
-            shortlistRequest.running = true
-        }
+        onTriggered: root.pollShortlist()
     }
 
     FileView {
@@ -199,8 +350,45 @@ Ui.BarWidget {
             }
         }
     }
+    Process {
+        id: notificationRequest
+        stdout: StdioCollector { id: notificationResponse; waitForEnd: true }
+        onExited: code => {
+            try {
+                const payload = code === 0 ? JSON.parse(notificationResponse.text) : null
+                root.notifications = payload && Array.isArray(payload.items) ? payload : null
+            } catch (e) {
+                root.notifications = null
+            }
+            root.notificationsLoaded = true
+            if (root.pendingNotificationArgs) {
+                const next = root.pendingNotificationArgs
+                root.pendingNotificationArgs = null
+                root.runNotificationCommand(next.action, next.extraArgs)
+            }
+        }
+    }
+
     Timer {
-        interval: root.activeScan || root.detailsOpen ? 2000 : 10000
+        interval: root.detailsOpen || root.activeScan ? 5000 : 15000
+        running: true
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.pollNotifications()
+    }
+
+    Timer {
+        id: manualScanTimer
+        interval: 6000
+        repeat: false
+        onTriggered: {
+            root.startingManualScan = false
+            root.pollNotifications()
+        }
+    }
+
+    Timer {
+        interval: root.startingManualScan ? 500 : (root.activeScan || root.detailsOpen ? 2000 : 10000)
         running: true
         repeat: true
         triggeredOnStart: true
@@ -210,23 +398,28 @@ Ui.BarWidget {
         id: button
         anchors.fill: parent
         bar: root.bar
-        labelText: root.activeScan && (!root.bar || !root.bar.vertical) ? root.statusText : ""
-        tooltipText: root.statusText
+        labelText: root.barLabelText
+        tooltipText: root.barTooltipText
         active: root.unavailable
-        dimmed: !root.activeScan && !!(root.snapshot && root.snapshot.snoozed_until)
+        dimmed: !root.activeScan && root.unreadCount === 0 && !!(root.snapshot && root.snapshot.snoozed_until)
         pressFeedbackButtons: Qt.LeftButton
         iconComponent: Component {
             JobFinderIcon {
                 iconSize: button.opticalSize
                 color: button.active && button.useActiveColor ? button.activeColor : button.foreground
                 sparkColor: root.activeScan && !root.paused && !root.waiting && !root.stopping
-                    ? Commons.Color.accent : color
+                    ? Commons.Color.accent
+                    : !root.unavailable && root.hasUrgentUnread ? Commons.Color.urgent
+                    : !root.unavailable && root.unreadCount > 0 ? Commons.Color.accent : color
             }
         }
         onPressed: function(mouseButton) {
             if (mouseButton !== Qt.LeftButton) return
             root.detailsOpen = !root.detailsOpen
-            if (root.detailsOpen) root.run("scan-status")
+            if (root.detailsOpen) {
+                root.run("scan-status")
+                root.pollNotifications()
+            }
         }
     }
     Ui.PopupCard {
@@ -356,6 +549,171 @@ Ui.BarWidget {
                         onClicked: root.run("scan-stop")
                     }
                 }
+                ActionButton {
+                    width: parent.width
+                    visible: !root.activeScan && !!root.snapshot
+                    text: root.startingManualScan ? strings.t("startingManualScan") : strings.t("manualScan")
+                    enabled: !root.startingManualScan && !request.running
+                    onClicked: root.startManualScan()
+                }
+                Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: Qt.alpha(Commons.Color.popups.text, 0.18)
+                }
+                Row {
+                    width: parent.width
+                    spacing: Commons.Style.space(8)
+                    DetailLabel {
+                        width: markAllReadButton.visible
+                            ? Math.max(0, parent.width - markAllReadButton.implicitWidth - parent.spacing)
+                            : parent.width
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.unreadCount > 0
+                            ? strings.t("notificationsUnread").arg(Commons.I18n.formatNumber(root.unreadCount))
+                            : strings.t("notifications")
+                        font.bold: true
+                        wrapMode: Text.NoWrap
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
+                    }
+                    ActionButton {
+                        id: markAllReadButton
+                        visible: root.unreadCount > 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        fontSize: Commons.Style.font.caption
+                        horizontalPadding: Commons.Style.space(8)
+                        verticalPadding: Commons.Style.space(3)
+                        text: strings.t("markAllRead")
+                        enabled: !notificationRequest.running
+                        onClicked: root.markAllNotificationsRead()
+                    }
+                }
+                DetailLabel {
+                    visible: root.notificationItems.length === 0
+                    text: !root.notificationsLoaded ? strings.t("notificationsLoading")
+                        : root.notifications ? strings.t("notificationsEmpty") : strings.t("notificationsUnavailable")
+                }
+                Flickable {
+                    id: notificationList
+                    width: parent.width
+                    height: visible ? Math.min(contentHeight, Commons.Style.space(185)) : 0
+                    visible: root.notificationItems.length > 0
+                    contentHeight: notificationColumn.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    flickableDirection: Flickable.VerticalFlick
+                    Controls.ScrollBar.vertical: Controls.ScrollBar {}
+
+                    Column {
+                        id: notificationColumn
+                        width: notificationList.width - Commons.Style.space(12)
+                        spacing: Commons.Style.space(4)
+
+                        Repeater {
+                            model: root.notificationItems
+
+                            delegate: Rectangle {
+                                id: notificationRow
+                                required property var modelData
+                                readonly property bool unread: !modelData.read
+                                readonly property bool clickable: unread || !!(modelData.link)
+                                width: notificationColumn.width
+                                implicitHeight: notificationBody.implicitHeight + Commons.Style.space(12)
+                                height: implicitHeight
+                                radius: Commons.Style.cornerRadius
+                                activeFocusOnTab: clickable
+                                color: notificationMouse.pressed
+                                    ? Commons.Style.pressedFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                                    : (notificationMouse.containsMouse || activeFocus)
+                                        ? Commons.Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                                        : unread ? Qt.alpha(Commons.Color.accent, 0.08) : "transparent"
+                                scale: notificationMouse.pressed ? 0.985 : 1
+
+                                Behavior on color {
+                                    ColorAnimation { duration: Commons.Style.duration(120) }
+                                }
+                                Behavior on scale {
+                                    NumberAnimation {
+                                        duration: Commons.Style.duration(160)
+                                        easing.type: Easing.Bezier
+                                        easing.bezierCurve: Commons.Style.easeOut
+                                    }
+                                }
+
+                                Keys.onReturnPressed: if (clickable) root.openNotification(modelData)
+                                Keys.onEnterPressed: if (clickable) root.openNotification(modelData)
+                                Keys.onSpacePressed: if (clickable) root.openNotification(modelData)
+
+                                Row {
+                                    id: notificationBody
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: Commons.Style.space(8)
+                                    anchors.rightMargin: Commons.Style.space(8)
+                                    spacing: Commons.Style.space(8)
+
+                                    Rectangle {
+                                        id: notificationDot
+                                        width: Commons.Style.space(6)
+                                        height: width
+                                        radius: width / 2
+                                        y: Commons.Style.space(5)
+                                        color: root.notificationDotColor(notificationRow.modelData.kind)
+                                        opacity: notificationRow.unread ? 1.0 : 0.45
+                                    }
+
+                                    Column {
+                                        width: Math.max(0, parent.width - notificationDot.width - parent.spacing)
+                                        spacing: Commons.Style.space(2)
+
+                                        Row {
+                                            width: parent.width
+                                            spacing: Commons.Style.space(6)
+
+                                            DetailLabel {
+                                                width: Math.max(0, parent.width - notificationTimeLabel.implicitWidth - parent.spacing)
+                                                text: notificationRow.modelData.title || ""
+                                                font.bold: notificationRow.unread
+                                                wrapMode: Text.NoWrap
+                                                maximumLineCount: 1
+                                                elide: Text.ElideRight
+                                            }
+                                            DetailLabel {
+                                                id: notificationTimeLabel
+                                                width: implicitWidth
+                                                text: root.notificationTime(notificationRow.modelData.created_at)
+                                                font.pixelSize: Commons.Style.font.caption
+                                                color: Qt.alpha(Commons.Color.popups.text, 0.65)
+                                                wrapMode: Text.NoWrap
+                                            }
+                                        }
+                                        DetailLabel {
+                                            width: parent.width
+                                            visible: text !== ""
+                                            text: notificationRow.modelData.text || ""
+                                            font.pixelSize: Commons.Style.font.caption
+                                            color: Qt.alpha(Commons.Color.popups.text, notificationRow.unread ? 0.85 : 0.65)
+                                            maximumLineCount: 2
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: notificationMouse
+                                    anchors.fill: parent
+                                    scale: 1 / parent.scale
+                                    hoverEnabled: true
+                                    enabled: notificationRow.clickable
+                                    cursorShape: notificationRow.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: root.openNotification(notificationRow.modelData)
+                                }
+                            }
+                        }
+                    }
+                }
                 Rectangle {
                     width: parent.width
                     height: 1
@@ -433,9 +791,52 @@ Ui.BarWidget {
                     height: 1
                     color: Qt.alpha(Commons.Color.popups.text, 0.18)
                 }
-                DetailLabel {
-                    text: strings.t("shortlistedJobs")
-                    font.bold: true
+                Row {
+                    width: parent.width
+                    spacing: Commons.Style.space(8)
+                    DetailLabel {
+                        width: Math.max(0, parent.width - openShortlistButton.implicitWidth - parent.spacing)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: strings.t("shortlistedJobs")
+                        font.bold: true
+                        wrapMode: Text.NoWrap
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
+                    }
+                    ActionButton {
+                        id: openShortlistButton
+                        anchors.verticalCenter: parent.verticalCenter
+                        fontSize: Commons.Style.font.caption
+                        horizontalPadding: Commons.Style.space(8)
+                        verticalPadding: Commons.Style.space(3)
+                        text: strings.t("openShortlist")
+                        onClicked: root.launch("open", ["match?list=shortlist"])
+                    }
+                }
+                Row {
+                    width: parent.width
+                    visible: root.lastRejectedJob !== null
+                    spacing: Commons.Style.space(8)
+                    DetailLabel {
+                        width: Math.max(0, parent.width - undoRejectButton.implicitWidth - parent.spacing)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.lastRejectedJob ? strings.t("rejectedShortlist").arg(root.lastRejectedJob.title) : ""
+                        font.pixelSize: Commons.Style.font.caption
+                        color: Qt.alpha(Commons.Color.popups.text, 0.78)
+                        wrapMode: Text.NoWrap
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
+                    }
+                    ActionButton {
+                        id: undoRejectButton
+                        anchors.verticalCenter: parent.verticalCenter
+                        fontSize: Commons.Style.font.caption
+                        horizontalPadding: Commons.Style.space(8)
+                        verticalPadding: Commons.Style.space(3)
+                        text: strings.t("undo")
+                        enabled: !shortlistRequest.running
+                        onClicked: root.undoRejectShortlistJob()
+                    }
                 }
                 DetailLabel {
                     visible: !root.shortlist || root.shortlist.length === 0
@@ -449,28 +850,64 @@ Ui.BarWidget {
                         required property var modelData
                         width: content.width
                         spacing: Commons.Style.space(2)
+                        readonly property bool hasId: typeof modelData.id === "number" && modelData.id > 0
                         readonly property string titleText: modelData.title || strings.t("untitledJob")
                         readonly property bool hasLink: /^https?:\/\//i.test(modelData.url || "")
                         readonly property string scoreText: strings.t("jobScore").arg(
                             Commons.I18n.formatNumber(modelData.score))
 
-                        ActionButton {
+                        Row {
                             width: parent.width
-                            visible: job.hasLink
-                            leftAlign: true
-                            text: strings.t("shortlistRow").arg(job.scoreText).arg(job.titleText)
-                            onClicked: Qt.openUrlExternally(job.modelData.url)
-                        }
-                        DetailLabel {
-                            visible: !job.hasLink
-                            text: strings.t("shortlistRow").arg(job.scoreText).arg(job.titleText)
-                            maximumLineCount: 1
-                            elide: Text.ElideRight
+                            spacing: Commons.Style.space(4)
+
+                            ActionButton {
+                                id: mainJobButton
+                                width: Math.max(0, parent.width
+                                    - (webLinkButton.visible ? webLinkButton.implicitWidth + parent.spacing : 0)
+                                    - (rejectButton.visible ? rejectButton.implicitWidth + parent.spacing : 0))
+                                visible: job.hasId || job.hasLink
+                                leftAlign: true
+                                text: strings.t("shortlistRow").arg(job.scoreText).arg(job.titleText)
+                                tooltipText: job.hasId ? strings.t("openInJobFinder") : strings.t("openJobPosting")
+                                onClicked: job.hasId
+                                    ? root.launch("open", ["match/" + String(job.modelData.id)])
+                                    : Qt.openUrlExternally(job.modelData.url)
+                            }
+                            DetailLabel {
+                                width: parent.width
+                                visible: !job.hasId && !job.hasLink
+                                text: strings.t("shortlistRow").arg(job.scoreText).arg(job.titleText)
+                                wrapMode: Text.NoWrap
+                                maximumLineCount: 1
+                                elide: Text.ElideRight
+                            }
+                            ActionButton {
+                                id: webLinkButton
+                                visible: job.hasId && job.hasLink
+                                height: mainJobButton.implicitHeight
+                                horizontalPadding: Commons.Style.space(7)
+                                iconText: "󰏌"
+                                iconSize: Commons.Style.font.body
+                                tooltipText: strings.t("openJobPosting")
+                                onClicked: Qt.openUrlExternally(job.modelData.url)
+                            }
+                            ActionButton {
+                                id: rejectButton
+                                visible: job.hasId
+                                height: mainJobButton.implicitHeight
+                                horizontalPadding: Commons.Style.space(7)
+                                iconText: "✕"
+                                iconSize: Commons.Style.font.body
+                                tooltipText: strings.t("rejectMatch")
+                                enabled: !shortlistRequest.running
+                                onClicked: root.rejectShortlistJob(job.modelData)
+                            }
                         }
                         DetailLabel {
                             visible: text !== ""
                             text: job.modelData.company || ""
                             font.pixelSize: Commons.Style.font.caption
+                            color: Qt.alpha(Commons.Color.popups.text, 0.72)
                             maximumLineCount: 1
                             elide: Text.ElideRight
                         }

@@ -21,6 +21,7 @@ mod history;
 mod job_searches;
 mod language_models;
 mod local_model;
+mod mail_screen;
 mod match_screen;
 mod matching;
 mod notification_drawer;
@@ -55,6 +56,7 @@ use crate::job_scan::scan_service;
 use crate::laya::laya_client::LayaState;
 use crate::llm::billing::Provider;
 use crate::notifications::notification_model;
+use crate::setup::setup_steps::Step as SetupStep;
 
 pub use startup::{run, show_failure};
 
@@ -81,8 +83,8 @@ pub struct Launch {
     pub runtime: Handle,
     pub show_setup: bool,
     /// A second start on this database (instance::front).
-    pub front: UnboundedReceiver<bool>,
-    pub task_manager: bool,
+    pub front: UnboundedReceiver<crate::instance::FrontTarget>,
+    pub open_target: crate::instance::FrontTarget,
 }
 
 /// The window's screens.
@@ -101,6 +103,7 @@ pub enum Screen {
     JoblogExtension,
     Devices,
     Companies,
+    Email,
 }
 
 /// What the Match screen shows, read together.
@@ -142,6 +145,7 @@ pub struct Shell {
     setup: setup_screen::State,
     extension: extension_screen::State,
     devices: devices_screen::State,
+    mail: mail_screen::State,
     writing: writing_screen::State,
     companies: companies_screen::State,
     notifications: notification_drawer::State,
@@ -180,6 +184,7 @@ pub enum Message {
     Setup(setup_screen::Msg),
     Extension(extension_screen::Msg),
     Devices(devices_screen::Msg),
+    Email(mail_screen::Msg),
     Writing(writing_screen::Msg),
     Companies(companies_screen::Msg),
     Notifications(notification_drawer::Msg),
@@ -210,7 +215,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         context,
         runtime,
         show_setup,
-        task_manager,
+        open_target,
         front,
     } = launch;
     let reload_ticks = ticks(&runtime, RELOAD_EVERY);
@@ -244,6 +249,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         setup: setup_screen::State::default(),
         extension: extension_screen::State::default(),
         devices: devices_screen::State::default(),
+        mail: mail_screen::State::default(),
         writing: writing_screen::State::default(),
         companies: companies_screen::State::default(),
         notifications: notification_drawer::State::default(),
@@ -255,8 +261,10 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
     };
     let tasks = Task::batch([
         Task::done(Message::Reload),
-        Task::run(received(front), |task_manager| {
-            if task_manager { Message::FrontTaskManager } else { Message::Front }
+        Task::run(received(front), |target| match target {
+            crate::instance::FrontTarget::Window => Message::Front,
+            crate::instance::FrontTarget::TaskManager => Message::FrontTaskManager,
+            crate::instance::FrontTarget::Page(link) => Message::NotificationClicked(link),
         }),
         Task::run(received(reload_ticks), |()| Message::Reload),
         check_for_updates,
@@ -276,12 +284,11 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
             }),
             Message::GameDetected,
         ),
-        if task_manager {
-            Task::done(Message::Show(Screen::TaskManager))
-        } else if show_setup {
-            Task::done(Message::Setup(setup_screen::Msg::Load))
-        } else {
-            Task::none()
+        match open_target {
+            crate::instance::FrontTarget::TaskManager => Task::done(Message::Show(Screen::TaskManager)),
+            crate::instance::FrontTarget::Page(link) => Task::done(Message::OpenPage(link)),
+            crate::instance::FrontTarget::Window if show_setup => Task::done(Message::Setup(setup_screen::Msg::Load)),
+            crate::instance::FrontTarget::Window => Task::none(),
         },
     ]);
     (shell, tasks)
@@ -565,6 +572,9 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
                     devices_screen::shown(&mut shell.devices);
                     return Task::done(Message::Devices(devices_screen::Msg::Load));
                 }
+                Screen::Email => {
+                    return Task::done(Message::Email(mail_screen::Msg::Load));
+                }
                 Screen::Companies => {
                     shell.companies.show_list();
                     return Task::done(Message::Companies(companies_screen::Msg::Load));
@@ -723,12 +733,19 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
             let runner = shell.runner();
             return devices_screen::update(&mut shell.devices, msg, &runner).map(Message::Devices);
         }
+        Message::Email(msg) => {
+            let runner = shell.runner();
+            return mail_screen::update(&mut shell.mail, msg, &runner).map(Message::Email);
+        }
         Message::Update(msg) => {
             let runner = shell.runner();
             return updates::update(&mut shell.updates, msg, &runner, &shell.staged_update).map(Message::Update);
         }
         Message::OpenPage(path) => {
             if let Some(place) = place_for(&path) {
+                if let Some(stage) = setup_stage_for(&path) {
+                    shell.setup.open_stage(stage);
+                }
                 return go_to(shell, place);
             }
             crate::log_line!("The window has no place for the link {path}.");
@@ -767,24 +784,62 @@ enum Place {
     Companies(companies_screen::Page),
 }
 
-/// The place for a link: the service layer gives its links as paths ("setup#cv", "match/12"),
-/// named as the web pages that were. None for a path the window has no place for.
+/// The setup step a `setup#<section>` link asks for, when any.
+fn setup_stage_for(path: &str) -> Option<SetupStep> {
+    let path = path.trim_start_matches('/');
+    let (before_hash, hash) = path.split_once('#')?;
+    if before_hash != "setup" {
+        return None;
+    }
+    Some(match hash {
+        "storage" => SetupStep::Storage,
+        "ai" | "models" | "laya" => SetupStep::Models,
+        "cv" => SetupStep::Cv,
+        "jobs" => SetupStep::Jobs,
+        "scan" => SetupStep::FirstScan,
+        "schedule" => SetupStep::Schedule,
+        _ => return None,
+    })
+}
+
+/// The place for a link: the service layer gives its links as paths ("setup#cv", "match/12",
+/// "match?list=shortlist"), named as the web pages that were. None for a path the window has no
+/// place for.
 fn place_for(path: &str) -> Option<Place> {
     let path = path.trim_start_matches('/');
-    let page = path.split(['#', '?']).next().unwrap_or_default();
+    let without_hash = path.split('#').next().unwrap_or_default();
+    let (page, query) = without_hash.split_once('?').unwrap_or((without_hash, ""));
+    let match_list = || {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "list")
+                .then(|| {
+                    crate::matches::match_model::LISTS
+                        .iter()
+                        .find(|(name, _, _)| *name == value)
+                        .map(|(name, _, _)| *name)
+                })
+                .flatten()
+        })
+    };
     Some(match page {
         "setup" => Place::Screen(Screen::Setup),
         "account" => Place::Screen(Screen::LanguageModels),
         "llama_setup" => Place::Screen(Screen::LocalModel),
         "joblog_extension" => Place::Screen(Screen::JoblogExtension),
         "devices" => Place::Screen(Screen::Devices),
+        "email" => Place::Screen(Screen::Email),
         "job_scan" => Place::JobSearches(job_searches::Page::List),
         "job_scan/create" => Place::JobSearches(job_searches::Page::Form(0)),
         "companies" => Place::Companies(companies_screen::Page::List),
         _ if page.starts_with("companies/") => Place::Companies(companies_screen::Page::Form(
             page.strip_prefix("companies/")?.parse().ok()?,
         )),
-        "" | "match" => Place::Match(matching::Page::Overview),
+        "" | "match" => match match_list() {
+            Some(list) => Place::Match(matching::Page::List(list)),
+            None => Place::Match(matching::Page::Overview),
+        },
+        "match/shortlist" => Place::Match(matching::Page::List(crate::matches::match_model::SHORTLIST)),
         _ => Place::Match(matching::Page::Saved(page.strip_prefix("match/")?.parse().ok()?)),
     })
 }
@@ -838,6 +893,7 @@ fn view(shell: &Shell) -> Element<'_, Message> {
         Screen::Setup => setup_screen::view(&shell.setup).map(Message::Setup),
         Screen::JoblogExtension => extension_screen::view(&shell.extension, &shell.context).map(Message::Extension),
         Screen::Devices => devices_screen::view(&shell.devices, not_listening(&shell.context)).map(Message::Devices),
+        Screen::Email => mail_screen::view(&shell.mail).map(Message::Email),
         Screen::Companies => companies_screen::view(&shell.companies).map(Message::Companies),
     };
     let mut page = Column::new().spacing(GAP).max_width(PAGE_MAX_WIDTH);
@@ -1067,7 +1123,10 @@ fn nav_item(label: &'static str, screen: Screen, current: Screen) -> Element<'st
 
 /// The screens without a sidebar entry, opened from Settings, which stays marked for them.
 fn opened_from_settings(screen: Screen) -> bool {
-    matches!(screen, Screen::JoblogExtension | Screen::Devices | Screen::Writing)
+    matches!(
+        screen,
+        Screen::JoblogExtension | Screen::Devices | Screen::Writing | Screen::Email
+    )
 }
 
 /// Why the device server isn't listening, when it couldn't start.
@@ -1156,6 +1215,12 @@ mod tests {
     #[test]
     fn a_web_pages_link_opens_its_place_in_the_window() {
         assert_eq!(place_for("setup#cv"), Some(Place::Screen(Screen::Setup)));
+        assert_eq!(place_for("setup#laya"), Some(Place::Screen(Screen::Setup)));
+        assert_eq!(setup_stage_for("setup#laya"), Some(SetupStep::Models));
+        assert_eq!(setup_stage_for("setup#ai"), Some(SetupStep::Models));
+        assert_eq!(setup_stage_for("setup#cv"), Some(SetupStep::Cv));
+        assert_eq!(setup_stage_for("setup#schedule"), Some(SetupStep::Schedule));
+        assert_eq!(setup_stage_for("setup"), None);
         assert_eq!(place_for("/account"), Some(Place::Screen(Screen::LanguageModels)));
         assert_eq!(
             place_for("job_scan/create"),
@@ -1163,6 +1228,15 @@ mod tests {
         );
         assert_eq!(place_for("match/12"), Some(Place::Match(matching::Page::Saved(12))));
         assert_eq!(place_for("match"), Some(Place::Match(matching::Page::Overview)));
+        assert_eq!(
+            place_for("match?list=shortlist"),
+            Some(Place::Match(matching::Page::List("shortlist")))
+        );
+        assert_eq!(
+            place_for("match/shortlist"),
+            Some(Place::Match(matching::Page::List("shortlist")))
+        );
+        assert_eq!(place_for("match?list=unknown"), Some(Place::Match(matching::Page::Overview)));
         assert_eq!(place_for("match/history"), None);
         assert_eq!(place_for("elsewhere"), None);
     }
@@ -1181,7 +1255,7 @@ mod tests {
                 context,
                 runtime: runtime.handle().clone(),
                 show_setup: false,
-                task_manager: false,
+                open_target: crate::instance::FrontTarget::Window,
                 front,
             },
             std::sync::mpsc::channel().0,
