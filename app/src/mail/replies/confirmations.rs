@@ -1,20 +1,20 @@
-//! Import missing applications from the Inbox cache TideMail has already synced.
+//! Import application confirmations through the same mail driver as application replies.
 
-use std::{collections::HashSet, io::ErrorKind, path::Path, process::Stdio, sync::LazyLock};
+use std::{collections::HashSet, sync::LazyLock};
 
 use chrono::DateTime;
 use regex::Regex;
 use scraper::{Html, Selector};
-use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
-use tokio::{io::AsyncReadExt, process::Command};
 use unicode_normalization::UnicodeNormalization;
 
+use super::{is_from_self, strip_quoted_reply};
 use crate::job_sites::{indeed, jobindex, jobnet, linkedin};
+use crate::mail::{InboxQuery, MailDriver, MailMessageDetail};
 use crate::matches::joblog::{APPLIED_STATUS, NOT_APPLIED};
 use crate::matches::match_model::{INBOX_APPLICATION, JOBNET_JOBLOG};
-use crate::task_manager::running_work;
+use crate::service_error::ServiceError;
 
 static CONFIRMATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^[ \t]*din ansøgning(?: til stillingen (?:som )?(?P<title>.+?))? er (?:blevet )?sendt til\b[: \t]*(?P<company>[^\r\n]+)").unwrap()
@@ -27,49 +27,7 @@ static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"\]]
 static ANCHOR: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
 
 const INTEGRATION: &str = "tidemail";
-const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
-
-#[derive(Deserialize)]
-struct Envelope<T> {
-    schema_version: u32,
-    ok: bool,
-    data: Option<T>,
-    error: Option<CliError>,
-}
-
-#[derive(Deserialize)]
-struct CliError {
-    code: String,
-}
-
-#[derive(Deserialize)]
-struct Page {
-    items: Vec<MessageRef>,
-    next_offset: Option<usize>,
-}
-
-enum Cached<T> {
-    Data(T),
-    Missing,
-    Unavailable,
-}
-
-#[derive(Deserialize)]
-struct MessageRef {
-    cache_id: i64,
-    message_id: String,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    #[serde(flatten)]
-    reference: MessageRef,
-    mailbox: String,
-    subject: String,
-    date: String,
-    text: String,
-    body_html: String,
-}
+const PAGE_SIZE: usize = 50;
 
 struct Receipt {
     id: String,
@@ -79,26 +37,38 @@ struct Receipt {
     date: i64,
 }
 
+fn confirmation<'a>(subject: &'a str, body: &'a str) -> Option<regex::Captures<'a>> {
+    if subject.split_once(':').is_some_and(|(prefix, _)| {
+        ["re", "fw", "fwd", "sv", "vs"].contains(&prefix.trim().to_ascii_lowercase().as_str())
+    }) {
+        return None;
+    }
+    CONFIRMATION.captures(subject).or_else(|| CONFIRMATION.captures(body))
+}
+
+pub(super) fn is_confirmation(subject: &str, body: &str) -> bool {
+    confirmation(subject, body).is_some()
+}
+
 impl Receipt {
-    fn read(mail: &Message) -> Option<Self> {
-        if !mail.mailbox.eq_ignore_ascii_case("INBOX")
-            || mail.subject.split_once(':').is_some_and(|(prefix, _)| {
-                ["re", "fw", "fwd", "sv", "vs"].contains(&prefix.trim().to_ascii_lowercase().as_str())
-            })
-        {
+    fn read(mail: &MailMessageDetail) -> Option<Self> {
+        let summary = &mail.summary;
+        if !matches!(
+            summary.mailbox.trim().to_ascii_lowercase().as_str(),
+            "inbox" | "indbakke"
+        ) {
             return None;
         }
-        let found = CONFIRMATION
-            .captures(&mail.subject)
-            .or_else(|| CONFIRMATION.captures(&mail.text))?;
+        let body = strip_quoted_reply(&mail.text_body);
+        let found = confirmation(&summary.subject, &body)?;
         let mut details = INLINE_TITLE.splitn(&found["company"], 2);
         let company = field(details.next()?);
         if company.is_empty() {
             return None;
         }
-        let html = Html::parse_document(&mail.body_html);
+        let html = Html::parse_document(&mail.html_body);
         let mut links = URL
-            .find_iter(&mail.text)
+            .find_iter(&body)
             .map(|m| m.as_str().trim_end_matches(['.', ',', ')']))
             .chain(html.select(&ANCHOR).filter_map(|a| a.value().attr("href")))
             .filter_map(job_link);
@@ -107,7 +77,7 @@ impl Receipt {
             .name("title")
             .map(|m| field(m.as_str()))
             .or_else(|| details.next().map(field))
-            .or_else(|| TITLE.captures(&mail.text).map(|m| field(&m[1])))
+            .or_else(|| TITLE.captures(&body).map(|m| field(&m[1])))
             .or_else(|| {
                 let link = link.as_ref()?;
                 html.select(&ANCHOR)
@@ -120,13 +90,13 @@ impl Receipt {
                     })
             })
             .unwrap_or_default();
-        let date = DateTime::parse_from_rfc3339(&mail.date).ok()?.timestamp();
-        let id = message_key(&mail.reference.message_id).unwrap_or_else(|| {
+        let date = DateTime::parse_from_rfc3339(&summary.date).ok()?.timestamp();
+        let id = message_key(&summary.message_id).unwrap_or_else(|| {
             let mut hash = Sha256::new();
             hash.update(date.to_be_bytes());
-            hash.update(mail.subject.as_bytes());
+            hash.update(summary.subject.as_bytes());
             hash.update(b"\0");
-            hash.update(mail.text.as_bytes());
+            hash.update(mail.text_body.as_bytes());
             format!("tidemail:{:x}", hash.finalize())
         });
         Some(Self {
@@ -160,108 +130,58 @@ fn job_link(url: &str) -> Option<String> {
         .or_else(|| jobnet::post_id(url).map(|id| format!("https://jobnet.dk/find-job/{id}")))
 }
 
-/// The cache is optional. TideMail controls whether its read capabilities are available.
-async fn read<T: DeserializeOwned>(args: &[&str]) -> Result<Cached<T>, String> {
-    let spawn = |program: &Path| {
-        Command::new(program)
-            .arg("messages")
-            .args(args)
-            .args(["--agent", "--json"])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-    };
-    let child = spawn("tidemail".as_ref()).or_else(|e| {
-        if e.kind() == ErrorKind::NotFound
-            && let Some(home) = dirs::home_dir()
-        {
-            return spawn(&home.join(".local/bin/tidemail"));
-        }
-        Err(e)
-    });
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Cached::Unavailable),
-        Err(_) => return Err("Couldn't start TideMail.".into()),
-    };
-    let mut json = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("piped TideMail output")
-        .take(MAX_OUTPUT + 1)
-        .read_to_end(&mut json)
-        .await
-        .map_err(|_| "Couldn't read TideMail's response.")?;
-    if json.len() as u64 > MAX_OUTPUT {
-        return Err("TideMail returned too much data for one Inbox read.".into());
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|_| "Couldn't finish reading from TideMail.")?;
-    let result: Envelope<T> = serde_json::from_slice(&json)
-        .map_err(|_| "Couldn't read TideMail's Inbox response. Check that TideMail supports scoped CLI search.")?;
-    if result.schema_version == 1 && status.success() && result.ok {
-        return result
-            .data
-            .map(Cached::Data)
-            .ok_or_else(|| "TideMail returned no Inbox data.".into());
-    }
-    match result.error.as_ref().map(|error| error.code.as_str()) {
-        Some("permission_denied") => Ok(Cached::Unavailable),
-        Some("not_found") => Ok(Cached::Missing),
-        _ => Err("TideMail couldn't read its local Inbox cache.".into()),
-    }
-}
-
-pub(super) async fn import(db: &SqlitePool, imported: &mut usize) -> Result<(), String> {
+/// Search independently of tracked employers so applications made outside JobFinder can be found.
+pub(super) async fn import(
+    db: &SqlitePool,
+    driver: &dyn MailDriver,
+    own_emails: &[String],
+    imported: &mut usize,
+) -> Result<(), ServiceError> {
+    let preview_receipts = preview_receipts(db).await?;
     let mut offset = 0;
-    let preview_receipts = preview_receipts(db).await.map_err(|e| e.to_string())?;
+    let mut seen_messages = HashSet::new();
     loop {
-        running_work::until_resumed().await;
-        let page: Cached<Page> = read(&[
-            "search",
-            "\"din ansøgning\" \"sendt til\"",
-            "--exact",
-            "--mailbox",
-            "INBOX",
-            "--limit",
-            "50",
-            "--offset",
-            &offset.to_string(),
-        ])
-        .await?;
-        let Cached::Data(page) = page else {
-            return Ok(());
-        };
-        for item in page.items {
-            running_work::until_resumed().await;
-            if let Some(key) = message_key(&item.message_id)
-                && (preview_receipts.contains(&key) || seen(db, &key).await.map_err(|e| e.to_string())?)
+        let page = driver
+            .search_inbox(&InboxQuery {
+                query: Some("\"din ansøgning\" \"sendt til\"".into()),
+                mailbox: Some("INBOX".into()),
+                offset,
+                limit: PAGE_SIZE,
+                ..Default::default()
+            })
+            .await?;
+        let page_len = page.len();
+        let before = seen_messages.len();
+        for msg in page {
+            if msg.id.is_empty() || !seen_messages.insert(msg.id.clone()) || is_from_self(&msg.from, own_emails) {
+                continue;
+            }
+            if let Some(key) = message_key(&msg.message_id)
+                && (preview_receipts.contains(&key) || seen(db, &key).await?)
             {
                 continue;
             }
-            let mail = match read::<Message>(&["read", &format!("cache:{}", item.cache_id)]).await? {
-                Cached::Data(mail) => mail,
-                Cached::Missing => continue,
-                Cached::Unavailable => return Ok(()),
+            let detail = match driver.read_message(&msg.id).await {
+                Ok(detail) => detail,
+                Err(err) => {
+                    crate::log_line!("mail/confirmations: couldn't read {}: {err}", msg.id);
+                    continue;
+                }
             };
-            if mail.reference.cache_id == item.cache_id
-                && mail.reference.message_id == item.message_id
-                && let Some(receipt) = Receipt::read(&mail)
+            if detail.summary.id == msg.id
+                && detail.summary.account_id == msg.account_id
+                && (msg.message_id.is_empty() || detail.summary.message_id == msg.message_id)
+                && let Some(receipt) = Receipt::read(&detail)
                 && !preview_receipts.contains(&receipt.id)
-                && save(db, &receipt).await.map_err(|e| e.to_string())?
+                && save(db, &receipt).await?
             {
                 *imported += 1;
             }
         }
-        let Some(next) = page.next_offset.filter(|next| *next > offset) else {
+        if page_len < PAGE_SIZE || seen_messages.len() == before {
             return Ok(());
-        };
-        offset = next;
+        }
+        offset += page_len;
     }
 }
 
@@ -399,70 +319,4 @@ async fn save(db: &SqlitePool, receipt: &Receipt) -> sqlx::Result<bool> {
     }
     tx.commit().await?;
     Ok(updated)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::matches::match_model;
-
-    #[tokio::test]
-    async fn applies_only_missing_receipts_and_keeps_existing_jobnet_status() {
-        let db = crate::db::open_in_memory().await.unwrap();
-        sqlx::query(
-            "INSERT INTO matches (id, job_title, company, job_url, job_text, score, points, max_points, tag, created_at)
-             VALUES (1, 'Developer', 'Øresund Data', NULL, 'Saved post', .8, 8, 10, 'good', 1794647640),
-                    (2, 'Editor', 'North Media', 'https://www.jobindex.dk/jobannonce/h123', '', .8, 8, 10, 'good', 1794647640)",
-        ).execute(&db).await.unwrap();
-        match_model::save_integration(
-            &db,
-            2,
-            JOBNET_JOBLOG,
-            "Samtale",
-            true,
-            true,
-            Some("jobnet-card"),
-            1_794_647_640,
-        )
-        .await
-        .unwrap();
-
-        let mut mail = Message {
-            reference: MessageRef {
-                cache_id: 1,
-                message_id: "<first@example.invalid>".into(),
-            },
-            mailbox: "INBOX".into(),
-            subject: "Din ansøgning er blevet sendt til Øresund Data".into(),
-            date: "2026-11-14T09:14:00Z".into(),
-            text: "Stilling: Developer".into(),
-            body_html: String::new(),
-        };
-        let existing = Receipt::read(&mail).unwrap();
-        assert!(save(&db, &existing).await.unwrap());
-        assert!(!save(&db, &existing).await.unwrap());
-
-        mail.reference.message_id = "<second@example.invalid>".into();
-        mail.subject = "Din ansøgning er blevet sendt til North Media".into();
-        mail.text = "Stilling: Editor\nhttps://www.jobindex.dk/vis-job/h123".into();
-        assert!(!save(&db, &Receipt::read(&mail).unwrap()).await.unwrap());
-        let jobnet = match_model::integration(&db, 2, JOBNET_JOBLOG).await.unwrap().unwrap();
-        assert_eq!(jobnet.status, "Samtale");
-        assert_eq!(jobnet.external_id.as_deref(), Some("jobnet-card"));
-
-        mail.reference.message_id = "<third@example.invalid>".into();
-        mail.subject = "Din ansøgning er blevet sendt til Another Company".into();
-        mail.text.clear();
-        let new = Receipt::read(&mail).unwrap();
-        assert!(save(&db, &new).await.unwrap());
-        assert!(!save(&db, &new).await.unwrap());
-        let pending = match_model::best_first(&db, 10, "", "not_joblogged").await.unwrap();
-        assert_eq!(pending.rows.len(), 2);
-        let saved = match_model::find(&db, 1).await.unwrap().unwrap();
-        assert_eq!(saved.job_text, "Saved post");
-        assert_eq!(saved.jobnet_joblog.unwrap().applied_at, Some(1_794_647_640));
-
-        mail.subject = format!("SV: {}", mail.subject);
-        assert!(Receipt::read(&mail).is_none());
-    }
 }

@@ -156,7 +156,6 @@ pub struct ScanReport {
     pub posts_new: i64,
     /// New posts matched and saved.
     pub matched: usize,
-    pub inbox_imported: usize,
     /// Why a search's scan or a post's match failed, in words to show.
     pub problems: Vec<String>,
     /// Why the scan stopped before it was done (the user stayed busy), in words to show.
@@ -187,9 +186,6 @@ impl ScanReport {
         if let Some(why) = self.stopped.as_ref().filter(|_| self.scanned > 0) {
             said.push(' ');
             said.push_str(why);
-        }
-        if self.inbox_imported > 0 {
-            said.push_str(&format!(" Imported {} application(s) from TideMail.", self.inbox_imported));
         }
         if let Some(checked) = self.still_open.as_ref().filter(|checked| checked.did_anything()) {
             said.push(' ');
@@ -429,21 +425,6 @@ async fn scan_then_check_open(context: &Arc<Context>, started: Started) -> Resul
     }
     let mut report = Box::pin(scan_searches(context, started)).await?;
     if report.stopped.is_none() && started != Started::Setup {
-        let imported = tokio::select! {
-            result = Box::pin(running_work::timeout_unpaused(
-                Duration::from_secs(60),
-                super::tidemail::import(context.db(), &mut report.inbox_imported),
-            )) => result,
-            () = running_work::until_stop_asked() => {
-                report.stopped = Some(STOPPED_SCAN.into());
-                return Ok(report);
-            }
-        };
-        match imported {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => report.problems.push(why),
-            Err(_) => report.problems.push("Checking the TideMail Inbox timed out.".into()),
-        }
         super::scan_status::phase("checking_open").await;
         match Box::pin(still_open::check(context, still_open::PAUSE_BETWEEN_READS)).await {
             Ok(checked) => report.still_open = Some(checked),

@@ -18,4 +18,3 @@ pub mod scan_service;
 pub mod scan_status;
 pub mod scan_timeline;
 pub mod search_service;
-mod tidemail;

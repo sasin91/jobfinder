@@ -1,5 +1,7 @@
 //! Automatic reply outcome detection and status syncing:
 //!
+//! Imports application confirmations before looking up replies to the saved jobs.
+//!
 //! 1. Finds active saved matches (applied or open) with a company name.
 //! 2. Searches the active mail driver's inbox for replies mentioning those companies (skipping
 //!    Sent/Drafts/Trash folders, the user's own sent addresses, and already-processed messages).
@@ -10,6 +12,7 @@
 //!    update) and reports each change through JobFinder's notification system.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -20,6 +23,8 @@ use crate::context::Context;
 use crate::matches::{joblog, match_service};
 use crate::notifications::{self, Kind, Notice};
 use crate::service_error::ServiceError;
+
+mod confirmations;
 
 const MAX_COMPANIES_PER_SYNC: usize = 20;
 const MESSAGES_PER_COMPANY: usize = 8;
@@ -77,12 +82,14 @@ pub struct ReplyUpdate {
 pub struct ReplySyncReport {
     pub checked_companies: usize,
     pub checked_messages: usize,
+    #[serde(default)]
+    pub imported_applications: usize,
     pub updates: Vec<ReplyUpdate>,
 }
 
 impl ReplySyncReport {
     pub fn summary(&self) -> String {
-        if self.updates.is_empty() {
+        let mut summary = if self.updates.is_empty() {
             format!(
                 "Checked {} compan{} ({} new message{}): no new application outcomes to mark.",
                 self.checked_companies,
@@ -102,7 +109,15 @@ impl ReplySyncReport {
                 if self.updates.len() == 1 { "" } else { "es" },
                 parts.join("; ")
             )
+        };
+        if self.imported_applications > 0 {
+            summary.push_str(&format!(
+                " Imported {} application{} from the Inbox.",
+                self.imported_applications,
+                if self.imported_applications == 1 { "" } else { "s" },
+            ));
         }
+        summary
     }
 }
 
@@ -128,7 +143,7 @@ pub async fn sync_replies(context: &Context) -> Result<ReplySyncReport, ServiceE
 /// Best-effort variant for background scans: logs errors and never fails the scan.
 pub async fn sync_replies_quietly(context: &Context) {
     match sync_replies(context).await {
-        Ok(report) if !report.updates.is_empty() => {
+        Ok(report) if !report.updates.is_empty() || report.imported_applications > 0 => {
             crate::log_line!("mail/replies: {}", report.summary());
         }
         Ok(_) => {}
@@ -154,9 +169,39 @@ pub async fn sync_replies_with_manager(
     }
 
     let own_emails = own_account_emails(driver.as_ref()).await;
+    let mut report = ReplySyncReport::default();
+    match Box::pin(tokio::time::timeout(
+        Duration::from_secs(60),
+        confirmations::import(
+            context.db(),
+            driver.as_ref(),
+            &own_emails,
+            &mut report.imported_applications,
+        ),
+    ))
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => crate::log_line!("mail/confirmations: {}", err.message),
+        Err(_) => crate::log_line!("mail/confirmations: Checking for application confirmations timed out."),
+    }
+    if report.imported_applications > 0 {
+        notifications::tell(
+            context,
+            Notice {
+                kind: Kind::ApplicationReply,
+                title: "Applications imported from the Inbox".into(),
+                text: format!("{} added to Applied, not on Jobnet yet.", report.imported_applications),
+                link: "match".into(),
+                pops_up: true,
+            },
+        )
+        .await;
+    }
+
     let candidates = load_candidate_matches(context.db()).await?;
     if candidates.is_empty() {
-        return Ok(ReplySyncReport::default());
+        return Ok(report);
     }
 
     // Group candidate matches by normalized company core name, preserving priority order.
@@ -174,10 +219,7 @@ pub async fn sync_replies_with_manager(
         }
     }
 
-    let mut report = ReplySyncReport {
-        checked_companies: company_queries.len(),
-        ..Default::default()
-    };
+    report.checked_companies = company_queries.len();
     let mut seen_messages = HashSet::new();
     let mut latest_status_by_match: HashMap<i64, String> =
         candidates.iter().map(|m| (m.id, m.current_status.clone())).collect();
@@ -223,7 +265,12 @@ pub async fn sync_replies_with_manager(
                 continue;
             }
 
-            let Some(outcome) = classify_reply(&msg.subject, &reply_text) else {
+            let outcome = if confirmations::is_confirmation(&msg.subject, &reply_text) {
+                None
+            } else {
+                classify_reply(&msg.subject, &reply_text)
+            };
+            let Some(outcome) = outcome else {
                 // Record neutral/receipt emails so we don't re-read them on every scan.
                 record_processed(context.db(), &dedupe_key, None, "", "", &msg.from, &msg.subject).await?;
                 continue;
@@ -758,6 +805,34 @@ mod tests {
 
     struct FakeInboxDriver;
 
+    fn confirmation(already_applied: bool) -> MailMessageDetail {
+        let (id, employer, body) = if already_applied {
+            ("cache:81", "Mobilplan ApS", "https://www.jobindex.dk/vis-job/h123")
+        } else {
+            ("cache:80", "Øresund Data", "Stilling: Backendudvikler")
+        };
+        MailMessageDetail {
+            summary: MailMessageSummary {
+                id: id.into(),
+                message_id: format!("<{id}@example.invalid>"),
+                account_id: "1".into(),
+                account_name: "Main".into(),
+                mailbox: "Inbox".into(),
+                from: "receipt@example.invalid".into(),
+                to: "jonas@example.com".into(),
+                subject: format!("Din ansøgning er blevet sendt til {employer}"),
+                date: "2026-12-07T10:00:00Z".into(),
+                read: false,
+                starred: false,
+                has_attachment: false,
+                matched_tag: None,
+            },
+            text_body: body.into(),
+            text_source: "plain".into(),
+            html_body: String::new(),
+        }
+    }
+
     impl MailDriver for FakeInboxDriver {
         fn id(&self) -> &str {
             "fake"
@@ -798,10 +873,14 @@ mod tests {
         }
         fn search_inbox(&self, query: &InboxQuery) -> BoxFuture<'_, Result<Vec<MailMessageSummary>, MailError>> {
             let q = query.query.clone().unwrap_or_default().to_lowercase();
+            let mailbox = query.mailbox.clone();
             Box::pin(async move {
-                if q.contains("mobilplan") {
+                if q.contains("sendt til") && mailbox.as_deref() == Some("INBOX") {
+                    Ok(vec![confirmation(false).summary, confirmation(true).summary])
+                } else if q.contains("mobilplan") {
                     Ok(vec![MailMessageSummary {
                         id: "cache:79".to_string(),
+                        message_id: String::new(),
                         account_id: "1".to_string(),
                         account_name: "Main".to_string(),
                         mailbox: "Inbox".to_string(),
@@ -822,9 +901,13 @@ mod tests {
         fn read_message(&self, id: &str) -> BoxFuture<'_, Result<MailMessageDetail, MailError>> {
             let id = id.to_string();
             Box::pin(async move {
+                if matches!(id.as_str(), "cache:80" | "cache:81") {
+                    return Ok(confirmation(id == "cache:81"));
+                }
                 Ok(MailMessageDetail {
                     summary: MailMessageSummary {
                         id,
+                        message_id: String::new(),
                         account_id: "1".to_string(),
                         account_name: "Main".to_string(),
                         mailbox: "Inbox".to_string(),
@@ -839,19 +922,20 @@ mod tests {
                     },
                     text_body: "Hej Jonas, tak for din ansøgning. Vi må desværre meddele, at vi har valgt at gå videre med andre kandidater.".to_string(),
                     text_source: "plain".to_string(),
+                    html_body: String::new(),
                 })
             })
         }
     }
 
     #[tokio::test]
-    async fn sync_replies_marks_rejection_notifies_and_is_idempotent() {
+    async fn sync_imports_confirmations_and_marks_rejections_once() {
         let pool = crate::db::open_in_memory().await.unwrap();
         let context = Context::new(pool, Arc::new(Taxonomy::load()), KeyVault::with_key_in_memory());
 
         let match_id: i64 = sqlx::query_scalar(
             "INSERT INTO matches (job_title, company, job_url, job_text, score, points, max_points, tag, created_at)
-             VALUES ('Solution Architect', 'Mobilplan ApS', 'https://mobilplan.nu/jobs/1', 'Arch', 0.85, 85, 100, 'top', 1765100000)
+             VALUES ('Solution Architect', 'Mobilplan ApS', 'https://www.jobindex.dk/jobannonce/h123', 'Arch', 0.85, 85, 100, 'top', 1765100000)
              RETURNING id",
         )
         .fetch_one(context.db())
@@ -884,6 +968,7 @@ mod tests {
         .unwrap();
 
         let first = sync_replies_with_manager(&context, &manager).await.unwrap();
+        assert_eq!(first.imported_applications, 1);
         assert_eq!(first.updates.len(), 1);
         assert_eq!(first.updates[0].match_id, match_id);
         assert_eq!(first.updates[0].new_status, "Afslag");
@@ -910,14 +995,20 @@ mod tests {
 
         // Verify notification was raised with ApplicationReply kind and deep link to match.
         let notices = notification_model::newest(context.db()).await.unwrap();
-        assert_eq!(notices.len(), 1);
+        assert_eq!(notices.len(), 2);
         assert_eq!(notices[0].kind, Some(Kind::ApplicationReply));
         assert_eq!(notices[0].link, format!("match/{match_id}"));
         assert!(notices[0].title.contains("Afslag"));
 
         // Running sync a second time must be idempotent (no duplicate updates or notifications).
         let second = sync_replies_with_manager(&context, &manager).await.unwrap();
+        assert_eq!(second.imported_applications, 0);
         assert!(second.updates.is_empty());
-        assert_eq!(notification_model::newest(context.db()).await.unwrap().len(), 1);
+        assert_eq!(notification_model::newest(context.db()).await.unwrap().len(), 2);
+        let pending = crate::matches::match_model::best_first(context.db(), 10, "", "not_joblogged")
+            .await
+            .unwrap();
+        assert_eq!(pending.rows.len(), 1);
+        assert_eq!(pending.rows[0].job_title, "Backendudvikler");
     }
 }

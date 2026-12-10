@@ -170,10 +170,9 @@ Chrome (extensions page, Developer mode, "Load unpacked"); Settings, Jobnet exte
 folder and the steps. After an update, press
 Reload on the extension. Its manifest `key` fixes its ID, the one `src/extension.rs` lets in.
 
-Job scans can import Danish application confirmations from the Inbox already synced by
-[TideMail](https://github.com/allisonhere/tidemail/blob/v1.12.0/docs/cli.md#cached-inbox-reads).
-Enable `messages.search` and `messages.read` in TideMail's `agent_permissions` to use the import.
-New applications appear under **Applied, not on Jobnet yet** for review in **Opret joblog**.
+The email reply check also imports Danish application confirmations from the Inbox of your
+configured mail adapter. With TideMail, this reads messages already synced to its local
+cache. New applications appear under **Applied, not on Jobnet yet** for review in **Opret joblog**.
 
 ## Database
 

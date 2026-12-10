@@ -149,6 +149,8 @@ pub struct SendOutcome {
 pub struct InboxQuery {
     pub account: Option<String>,
     pub query: Option<String>,
+    pub mailbox: Option<String>,
+    pub offset: usize,
     /// Inclusive local date (`YYYY-MM-DD`).
     pub since: Option<String>,
     pub unread_only: bool,
@@ -159,6 +161,9 @@ pub struct InboxQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailMessageSummary {
     pub id: String,
+    /// The original Message-ID, when supplied by the adapter.
+    #[serde(skip)]
+    pub message_id: String,
     pub account_id: String,
     pub account_name: String,
     pub mailbox: String,
@@ -180,6 +185,8 @@ pub struct MailMessageDetail {
     pub summary: MailMessageSummary,
     pub text_body: String,
     pub text_source: String,
+    #[serde(skip)]
+    pub html_body: String,
 }
 
 /// Structured error returned by mail drivers and the mail manager.

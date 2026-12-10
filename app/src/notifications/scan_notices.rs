@@ -54,8 +54,7 @@ pub fn scan_ended(scanned: &Result<ScanReport, ServiceError>) -> Vec<Notice> {
 /// and nothing went wrong. A scan that found and matched nothing because each search or post
 /// failed is a failed one (all_failed).
 fn finished(report: &ScanReport) -> Option<Notice> {
-    let did_nothing =
-        report.scanned == 0 && report.matched == 0 && report.inbox_imported == 0 && report.problems.is_empty();
+    let did_nothing = report.scanned == 0 && report.matched == 0 && report.problems.is_empty();
     if did_nothing || report.stopped.as_deref() == Some(STOPPED_SCAN) {
         return None;
     }
@@ -69,7 +68,6 @@ fn finished(report: &ScanReport) -> Option<Notice> {
         });
     }
     let title = match report.posts_new {
-        0 if report.inbox_imported > 0 => "Job scan: applications imported".to_string(),
         0 => "Job scan: nothing new".to_string(),
         1 => "Job scan: 1 new post".to_string(),
         new => format!("Job scan: {new} new posts"),
@@ -79,13 +77,13 @@ fn finished(report: &ScanReport) -> Option<Notice> {
         title,
         text: report.summary(),
         link: SEARCHES_LINK.to_string(),
-        pops_up: report.posts_new > 0 || report.inbox_imported > 0,
+        pops_up: report.posts_new > 0,
     })
 }
 
 /// Whether something went wrong and nothing came of the scan: no post found, none matched.
 fn all_failed(report: &ScanReport) -> bool {
-    !report.problems.is_empty() && report.posts_found == 0 && report.matched == 0 && report.inbox_imported == 0
+    !report.problems.is_empty() && report.posts_found == 0 && report.matched == 0
 }
 
 /// "2 saved jobs have closed", when the still-open check after the scan found any.
