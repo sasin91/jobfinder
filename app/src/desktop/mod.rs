@@ -148,6 +148,7 @@ pub struct Shell {
     mail: mail_screen::State,
     writing: writing_screen::State,
     companies: companies_screen::State,
+    settings: settings_screen::State,
     notifications: notification_drawer::State,
     updates: updates::State,
     staged_update: Sender<Staged>,
@@ -187,6 +188,7 @@ pub enum Message {
     Email(mail_screen::Msg),
     Writing(writing_screen::Msg),
     Companies(companies_screen::Msg),
+    Settings(settings_screen::Msg),
     Notifications(notification_drawer::Msg),
     Update(updates::Msg),
     /// The bell was clicked: the drawer opens, or closes when open.
@@ -252,6 +254,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
         mail: mail_screen::State::default(),
         writing: writing_screen::State::default(),
         companies: companies_screen::State::default(),
+        settings: settings_screen::State::default(),
         notifications: notification_drawer::State::default(),
         updates: updates::State::default(),
         staged_update,
@@ -582,7 +585,9 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
                 Screen::Writing | Screen::WritingWizard => {
                     return Task::done(Message::Writing(writing_screen::Msg::Load));
                 }
-                Screen::Settings => {}
+                Screen::Settings => {
+                    return Task::done(Message::Settings(settings_screen::Msg::Load));
+                }
             }
         }
         Message::ToggleDrawer => {
@@ -737,6 +742,10 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
             let runner = shell.runner();
             return mail_screen::update(&mut shell.mail, msg, &runner).map(Message::Email);
         }
+        Message::Settings(msg) => {
+            let runner = shell.runner();
+            return settings_screen::update(&mut shell.settings, msg, &runner).map(Message::Settings);
+        }
         Message::Update(msg) => {
             let runner = shell.runner();
             return updates::update(&mut shell.updates, msg, &runner, &shell.staged_update).map(Message::Update);
@@ -888,7 +897,7 @@ fn view(shell: &Shell) -> Element<'_, Message> {
         Screen::TaskManager => task_manager::view(&shell.task_manager).map(Message::TaskManager),
         Screen::WritingWizard => writing_screen::wizard(&shell.writing).map(Message::Writing),
         Screen::Writing => writing_screen::view(&shell.writing).map(Message::Writing),
-        Screen::Settings => settings_screen::view(&shell.context, &shell.updates),
+        Screen::Settings => settings_screen::view(&shell.context, &shell.settings, &shell.updates),
         Screen::Taxonomy => taxonomy_screen::view(&shell.taxonomy).map(Message::Taxonomy),
         Screen::Setup => setup_screen::view(&shell.setup).map(Message::Setup),
         Screen::JoblogExtension => extension_screen::view(&shell.extension, &shell.context).map(Message::Extension),

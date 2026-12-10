@@ -66,6 +66,7 @@ pub struct SearchStep {
     pub id: i64,
     pub form: search_service::SearchForm,
     pub ranking_priorities: String,
+    pub auto_write_top: String,
     pub scan_summary: Option<String>,
     pub scan_problem: Option<String>,
     pub progress: super::progress::Progress,
@@ -105,9 +106,11 @@ pub async fn search_step(context: &Context) -> Result<SearchStep, ServiceError> 
         form.tailor_from_score = "101".to_string();
     }
     let ranking_priorities = ranking_priorities::read(&mut *context.db().acquire().await?).await?;
+    let auto_write_top = scan_service::auto_write_top(context.db()).await?.to_string();
     Ok(SearchStep {
         id: search.map_or(0, |s| s.id),
         ranking_priorities,
+        auto_write_top,
         scan_summary,
         scan_problem: scan_service::scan_problem(context).await?,
         progress: super::progress::read(context.db()).await?,
@@ -139,13 +142,30 @@ pub async fn save_search(
     current: &SearchStep,
     mut form: search_service::SearchForm,
     priorities: &str,
+    auto_write_top: &str,
 ) -> Result<(), search_service::SaveError> {
     use search_service::SaveError;
 
     form.active = "1".into();
-    let fields = search_service::checked(&form).map_err(SaveError::Invalid)?;
-    let priorities =
-        ranking_priorities::Priorities::checked(priorities).map_err(|why| SaveError::Invalid(vec![why.message]))?;
+    let mut errors = match search_service::checked(&form) {
+        Ok(_) => Vec::new(),
+        Err(errs) => errs,
+    };
+    let fields = search_service::checked(&form);
+    let priorities = ranking_priorities::Priorities::checked(priorities);
+    if let Err(why) = &priorities {
+        errors.push(why.message.clone());
+    }
+    let auto_write_top = scan_service::parse_auto_write_top(auto_write_top);
+    if let Err(why) = &auto_write_top {
+        errors.push(why.clone());
+    }
+    if !errors.is_empty() {
+        return Err(SaveError::Invalid(errors));
+    }
+    let fields = fields.expect("checked above");
+    let priorities = priorities.expect("checked above");
+    let auto_write_top = auto_write_top.expect("checked above");
     async {
         let mut tx = crate::db::write_transaction(context.db()).await?;
         let id = current.id;
@@ -161,6 +181,7 @@ pub async fn save_search(
             job_scan_model::save_in(&mut tx, id, &fields, chrono::Utc::now().timestamp()).await?;
         }
         priorities.save(&mut tx).await?;
+        scan_service::save_auto_write_top_in(&mut tx, auto_write_top).await?;
         tx.commit().await?;
         Ok(())
     }

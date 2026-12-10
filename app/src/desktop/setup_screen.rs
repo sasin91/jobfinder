@@ -87,6 +87,7 @@ pub struct State {
     said: Option<(Health, String)>,
     search_form: SearchForm,
     ranking_priorities: String,
+    auto_write_top: String,
     search_dirty: bool,
     search_errors: Vec<String>,
     search_profile_open: bool,
@@ -126,6 +127,7 @@ pub enum Msg {
     SearchRemote(bool),
     SearchSite(&'static str, bool),
     SearchThreshold(String),
+    SearchAutoWriteTop(String),
     ToggleSearchProfile,
     CompanyName(String),
     CompanyPage(String),
@@ -223,6 +225,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 if !state.search_dirty {
                     state.search_form = steps.search.form.clone();
                     state.ranking_priorities = steps.search.ranking_priorities.clone();
+                    state.auto_write_top = steps.search.auto_write_top.clone();
                 }
             }
             if let Err(why) = &steps {
@@ -255,11 +258,12 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 let steps = Arc::clone(steps);
                 let form = state.search_form.clone();
                 let priorities = state.ranking_priorities.clone();
+                let auto_write_top = state.auto_write_top.clone();
                 state.busy = true;
                 state.search_errors.clear();
                 return runner.run(
                     move |context| async move {
-                        setup_steps::save_search(&context, &steps.search, form, &priorities)
+                        setup_steps::save_search(&context, &steps.search, form, &priorities, &auto_write_top)
                             .await
                             .map_err(|e| match e {
                                 SaveError::Invalid(why) => why,
@@ -294,6 +298,10 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         }
         Msg::SearchThreshold(value) => {
             state.search_form.tailor_from_score = value;
+            state.search_dirty = true;
+        }
+        Msg::SearchAutoWriteTop(value) => {
+            state.auto_write_top = value;
             state.search_dirty = true;
         }
         Msg::ToggleSearchProfile => state.search_profile_open = !state.search_profile_open,
@@ -762,7 +770,12 @@ fn search_step<'a>(step: &'a setup_steps::SearchStep, state: &'a State) -> Eleme
         widgets::field(
             "Minimum match score for automatic writing",
             input("0–101", &form.tailor_from_score, Msg::SearchThreshold),
-            Some("Matches at or above this score (0–100) get a tailored résumé and application. Enter 101 to write them manually."),
+            Some("Matches at or above this score (0–100) qualify for automatic writing after a scan finishes. Enter 101 to write them manually."),
+        ),
+        widgets::field(
+            "Top matches to auto-write per scan",
+            input("3", &state.auto_write_top, Msg::SearchAutoWriteTop),
+            Some("After matching all posts in a scan, JobFinder writes tailored résumés and applications for up to this many top qualifying matches (default 3; 0 turns automatic writing off)."),
         ),
     ]
     .spacing(14);

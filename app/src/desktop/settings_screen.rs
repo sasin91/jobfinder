@@ -1,14 +1,100 @@
-//! The Settings screen: the settings pages, each opening its screen, and where the app's data is.
+//! The Settings screen: the settings pages, each opening its screen, scan writing preferences,
+//! and where the app's data is.
 
-use iced::widget::{Column, button, column, container, row, space, text};
-use iced::{Center, Element, Fill};
+use iced::widget::{Column, button, column, container, row, space, text, text_input};
+use iced::{Center, Element, Fill, Task};
 
-use super::{GAP, Message, Screen};
-use super::{style, updates};
+use super::{GAP, Message, Runner, Screen, style, updates, widgets};
 use crate::context::Context;
+use crate::dashboard::Health;
+use crate::job_scan::scan_service;
 
 /// The padding inside a card.
 const CARD_PADDING: f32 = 16.0;
+const COUNT_WIDTH: f32 = 90.0;
+
+#[derive(Default)]
+pub struct State {
+    auto_write_top: String,
+    loaded: bool,
+    busy: bool,
+    status: Option<(Health, String)>,
+}
+
+#[derive(Clone)]
+pub enum Msg {
+    Load,
+    Loaded(Result<i64, String>),
+    EditAutoWriteTop(String),
+    SaveAutoWriteTop,
+    SavedAutoWriteTop(Result<i64, String>),
+}
+
+pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
+    match msg {
+        Msg::Load => {
+            state.busy = true;
+            return runner.run(
+                |context| async move { scan_service::auto_write_top(context.db()).await.map_err(|e| e.to_string()) },
+                |answer| Msg::Loaded(answer.and_then(|r| r)),
+            );
+        }
+        Msg::Loaded(result) => {
+            state.busy = false;
+            match result {
+                Ok(limit) => {
+                    state.auto_write_top = limit.to_string();
+                    state.loaded = true;
+                }
+                Err(why) => state.status = Some((Health::Attention, why)),
+            }
+        }
+        Msg::EditAutoWriteTop(value) => {
+            state.auto_write_top = value;
+            state.status = None;
+        }
+        Msg::SaveAutoWriteTop if !state.busy => {
+            let limit = match scan_service::parse_auto_write_top(&state.auto_write_top) {
+                Ok(limit) => limit,
+                Err(why) => {
+                    state.status = Some((Health::Attention, why));
+                    return Task::none();
+                }
+            };
+            state.busy = true;
+            state.status = None;
+            return runner.run(
+                move |context| async move {
+                    scan_service::save_auto_write_top(context.db(), limit)
+                        .await
+                        .map(|()| limit)
+                        .map_err(|e| e.message)
+                },
+                |answer| Msg::SavedAutoWriteTop(answer.and_then(|r| r)),
+            );
+        }
+        Msg::SavedAutoWriteTop(result) => {
+            state.busy = false;
+            match result {
+                Ok(limit) => {
+                    state.auto_write_top = limit.to_string();
+                    state.loaded = true;
+                    let text = if limit == 0 {
+                        "Saved. Automatic writing after scans is turned off.".to_string()
+                    } else {
+                        format!(
+                            "Saved. Scans will write résumés and applications for the top {limit} qualifying match(es)."
+                        )
+                    };
+                    state.status = Some((Health::Ready, text));
+                }
+                Err(why) => state.status = Some((Health::Attention, why)),
+            }
+        }
+        _ => {}
+    }
+    Task::none()
+}
 
 /// The settings pages: label, what it sets, and its screen.
 const PAGES: [(&str, &str, Screen); 9] = [
@@ -55,13 +141,40 @@ const PAGES: [(&str, &str, Screen); 9] = [
     ),
 ];
 
-pub fn view<'a>(context: &'a Context, update: &'a updates::State) -> Element<'a, Message> {
+pub fn view<'a>(context: &'a Context, state: &'a State, update: &'a updates::State) -> Element<'a, Message> {
     let mut pages = Column::new();
     for (index, (label, note, screen)) in PAGES.iter().enumerate() {
         if index > 0 {
             pages = pages.push(container(space()).width(Fill).height(1).style(style::divider));
         }
         pages = pages.push(page_row(label, note, *screen));
+    }
+    let mut scan_writing = column![
+        text("Top matches to auto-write per scan")
+            .font(style::semibold())
+            .size(style::BODY_SIZE),
+        row![
+            text_input("3", &state.auto_write_top)
+                .on_input(|v| Message::Settings(Msg::EditAutoWriteTop(v)))
+                .on_submit(Message::Settings(Msg::SaveAutoWriteTop))
+                .size(style::BODY_SIZE)
+                .padding(8)
+                .width(COUNT_WIDTH)
+                .style(style::text_field),
+            button(text("Save").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && state.loaded).then_some(Message::Settings(Msg::SaveAutoWriteTop))),
+        ]
+        .spacing(10)
+        .align_y(Center),
+        text("After matching all posts in a scan, JobFinder writes tailored résumés and applications for up to this many top qualifying matches (default 3; 0 turns automatic writing off).")
+            .size(style::CAPTION_SIZE)
+            .style(style::secondary),
+    ]
+    .spacing(6)
+    .padding([12.0, CARD_PADDING]);
+    if let Some((health, message)) = &state.status {
+        scan_writing = scan_writing.push(widgets::message_bar(*health, message.as_str()));
     }
     let database = if context.database.path.is_empty() {
         "In memory".to_string()
@@ -84,6 +197,8 @@ pub fn view<'a>(context: &'a Context, update: &'a updates::State) -> Element<'a,
         .spacing(4),
         updates::view(update).map(Message::Update),
         container(pages).width(Fill).style(style::card),
+        text("Automatic writing").font(style::semibold()).size(style::SECTION_SIZE),
+        container(scan_writing).width(Fill).style(style::card),
         text("Your data").font(style::semibold()).size(style::SECTION_SIZE),
         container(data).width(Fill).style(style::card),
     ]

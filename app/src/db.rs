@@ -99,6 +99,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0028_mail_reply_tracking",
         include_str!("../migrations/0028_mail_reply_tracking.sql"),
     ),
+    (
+        "0029_auto_write_top_matches",
+        include_str!("../migrations/0029_auto_write_top_matches.sql"),
+    ),
 ];
 
 // The Inbox preview used IMAP as its initial source. Preserve the exact DDL recorded in

@@ -9,9 +9,11 @@
 //! when the key picked for evaluating job posts is OpenAI's. So a scan needs no OpenAI key: on
 //! any other model (the one on this computer too) it reads the sites it knows only. Each new
 //! post is fetched, read and matched with the profile like a post on the match page
-//! (match_service), saved as a match, and from the search's tailor_from_score up its tailored
-//! résumé and application are written right away, so both are ready in the match's Apply
-//! dialog.
+//! (match_service) and saved as a match. Once every search and post in the scan has been matched,
+//! the scan picks the top N qualifying matches (default 3, configurable in Settings and Setup;
+//! scoring at least the search's tailor_from_score or from a followed company set to auto-write,
+//! and without a blocking disqualifier) and writes their tailored résumé and application so both
+//! are ready in the match's Apply dialog.
 //!
 //! It matches the posts as background work should: with a pause between two (each keeps the
 //! model busy for minutes), and waiting while a game runs (game_mode), or going on with their cloud
@@ -54,6 +56,64 @@ const SIGNED_IN_TERMS: usize = 2;
 
 /// New posts one scan of a search adds (and matches), at most; the rest wait for the next.
 pub const POSTS_PER_SCAN: usize = 15;
+
+/// How many top qualifying matches a scan automatically writes a tailored résumé and application
+/// for after matching finishes, by default.
+pub const DEFAULT_AUTO_WRITE_TOP: i64 = 3;
+
+/// Upper bound accepted for the "auto-write top N matches" scan setting.
+pub const MAX_AUTO_WRITE_TOP: i64 = 100;
+
+/// Parses the "auto-write top N matches" input (0 turns automatic writing off).
+pub fn parse_auto_write_top(input: &str) -> Result<i64, String> {
+    match input.trim().parse::<i64>() {
+        Ok(n) if (0..=MAX_AUTO_WRITE_TOP).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "Enter a whole number from 0 to {MAX_AUTO_WRITE_TOP} (0 turns automatic writing off)."
+        )),
+    }
+}
+
+/// How many top qualifying matches a scan automatically writes documents for (default 3; 0 = off).
+pub async fn auto_write_top(db: &sqlx::SqlitePool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT auto_write_top_matches FROM scan_preferences WHERE id = 1")
+        .fetch_one(db)
+        .await
+}
+
+/// Saves how many top qualifying matches a scan automatically writes documents for.
+pub async fn save_auto_write_top(db: &sqlx::SqlitePool, limit: i64) -> Result<(), ServiceError> {
+    if !(0..=MAX_AUTO_WRITE_TOP).contains(&limit) {
+        return Err(ServiceError::new(
+            ErrorKind::Invalid,
+            format!("Enter a whole number from 0 to {MAX_AUTO_WRITE_TOP} (0 turns automatic writing off)."),
+        ));
+    }
+    sqlx::query("UPDATE scan_preferences SET auto_write_top_matches = ?1 WHERE id = 1")
+        .bind(limit)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Saves how many top qualifying matches a scan automatically writes documents for, inside an
+/// existing write transaction.
+pub async fn save_auto_write_top_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    limit: i64,
+) -> Result<(), ServiceError> {
+    if !(0..=MAX_AUTO_WRITE_TOP).contains(&limit) {
+        return Err(ServiceError::new(
+            ErrorKind::Invalid,
+            format!("Enter a whole number from 0 to {MAX_AUTO_WRITE_TOP} (0 turns automatic writing off)."),
+        ));
+    }
+    sqlx::query("UPDATE scan_preferences SET auto_write_top_matches = ?1 WHERE id = 1")
+        .bind(limit)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
 
 /// The pause between two posts' matches (ten seconds), so the graphics card and processor rest
 /// between long model calls instead of running flat out for the whole scan.
@@ -156,6 +216,8 @@ pub struct ScanReport {
     pub posts_new: i64,
     /// New posts matched and saved.
     pub matched: usize,
+    /// Top qualifying matches whose tailored résumé and/or application were written after matching.
+    pub tailored: usize,
     /// Why a search's scan or a post's match failed, in words to show.
     pub problems: Vec<String>,
     /// Why the scan stopped before it was done (the user stayed busy), in words to show.
@@ -175,6 +237,9 @@ impl ScanReport {
         };
         if self.scanned == 0 && self.matched > 0 {
             said.push_str(&format!(" {} post(s) an earlier scan left were matched.", self.matched));
+        }
+        if self.scanned == 0 && self.tailored > 0 {
+            said.push_str(&format!(" {} top match(es) tailored.", self.tailored));
         }
         let mut shown = HashSet::new();
         for problem in &self.problems {
@@ -205,8 +270,13 @@ impl ScanReport {
             };
         }
         let searches = if self.scanned == 1 { "search" } else { "searches" };
+        let tailored = if self.tailored > 0 {
+            format!(", {} tailored", self.tailored)
+        } else {
+            String::new()
+        };
         format!(
-            "Scanned {} {searches}: {} posts found, {} new, {} matched.",
+            "Scanned {} {searches}: {} posts found, {} new, {} matched{tailored}.",
             self.scanned, self.posts_found, self.posts_new, self.matched
         )
     }
@@ -465,65 +535,142 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
     } else {
         model::unfinished_posts(db, stopped_before).await?
     };
-    if !matching.match_posts(&context, unfinished, &mut report).await {
-        return Ok(report);
-    }
-    let mut searches = model::scannable(db).await?;
-    if started == Started::Setup {
-        searches.truncate(1);
-    }
-    let search_count = searches.len();
-    for (index, search_id) in searches.into_iter().enumerate() {
-        super::scan_status::phase("searching").await;
-        super::scan_status::searches(index, search_count).await;
-        running_work::until_resumed().await;
-        if running_work::stop_asked() {
-            report.stopped = Some(STOPPED_SCAN.to_string());
-            break;
+    if matching.match_posts(&context, unfinished, &mut report).await {
+        let mut searches = model::scannable(db).await?;
+        if started == Started::Setup {
+            searches.truncate(1);
         }
-        let now = chrono::Utc::now().timestamp();
-        let scanned_before = now - started.min_seconds_between_scans();
-        let Some(run_id) = model::start_run(db, search_id, scanned_before, now).await? else {
-            report.skipped += 1;
-            continue;
-        };
-        report.scanned += 1;
-        let Some(search) = model::find(db, search_id).await? else {
-            continue;
-        };
-        let found = match search_posts(&context, web, &search, run_id).await {
-            Ok(found) => found,
-            Err(why) => {
-                report.problems.push(format!("{}: {why}", search.name));
-                continue;
+        let search_count = searches.len();
+        for (index, search_id) in searches.into_iter().enumerate() {
+            super::scan_status::phase("searching").await;
+            super::scan_status::searches(index, search_count).await;
+            running_work::until_resumed().await;
+            if running_work::stop_asked() {
+                report.stopped = Some(STOPPED_SCAN.to_string());
+                break;
             }
-        };
-        report.posts_found += found.posts_found;
-        report.posts_new += found.new_posts.len() as i64;
-        if let Some(problem) = found.problem {
-            report.problems.push(format!("{}: {problem}", search.name));
+            let now = chrono::Utc::now().timestamp();
+            let scanned_before = now - started.min_seconds_between_scans();
+            let Some(run_id) = model::start_run(db, search_id, scanned_before, now).await? else {
+                report.skipped += 1;
+                continue;
+            };
+            report.scanned += 1;
+            let Some(search) = model::find(db, search_id).await? else {
+                continue;
+            };
+            let found = match search_posts(&context, web, &search, run_id).await {
+                Ok(found) => found,
+                Err(why) => {
+                    report.problems.push(format!("{}: {why}", search.name));
+                    continue;
+                }
+            };
+            report.posts_found += found.posts_found;
+            report.posts_new += found.new_posts.len() as i64;
+            if let Some(problem) = found.problem {
+                report.problems.push(format!("{}: {problem}", search.name));
+            }
+            let posts = if started == Started::Setup {
+                found.new_posts.into_iter().take(3).collect()
+            } else {
+                found.new_posts
+            };
+            if !matching.match_posts(&context, posts, &mut report).await {
+                break;
+            }
         }
-        let posts = if started == Started::Setup {
-            found.new_posts.into_iter().take(3).collect()
-        } else {
-            found.new_posts
-        };
-        if !matching.match_posts(&context, posts, &mut report).await {
-            break;
+        if report.stopped.is_none() {
+            super::scan_status::searches(search_count, search_count).await;
         }
     }
-    if report.stopped.is_none() {
-        super::scan_status::searches(search_count, search_count).await;
-    }
+    matching.write_top_matches(&context, &mut report).await;
     Ok(report)
 }
 
+/// Whether matching a post writes its tailored résumé and application right away (ad-hoc single
+/// post) or defers writing until the scan has matched every post and picked its top N.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Immediate,
+    Deferred,
+}
+
+/// A qualifying match discovered during a scan, waiting for the post-match top-N writing pass.
+#[derive(Debug, Clone, PartialEq)]
+struct WriteCandidate {
+    post_id: i64,
+    run_id: Option<i64>,
+    match_id: i64,
+    score: f64,
+    ranking_score: f64,
+    company_auto: bool,
+    override_floor: f64,
+    from_scan_run: bool,
+    needs_writing: bool,
+}
+
+impl WriteCandidate {
+    fn effective_rank(&self) -> f64 {
+        self.ranking_score.max(self.override_floor)
+    }
+}
+
+/// What matching one post produced.
+enum MatchOutcome {
+    Skipped,
+    Matched(Option<WriteCandidate>),
+}
+
+/// Deduplicates scan candidates by `match_id`, ranks those still needing documents best-first
+/// (respecting ranking priorities and followed-company score overrides), and splits them into
+/// `(top_to_write, remaining_good)`.
+fn select_top_candidates(candidates: Vec<WriteCandidate>, limit: usize) -> (Vec<WriteCandidate>, Vec<WriteCandidate>) {
+    let mut by_match: std::collections::HashMap<i64, WriteCandidate> = std::collections::HashMap::new();
+    for candidate in candidates {
+        match by_match.get_mut(&candidate.match_id) {
+            Some(existing) => {
+                existing.from_scan_run |= candidate.from_scan_run;
+                existing.needs_writing &= candidate.needs_writing;
+                existing.company_auto |= candidate.company_auto;
+                if candidate.override_floor > existing.override_floor {
+                    existing.override_floor = candidate.override_floor;
+                }
+                if candidate.ranking_score > existing.ranking_score {
+                    existing.ranking_score = candidate.ranking_score;
+                }
+                if existing.run_id.is_none() {
+                    existing.run_id = candidate.run_id;
+                }
+            }
+            None => {
+                by_match.insert(candidate.match_id, candidate);
+            }
+        }
+    }
+    let (mut eligible, mut rest): (Vec<_>, Vec<_>) = by_match.into_values().partition(|c| c.needs_writing);
+    eligible.sort_by(|a, b| {
+        b.effective_rank()
+            .total_cmp(&a.effective_rank())
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.company_auto.cmp(&a.company_auto))
+            .then_with(|| b.match_id.cmp(&a.match_id))
+    });
+    let split = limit.min(eligible.len());
+    let overflow = eligible.split_off(split);
+    rest.extend(overflow);
+    (eligible, rest)
+}
+
 /// A scan's matching of posts, one after another: the profile, read for the first post and kept
-/// for the rest, whether a post was taken up yet (the pause comes between two), and until when
-/// posts are taken up (Started::time_limit; the time the scan was paused isn't counted).
+/// for the rest, whether a post was taken up yet (the pause comes between two), until when posts
+/// are taken up (Started::time_limit; the time the scan was paused isn't counted), and the
+/// qualifying matches collected for the postponed top-N writing pass.
 struct Matching {
     cv: Option<ProfileCv>,
     started_one: bool,
+    candidates: Vec<WriteCandidate>,
+    pause_between: Duration,
 
     clock: running_work::Clock,
     time_limit: Duration,
@@ -534,6 +681,8 @@ impl Matching {
         Matching {
             cv: None,
             started_one: false,
+            candidates: Vec::new(),
+            pause_between: PAUSE_BETWEEN_POSTS,
 
             clock: running_work::Clock::start(),
             time_limit: started.time_limit(),
@@ -541,7 +690,8 @@ impl Matching {
     }
 
     /// Matches posts into report, each after make_way and within POST_TIME_LIMIT, saying each
-    /// one's start and end in the log. False when the scan should stop (out of time, or the user
+    /// one's start and end in the log. Qualifying matches are queued in `self.candidates` instead
+    /// of writing documents right away. False when the scan should stop (out of time, or the user
     /// stayed busy; report.stopped says so), the posts left waiting for the next scan.
     async fn match_posts(&mut self, context: &Arc<Context>, post_ids: Vec<i64>, report: &mut ScanReport) -> bool {
         let count = post_ids.len();
@@ -561,11 +711,16 @@ impl Matching {
                     .await;
             let minutes = began.elapsed().as_secs_f64() / 60.0;
             match matched {
-                Ok(Ok(true)) => {
+                Ok(Ok(MatchOutcome::Matched(candidate))) => {
                     crate::say!("job_scan: post {post_id}: matched ({minutes:.1} min).");
                     report.matched += 1;
+                    if let Some(candidate) = candidate {
+                        self.candidates.push(candidate);
+                    }
                 }
-                Ok(Ok(false)) => crate::say!("job_scan: post {post_id}: nothing to match ({minutes:.1} min)."),
+                Ok(Ok(MatchOutcome::Skipped)) => {
+                    crate::say!("job_scan: post {post_id}: nothing to match ({minutes:.1} min).")
+                }
                 Ok(Err(e)) => {
                     crate::log_line!("job_scan: post {post_id}: failed ({minutes:.1} min): {}", e.message);
                     report.problems.push(e.message);
@@ -583,6 +738,126 @@ impl Matching {
         true
     }
 
+    /// Writes tailored résumés and applications for the top N qualifying matches collected during
+    /// this scan (after every search and post has been matched), then delivers good-match
+    /// notifications for all kept qualifying matches.
+    async fn write_top_matches(&mut self, context: &Arc<Context>, report: &mut ScanReport) {
+        let candidates = std::mem::take(&mut self.candidates);
+        if candidates.is_empty() {
+            return;
+        }
+        let db = context.db();
+        let limit = match auto_write_top(db).await {
+            Ok(limit) => limit.max(0) as usize,
+            Err(e) => {
+                crate::log_line!("job_scan: could not read auto_write_top_matches preference: {e}");
+                DEFAULT_AUTO_WRITE_TOP as usize
+            }
+        };
+        let (to_write, mut to_notify) = select_top_candidates(candidates, limit);
+        if report.stopped.is_some() || to_write.is_empty() || !has_writing_model(context).await {
+            to_notify.extend(to_write);
+            notify_good_matches(context, to_notify).await;
+            return;
+        }
+        let total = to_write.len();
+        crate::say!("job_scan: writing documents for top {total} qualifying match(es).");
+        let mut iter = to_write.into_iter().enumerate();
+        while let Some((index, candidate)) = iter.next() {
+            super::scan_status::phase("writing_documents").await;
+            super::scan_status::posts(index, total).await;
+            if let Err(why) = self.make_way(context).await {
+                crate::say!("job_scan: {why}");
+                report.stopped = Some(why);
+                to_notify.push(candidate);
+                to_notify.extend(iter.map(|(_, remaining)| remaining));
+                break;
+            }
+            let Ok(Some(saved)) = match_model::find(db, candidate.match_id).await else {
+                continue;
+            };
+            if saved.rejected_at.is_some()
+                || dismissed_meanwhile(context, candidate.post_id, candidate.match_id)
+                    .await
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let timeline = Timeline {
+                db,
+                run_id: candidate.run_id,
+                post_id: Some(candidate.post_id),
+            };
+            crate::say!(
+                "job_scan: match {} ({} of {total}): writing résumé and application.",
+                candidate.match_id,
+                index + 1
+            );
+            let began = Instant::now();
+            let outcome = running_work::timeout_unpaused(
+                POST_TIME_LIMIT,
+                write_documents_for_match(context, &saved, timeline),
+            )
+            .await;
+            let minutes = began.elapsed().as_secs_f64() / 60.0;
+            match outcome {
+                Ok((wrote_any, errors)) => {
+                    if wrote_any {
+                        report.tailored += 1;
+                    }
+                    if !errors.is_empty() {
+                        let joined = errors.join(" ");
+                        crate::log_line!(
+                            "job_scan: match {}: writing finished with error(s) ({minutes:.1} min): {joined}",
+                            candidate.match_id
+                        );
+                        let now = chrono::Utc::now().timestamp();
+                        if let Err(e) = model::set_status(
+                            db,
+                            candidate.post_id,
+                            MATCHED,
+                            &joined,
+                            Some(candidate.match_id),
+                            &FoundAbout::default(),
+                            now,
+                        )
+                        .await
+                        {
+                            crate::log_line!(
+                                "job_scan: could not save writing error for post {}: {e}",
+                                candidate.post_id
+                            );
+                        }
+                    } else if wrote_any {
+                        crate::say!(
+                            "job_scan: match {}: documents written ({minutes:.1} min).",
+                            candidate.match_id
+                        );
+                    }
+                }
+                Err(_) => {
+                    let why = format!(
+                        "Writing documents for match {} took more than {} minutes, so it was left.",
+                        candidate.match_id,
+                        POST_TIME_LIMIT.as_secs() / 60
+                    );
+                    crate::log_line!("job_scan: {why}");
+                    report.problems.push(why);
+                }
+            }
+            let kept = !dismissed_meanwhile(context, candidate.post_id, candidate.match_id)
+                .await
+                .unwrap_or(false);
+            if kept && candidate.from_scan_run {
+                notifications::tell(context, scan_notices::good_match(&saved)).await;
+            }
+        }
+        if report.stopped.is_none() {
+            super::scan_status::posts(total, total).await;
+        }
+        notify_good_matches(context, to_notify).await;
+    }
+
     /// Waits PAUSE_BETWEEN_POSTS after a post, then while a game runs (game_mode), for at
     /// most BUSY_GIVE_UP and never past the scan's time limit; unless the cloud key stands in
     /// meanwhile (stand_in), which goes on at once. Err says why the scan stops: out of time
@@ -595,9 +870,9 @@ impl Matching {
             return stopped();
         }
         let left = self.time_left()?;
-        if self.started_one {
+        if self.started_one && !self.pause_between.is_zero() {
             tokio::select! {
-                () = tokio::time::sleep(PAUSE_BETWEEN_POSTS.min(left)) => {}
+                () = tokio::time::sleep(self.pause_between.min(left)) => {}
                 () = running_work::until_stop_asked() => return stopped(),
             }
         }
@@ -651,16 +926,66 @@ pub struct ProfileCv {
 }
 
 /// Matches a post with the profile, read on the first post of a scan and kept for the rest.
+/// Writing is deferred until the scan has matched every post.
 async fn match_post_once_read(
     context: &Arc<Context>,
     post_id: i64,
     cv: &mut Option<ProfileCv>,
-) -> Result<bool, ServiceError> {
+) -> Result<MatchOutcome, ServiceError> {
     let cv = match cv {
         Some(cv) => cv,
         None => cv.insert(profile_cv(context).await?),
     };
-    match_post_with(context, post_id, cv, None).await
+    match_post_with(context, post_id, cv, None, WriteMode::Deferred).await
+}
+
+/// Whether at least one writing model (résumé or application) is configured.
+async fn has_writing_model(context: &Context) -> bool {
+    let resume = matches!(llm_key::llm_settings(context, RESUME).await, Ok(Some(_)));
+    let application = matches!(llm_key::llm_settings(context, APPLICATION).await, Ok(Some(_)));
+    resume || application
+}
+
+/// Writes the tailored résumé and application for a saved match, returning whether at least one
+/// document was written and any error messages encountered.
+async fn write_documents_for_match(
+    context: &Arc<Context>,
+    saved: &match_model::SavedMatch,
+    timeline: Timeline<'_>,
+) -> (bool, Vec<String>) {
+    let mut wrote_any = false;
+    let mut errors = Vec::new();
+    for kind in [RESUME, APPLICATION] {
+        match write_document(context, saved, kind, timeline).await {
+            WriteOutcome::Written => wrote_any = true,
+            WriteOutcome::Skipped => {}
+            WriteOutcome::Failed(why) => errors.push(why),
+        }
+    }
+    (wrote_any, errors)
+}
+
+/// Sends good-match notifications for scan-discovered matches that were not already notified.
+async fn notify_good_matches(context: &Context, candidates: Vec<WriteCandidate>) {
+    let db = context.db();
+    for candidate in candidates {
+        if !candidate.from_scan_run {
+            continue;
+        }
+        let Ok(Some(saved)) = match_model::find(db, candidate.match_id).await else {
+            continue;
+        };
+        if saved.rejected_at.is_some() {
+            continue;
+        }
+        if dismissed_meanwhile(context, candidate.post_id, candidate.match_id)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        notifications::tell(context, scan_notices::good_match(&saved)).await;
+    }
 }
 
 /// The profile read once for a whole scan, rather than once per post.
@@ -1235,30 +1560,37 @@ fn skip_line(post: &RecentPost) -> String {
 /// is now. Ok(true) when it is matched and saved.
 pub async fn match_post(context: Arc<Context>, post_id: i64) -> Result<bool, ServiceError> {
     let cv = profile_cv(&context).await?;
-    match_post_with(&context, post_id, &cv, None).await
+    Ok(matches!(
+        match_post_with(&context, post_id, &cv, None, WriteMode::Immediate).await?,
+        MatchOutcome::Matched(_)
+    ))
 }
 
-/// Matches a found post with the profile and saves the match; from the search's
-/// tailor_from_score up, writes the tailored résumé and the application too (on the keys picked
-/// for them). The post's status says how it went (matched, not_a_job, failed with why). Ok(true)
-/// when it is matched. sent is the post as the user's browser showed it, when the extension sent
-/// it: it isn't fetched again then.
+/// Matches a found post with the profile and saves the match. In `WriteMode::Immediate` (ad-hoc
+/// single post), writes the tailored résumé and application right away when eligible; in
+/// `WriteMode::Deferred` (inside a scan), returns a `WriteCandidate` so the scan can write for
+/// its top N qualifying matches once all posts have been matched.
 async fn match_post_with(
     context: &Arc<Context>,
     post_id: i64,
     cv: &ProfileCv,
     sent: Option<page_reader::Page>,
-) -> Result<bool, ServiceError> {
+    write_mode: WriteMode,
+) -> Result<MatchOutcome, ServiceError> {
     let db = context.db();
     let Some(post) = model::for_matching(db, post_id).await? else {
-        return Ok(false);
+        return Ok(MatchOutcome::Skipped);
     };
     if !claim(context, post_id).await? {
-        return Ok(false);
+        return Ok(MatchOutcome::Skipped);
     }
     let url = post.url.clone();
     let list = Arc::clone(&context.running);
-    let matching = list.run(WorkKind::Matching, url, match_claimed(context, post_id, post, cv, sent));
+    let matching = list.run(
+        WorkKind::Matching,
+        url,
+        match_claimed(context, post_id, post, cv, sent, write_mode),
+    );
     // The claim is kept fresh while the match runs, however long it is paused in the task
     // manager, so Try again or another scan doesn't take the post over meanwhile.
     let matched = tokio::select! {
@@ -1281,7 +1613,7 @@ async fn match_post_with(
                 now,
             )
             .await?;
-            Ok(false)
+            Ok(MatchOutcome::Skipped)
         }
     }
 }
@@ -1293,7 +1625,8 @@ async fn match_claimed(
     post: model::PostForMatching,
     cv: &ProfileCv,
     sent: Option<page_reader::Page>,
-) -> Result<bool, ServiceError> {
+    write_mode: WriteMode,
+) -> Result<MatchOutcome, ServiceError> {
     let db = context.db();
     // A post's steps are on the run that found it.
     let timeline = Timeline {
@@ -1324,7 +1657,7 @@ async fn match_claimed(
         Err(why) if read_was_stopped(&why) => {
             let failed = format!("The match failed: {}", Stopped::SAID);
             set(FAILED, failed, None, FoundAbout::default()).await?;
-            return Ok(false);
+            return Ok(MatchOutcome::Skipped);
         }
         Err(why) => {
             crate::log_line!("job_scan: post {post_id}: {}: {why}", post.url);
@@ -1337,7 +1670,7 @@ async fn match_claimed(
                 FoundAbout::default(),
             )
             .await?;
-            return Ok(false);
+            return Ok(MatchOutcome::Skipped);
         }
     };
     // An opening written out on a career page says which of the page's openings it is, and is
@@ -1358,36 +1691,74 @@ async fn match_claimed(
                 FoundAbout::default(),
             )
             .await?;
-            return Ok(false);
+            return Ok(MatchOutcome::Skipped);
         }
     };
     let (match_id, found) = match matched {
         Matched::NotAJob(why) => {
             set(NOT_A_JOB, why.to_string(), None, FoundAbout::default()).await?;
-            return Ok(false);
+            return Ok(MatchOutcome::Skipped);
         }
         Matched::Saved(match_id, found) => (match_id, found),
     };
     let Some(saved) = match_model::find(db, match_id).await? else {
         set(FAILED, "The match wasn't saved.".to_string(), None, found).await?;
-        return Ok(false);
+        return Ok(MatchOutcome::Skipped);
     };
     // The same job found again for a match the user rejected stays out of sight.
     if saved.rejected_at.is_some() {
         set(DISMISSED, String::new(), Some(match_id), found).await?;
-        return Ok(false);
+        return Ok(MatchOutcome::Skipped);
     }
     if dismissed_meanwhile(context, post_id, match_id).await? {
         set(DISMISSED, String::new(), Some(match_id), found).await?;
-        return Ok(false);
+        return Ok(MatchOutcome::Skipped);
+    }
+    let company_auto = company_service::writes_documents_for(db, &saved.company).await;
+    let good = (tailors(saved.score, post.tailor_from_score) || company_auto)
+        && !disqualifier_notice::blocks_tailoring(&saved.items);
+    if write_mode == WriteMode::Deferred {
+        set(MATCHED, String::new(), Some(match_id), found).await?;
+        let kept = !dismissed_meanwhile(context, post_id, match_id).await?;
+        if !kept {
+            return Ok(MatchOutcome::Skipped);
+        }
+        let candidate = if good {
+            let ranking_score: f64 =
+                sqlx::query_scalar("SELECT COALESCE(ranking_score, score) FROM matches WHERE id = ?1")
+                    .bind(match_id)
+                    .fetch_optional(db)
+                    .await?
+                    .unwrap_or(saved.score);
+            let override_floor = if company_auto {
+                match saved.tag.as_str() {
+                    "top" => crate::matches::matcher::tags::TOP_FROM,
+                    "good" => crate::matches::matcher::tags::GOOD_FROM,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            Some(WriteCandidate {
+                post_id,
+                run_id: post.job_search_run_id,
+                match_id,
+                score: saved.score,
+                ranking_score,
+                company_auto,
+                override_floor,
+                from_scan_run: post.job_search_run_id.is_some(),
+                needs_writing: saved.resume_written_at.is_none() || saved.application_written_at.is_none(),
+            })
+        } else {
+            None
+        };
+        return Ok(MatchOutcome::Matched(candidate));
     }
     let mut errors = Vec::new();
-    let good = (tailors(saved.score, post.tailor_from_score)
-        || company_service::writes_documents_for(db, &saved.company).await)
-        && !disqualifier_notice::blocks_tailoring(&saved.items);
     if good {
-        errors.extend(write_document(context, &saved, RESUME, timeline).await);
-        errors.extend(write_document(context, &saved, APPLICATION, timeline).await);
+        let (_, write_errors) = write_documents_for_match(context, &saved, timeline).await;
+        errors.extend(write_errors);
     }
     set(MATCHED, errors.join(" "), Some(match_id), found).await?;
     let kept = !dismissed_meanwhile(context, post_id, match_id).await?;
@@ -1395,7 +1766,11 @@ async fn match_claimed(
     if kept && good && post.job_search_run_id.is_some() {
         notifications::tell(context, scan_notices::good_match(&saved)).await;
     }
-    Ok(kept)
+    Ok(if kept {
+        MatchOutcome::Matched(None)
+    } else {
+        MatchOutcome::Skipped
+    })
 }
 
 /// Whether reading a post failed because it was stopped in the task manager: the post's match,
@@ -1683,26 +2058,32 @@ fn tailors(score: f64, tailor_from_score: i64) -> bool {
     crate::matches::match_score::percent(score) >= tailor_from_score
 }
 
+enum WriteOutcome {
+    Written,
+    Skipped,
+    Failed(String),
+}
+
 /// Writes kind (RESUME or APPLICATION) of a saved match, unless it is written already or no key
-/// is picked for it (it can be written from the match then). Some(why) when it failed.
+/// is picked for it (it can be written from the match then).
 async fn write_document(
     context: &Arc<Context>,
     saved: &match_model::SavedMatch,
     kind: &'static str,
     timeline: Timeline<'_>,
-) -> Option<String> {
+) -> WriteOutcome {
     let written = if kind == RESUME {
         saved.resume_written_at
     } else {
         saved.application_written_at
     };
     if written.is_some() {
-        return None;
+        return WriteOutcome::Skipped;
     }
     match llm_key::llm_settings(context, kind).await {
         Ok(Some(_)) => {}
-        Ok(None) => return None,
-        Err(e) => return Some(e.message),
+        Ok(None) => return WriteOutcome::Skipped,
+        Err(e) => return WriteOutcome::Failed(e.message),
     }
     let started = timeline.start(run_steps::WRITE);
     let (written, calls) = transcript::recording(match_service::write(
@@ -1724,12 +2105,14 @@ async fn write_document(
         Err(e) => format!("{what} failed: {}", e.message),
     };
     timeline.keep(started, &said, written.is_err(), &calls).await;
-    let e = written.err()?;
-    Some(if kind == RESUME {
-        format!("The tailored résumé failed: {} Tailor it from the match.", e.message)
-    } else {
-        format!("The application failed: {} Write it from the match.", e.message)
-    })
+    match written {
+        Ok(_) => WriteOutcome::Written,
+        Err(e) => WriteOutcome::Failed(if kind == RESUME {
+            format!("The tailored résumé failed: {} Tailor it from the match.", e.message)
+        } else {
+            format!("The application failed: {} Write it from the match.", e.message)
+        }),
+    }
 }
 
 /// Starts a scan in the background (scan()), for Scan now; Ok is what to say. A scan that can't
@@ -1835,7 +2218,7 @@ pub async fn add_page(
     };
     context.running.clone().spawn(async move {
         let matched = match profile_cv(&context).await {
-            Ok(cv) => match_post_with(&context, post_id, &cv, sent).await,
+            Ok(cv) => match_post_with(&context, post_id, &cv, sent, WriteMode::Immediate).await,
             Err(e) => Err(e),
         };
         if let Err(e) = matched {
@@ -2200,5 +2583,264 @@ mod tests {
             closed_or_missing_notice("Kunne ikke finde det pågældende job", "", "missing", "closed"),
             Some("missing")
         );
+    }
+
+    #[test]
+    fn auto_write_top_parsing_checks_range() {
+        assert_eq!(parse_auto_write_top("0"), Ok(0));
+        assert_eq!(parse_auto_write_top(" 3 "), Ok(3));
+        assert_eq!(parse_auto_write_top("100"), Ok(100));
+        assert!(parse_auto_write_top("-1").is_err());
+        assert!(parse_auto_write_top("101").is_err());
+        assert!(parse_auto_write_top("").is_err());
+        assert!(parse_auto_write_top("three").is_err());
+    }
+
+    #[test]
+    fn select_top_candidates_picks_best_n_deduplicates_and_respects_ranking_and_overrides() {
+        let candidate = |match_id: i64, score: f64, ranking_score: f64, override_floor: f64, needs_writing: bool| {
+            WriteCandidate {
+                post_id: match_id * 10,
+                run_id: Some(1),
+                match_id,
+                score,
+                ranking_score,
+                company_auto: override_floor > 0.0,
+                override_floor,
+                from_scan_run: true,
+                needs_writing,
+            }
+        };
+        let candidates = vec![
+            candidate(1, 0.65, 0.65, 0.0, true),
+            candidate(2, 0.82, 0.82, 0.0, true),
+            // Duplicate match_id from another search should not consume two slots.
+            candidate(2, 0.82, 0.82, 0.0, true),
+            // Boosted by ranking priority above 0.82.
+            candidate(3, 0.79, 0.84, 0.0, true),
+            // Followed company with "top" override floor (0.85) beats 0.84.
+            candidate(4, 0.61, 0.61, 0.85, true),
+            // Highest raw score, but already written: must not consume a top-3 slot.
+            candidate(5, 0.95, 0.95, 0.0, false),
+            candidate(6, 0.75, 0.75, 0.0, true),
+        ];
+
+        let (top, rest) = select_top_candidates(candidates.clone(), 3);
+        let top_ids: Vec<i64> = top.iter().map(|c| c.match_id).collect();
+        assert_eq!(top_ids, vec![4, 3, 2]);
+        let mut rest_ids: Vec<i64> = rest.iter().map(|c| c.match_id).collect();
+        rest_ids.sort_unstable();
+        assert_eq!(rest_ids, vec![1, 5, 6]);
+
+        let (none, all) = select_top_candidates(candidates, 0);
+        assert!(none.is_empty());
+        assert_eq!(all.len(), 6);
+    }
+
+    #[test]
+    fn the_report_mentions_tailored_count_when_nonzero() {
+        let report = ScanReport {
+            scanned: 1,
+            posts_found: 10,
+            posts_new: 6,
+            matched: 5,
+            tailored: 3,
+            ..ScanReport::default()
+        };
+        assert_eq!(
+            report.summary(),
+            "Scanned 1 search: 10 posts found, 6 new, 5 matched, 3 tailored."
+        );
+    }
+
+    #[tokio::test]
+    async fn postponed_writing_only_writes_top_n_matches_and_notifies_all_good_matches() {
+        use axum::{Json, Router, routing::post};
+        use sqlx::Executor;
+
+        let db = crate::db::open_in_memory().await.unwrap();
+        assert_eq!(auto_write_top(&db).await.unwrap(), DEFAULT_AUTO_WRITE_TOP);
+
+        // Mock OpenAI-compatible local server returning valid structured résumé & application JSON.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mock = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body.to_string();
+                let content = if prompt.contains("\"resume\"") {
+                    json!({
+                        "post_language": "English",
+                        "written_language": "English",
+                        "employer_needs": "Backend Rust engineering",
+                        "standout": ["9 years Rust"],
+                        "keywords": [],
+                        "left_out": [],
+                        "resume": {
+                            "name": "Ada Lovelace",
+                            "title": "Backend Engineer",
+                            "location": "Aarhus",
+                            "phone": "",
+                            "email": "ada@example.com",
+                            "links": [],
+                            "intro": ["Experienced backend engineer."],
+                            "experience": [{
+                                "title": "Engineer",
+                                "organisation": "Acme",
+                                "location": "Aarhus",
+                                "starts": "2020",
+                                "ends": "Present",
+                                "summary": "Built services.",
+                                "bullets": ["Designed APIs"],
+                                "note": ""
+                            }],
+                            "projects": [],
+                            "skills": ["Rust"],
+                            "languages": ["English"],
+                            "education_note": "",
+                            "education": [],
+                            "experience_heading": "Experience",
+                            "skills_heading": "Skills",
+                            "education_heading": "Education",
+                            "languages_heading": "Languages",
+                            "projects_heading": "Projects"
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "post_language": "English",
+                        "written_language": "English",
+                        "employer_needs": "Reliable Rust services",
+                        "standout": ["9 years Rust"],
+                        "opening": "Building reliable distributed Rust services at scale is the exact challenge I enjoy.",
+                        "application": "Hello team,\n\nBuilding reliable distributed Rust services at scale is the exact challenge I enjoy."
+                    })
+                    .to_string()
+                };
+                Json(json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let taxonomy = Arc::new(crate::taxonomy::Taxonomy::load());
+        let context = Arc::new(Context::new(
+            db.clone(),
+            taxonomy,
+            crate::account::key_vault::KeyVault::with_key_in_memory(),
+        ));
+        context.game_mode.cache_detection_for_test(None);
+
+        crate::account::account_model::save(&db, &context.key_vault, "local", "mock-model", &base_url, "")
+            .await
+            .unwrap();
+        crate::account::account_model::save_uses(
+            &db,
+            &crate::account::account_model::UseChoices {
+                job_evaluation: Some("local".into()),
+                resume: Some("local".into()),
+                application: Some("local".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        db.execute(sqlx::raw_sql(
+            r#"
+            INSERT INTO profile (id, name, email, phone, title, location, about, years_of_work, created_at, updated_at)
+            VALUES (1, 'Ada Lovelace', 'ada@example.com', '', 'Backend Engineer', 'Aarhus', 'Rust developer', 9, 0, 0);
+            INSERT INTO job_searches (id, name, keywords, location, remote_ok, tailor_from_score, active, created_at, updated_at)
+            VALUES (1, 'Rust', 'Rust', 'Aarhus', 1, 60, 1, 0, 0);
+            INSERT INTO job_search_runs (id, job_search_id, started_at) VALUES (1, 1, 100);
+            INSERT INTO documents (id, kind, name, text, written_at) VALUES (1, 'cv', 'Your profile', 'Ada Lovelace Rust', 100);
+            INSERT INTO matches (id, job_title, company, job_text, score, points, max_points, tag, created_at) VALUES
+              (1, 'Role 65', 'Co1', 'Rust role 1', 0.65, 65, 100, 'medium', 100),
+              (2, 'Role 92', 'Co2', 'Rust role 2', 0.92, 92, 100, 'top', 101),
+              (3, 'Role 78', 'Co3', 'Rust role 3', 0.78, 78, 100, 'medium', 102),
+              (4, 'Role 85', 'Co4', 'Rust role 4', 0.85, 85, 100, 'top', 103);
+            INSERT INTO match_documents (match_id, document_id) VALUES (1, 1), (2, 1), (3, 1), (4, 1);
+            INSERT INTO scanned_job_posts (id, job_search_id, job_search_run_id, url, url_hash, title, status, match_id, found_at, matched_at) VALUES
+              (1, 1, 1, 'https://example.com/1', 'h1', 'Role 65', 'matched', 1, 100, 100),
+              (2, 1, 1, 'https://example.com/2', 'h2', 'Role 92', 'matched', 2, 100, 101),
+              (3, 1, 1, 'https://example.com/3', 'h3', 'Role 78', 'matched', 3, 100, 102),
+              (4, 1, 1, 'https://example.com/4', 'h4', 'Role 85', 'matched', 4, 100, 103);
+            "#,
+        ))
+        .await
+        .unwrap();
+
+        let mut matching = Matching {
+            pause_between: Duration::ZERO,
+            candidates: vec![
+                WriteCandidate {
+                    post_id: 1,
+                    run_id: Some(1),
+                    match_id: 1,
+                    score: 0.65,
+                    ranking_score: 0.65,
+                    company_auto: false,
+                    override_floor: 0.0,
+                    from_scan_run: true,
+                    needs_writing: true,
+                },
+                WriteCandidate {
+                    post_id: 2,
+                    run_id: Some(1),
+                    match_id: 2,
+                    score: 0.92,
+                    ranking_score: 0.92,
+                    company_auto: false,
+                    override_floor: 0.0,
+                    from_scan_run: true,
+                    needs_writing: true,
+                },
+                WriteCandidate {
+                    post_id: 3,
+                    run_id: Some(1),
+                    match_id: 3,
+                    score: 0.78,
+                    ranking_score: 0.78,
+                    company_auto: false,
+                    override_floor: 0.0,
+                    from_scan_run: true,
+                    needs_writing: true,
+                },
+                WriteCandidate {
+                    post_id: 4,
+                    run_id: Some(1),
+                    match_id: 4,
+                    score: 0.85,
+                    ranking_score: 0.85,
+                    company_auto: false,
+                    override_floor: 0.0,
+                    from_scan_run: true,
+                    needs_writing: true,
+                },
+            ],
+            ..Matching::new(Started::ByHand)
+        };
+        let mut report = ScanReport::default();
+        matching.write_top_matches(&context, &mut report).await;
+        server.abort();
+
+        assert_eq!(report.tailored, 3, "default top 3 matches are tailored");
+        for id in [2, 3, 4] {
+            let saved = match_model::find(&db, id).await.unwrap().unwrap();
+            assert!(saved.resume_text.is_some(), "top match {id} got a tailored résumé");
+            assert!(saved.application_text.is_some(), "top match {id} got an application");
+        }
+        let fourth = match_model::find(&db, 1).await.unwrap().unwrap();
+        assert!(fourth.resume_text.is_none(), "4th match (65%) was not auto-written");
+        assert!(fourth.application_text.is_none(), "4th match (65%) was not auto-written");
+
+        let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE kind = 'good_match'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(notices, 4, "all 4 qualifying matches still produce good_match notifications");
     }
 }

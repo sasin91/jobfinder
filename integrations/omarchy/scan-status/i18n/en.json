@@ -34,6 +34,7 @@
   "phase.reading_post": "Extracting job requirements",
   "phase.matching_post": "Comparing the job with your profile",
   "phase.saving_match": "Finishing the match",
+  "phase.writing_documents": "Writing résumés and applications for top matches",
   "phase.checking_open": "Checking whether saved jobs are still open",
   "pause": "Pause scan",
   "resume": "Resume scan",

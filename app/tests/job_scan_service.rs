@@ -253,3 +253,38 @@ async fn gaming_waits_for_consent_and_routes_only_to_the_selected_saved_key() {
     stand_in::choose(&context, "openai").await.unwrap();
     assert_eq!(judge().await.unwrap().written_by, "openai/fixture");
 }
+
+#[tokio::test]
+async fn auto_write_top_matches_defaults_to_three_and_updates_from_settings_and_setup() {
+    use jobfinder::setup::setup_steps;
+
+    let context = context().await;
+    assert_eq!(scan_service::auto_write_top(context.db()).await.unwrap(), 3);
+
+    let step = setup_steps::search_step(&context).await.unwrap();
+    assert_eq!(step.auto_write_top, "3");
+
+    // Setup rejects invalid values.
+    let mut setup_form = step.form.clone();
+    setup_form.name = "Backend".into();
+    setup_form.keywords = "Rust".into();
+    let Err(SaveError::Invalid(errs)) = setup_steps::save_search(&context, &step, setup_form.clone(), "", "-2").await
+    else {
+        panic!("negative auto-write limit must be rejected");
+    };
+    assert!(errs.iter().any(|e| e.contains("0 to 100")), "{errs:?}");
+
+    // Setup persists a valid custom limit.
+    assert!(
+        setup_steps::save_search(&context, &step, setup_form, "", "5")
+            .await
+            .is_ok()
+    );
+    assert_eq!(scan_service::auto_write_top(context.db()).await.unwrap(), 5);
+    assert_eq!(setup_steps::search_step(&context).await.unwrap().auto_write_top, "5");
+
+    // Settings updates it (including 0 = off) and rejects out-of-range values.
+    scan_service::save_auto_write_top(context.db(), 0).await.unwrap();
+    assert_eq!(scan_service::auto_write_top(context.db()).await.unwrap(), 0);
+    assert!(scan_service::save_auto_write_top(context.db(), 101).await.is_err());
+}
