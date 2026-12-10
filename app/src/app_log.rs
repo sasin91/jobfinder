@@ -21,6 +21,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The log's file name, in the database's folder.
@@ -59,6 +60,15 @@ pub enum Opened {
 /// The open log. Set once by open and only written to after; a Mutex so lines from different
 /// threads don't interleave.
 static LOG: OnceLock<Mutex<Sink>> = OnceLock::new();
+
+/// Suppresses direct stdout/stderr writes while an interactive TUI owns the terminal; lines
+/// still go to the log file / systemd journal.
+static CONSOLE_QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables console output from `say!` and `log_line!` (log file / journal unaffected).
+pub fn set_console_quiet(quiet: bool) {
+    CONSOLE_QUIET.store(quiet, Ordering::Relaxed);
+}
 
 /// Opens the log for this run: the journal on Linux, else folder's jobfinder.log (moved to
 /// jobfinder.old.log first when it is over MAX_LOG_BYTES and no other process writes it). A
@@ -110,17 +120,21 @@ enum Priority {
     Info = 6,
 }
 
-/// Writes line to stderr and, once open, to the log.
+/// Writes line to stderr (unless console output is muted for the TUI) and, once open, to the log.
 pub fn error(line: &str) {
     // Written, not eprintln!: the desktop window has no console, and a write that fails must
     // not end the app.
-    let _ = writeln!(std::io::stderr(), "{line}");
+    if !CONSOLE_QUIET.load(Ordering::Relaxed) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
     to_log(line, Priority::Error);
 }
 
-/// Writes line to stdout and, once open, to the log.
+/// Writes line to stdout (unless console output is muted for the TUI) and, once open, to the log.
 pub fn say(line: &str) {
-    let _ = writeln!(std::io::stdout(), "{line}");
+    if !CONSOLE_QUIET.load(Ordering::Relaxed) {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
     to_log(line, Priority::Info);
 }
 

@@ -416,7 +416,7 @@ impl LlamaServer {
             format!("llama-server couldn't be tied to the app: {e}")
         })?;
         let base = format!("http://127.0.0.1:{port}");
-        println!(
+        crate::say!(
             "llama: starting {} with {} ({}), log in {}",
             SERVER_FILE,
             model.name,
@@ -428,7 +428,7 @@ impl LlamaServer {
             let _ = child.start_kill();
             return Err(format!("{why}\n{}", log_tail(&log_path)));
         }
-        println!(
+        crate::say!(
             "llama: {} is loaded ({:.1} s).",
             model.name,
             started.elapsed().as_secs_f64()
