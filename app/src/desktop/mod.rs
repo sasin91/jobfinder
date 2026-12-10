@@ -29,7 +29,7 @@ mod recordings_card;
 mod settings_screen;
 mod setup_screen;
 mod startup;
-mod style;
+pub mod style;
 mod task_manager;
 mod taxonomy_screen;
 mod updates;

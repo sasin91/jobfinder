@@ -2,6 +2,7 @@ mod integrations;
 mod omarchy;
 mod setup;
 mod tasks;
+mod ui;
 
 use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
@@ -12,11 +13,13 @@ use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute, queue,
-    style::{Attribute, Print, SetAttribute},
+    style::{Attribute, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use jobfinder::job_scan::scan_status;
 use jobfinder::setup::progress;
+
+use self::ui::{Layout, Theme};
 
 const INSTALL_QUESTION: &str = "Add JobFinder scan status to the Omarchy bar?";
 
@@ -113,11 +116,11 @@ fn terminal_app(
     let mut show_tasks = false;
     let mut task_offset = 0usize;
 
-    let mut offer = omarchy::available();
     let mut message = String::new();
-    if !runtime.block_on(progress::read(&pool))?.completed && setup::run(&runtime, &database)? {
+    if !runtime.block_on(progress::read(&pool))?.completed && setup::run(&runtime, &database, port)? {
         message = "Setup complete.".into();
     }
+    let mut offer = omarchy::available();
     let mut screen = Screen::open()?;
     loop {
         if let Some(child) = &mut manual_scan
@@ -200,8 +203,9 @@ fn terminal_app(
                 message.clear();
             }
             KeyCode::Char('s') => {
-                let (next, answer) = screen.suspend(|| setup::run(&runtime, &database))?;
+                let (next, answer) = screen.suspend(|| setup::run(&runtime, &database, port))?;
                 screen = next;
+                offer = omarchy::available();
                 message = match answer {
                     Ok(true) => "Setup complete.".into(),
                     Ok(false) => "Setup can be resumed later.".into(),
@@ -306,54 +310,138 @@ impl Screen {
         starting_scan: bool,
         message: &str,
     ) -> io::Result<()> {
-        let status = match snapshot.origin.as_deref() {
-            Some("manual") => "Manual scan running",
-            Some("scheduled") => "Scheduled scan running",
-            _ if starting_scan => "Starting manual scan…",
-            _ => "No active scan",
+        let theme = Theme::load();
+        let layout = Layout::measure();
+        let pad = layout.pad();
+        let rule = "─".repeat(layout.width);
+
+        let (status, status_color) = match snapshot.origin.as_deref() {
+            Some("manual") => ("● Manual scan running", theme.green),
+            Some("scheduled") => ("● Scheduled scan running", theme.green),
+            _ if starting_scan => ("● Starting manual scan…", theme.accent),
+            _ => ("○ No active scan", theme.muted),
         };
         let local_time = |timestamp| {
             chrono::DateTime::from_timestamp(timestamp, 0)
                 .map(|date| date.with_timezone(&chrono::Local).format("%H:%M").to_string())
         };
+
         queue!(
             self.0,
             MoveTo(0, 0),
             Clear(ClearType::All),
+            Print("\r\n"),
+            Print(&pad),
+            SetForegroundColor(theme.brand_spark),
+            Print("✦ "),
             SetAttribute(Attribute::Bold),
-            Print("JobFinder\r\n\r\n"),
+            SetForegroundColor(theme.brand_primary),
+            Print("Job"),
+            SetForegroundColor(theme.brand_secondary),
+            Print("Finder"),
             SetAttribute(Attribute::Reset),
+            SetForegroundColor(theme.muted),
+            Print("  ·  Dashboard\r\n"),
+            Print(&pad),
+            Print(&rule),
+            ResetColor,
+            Print("\r\n\r\n"),
+            Print(&pad),
+            SetForegroundColor(status_color),
+            SetAttribute(Attribute::Bold),
             Print(status),
+            SetAttribute(Attribute::Reset),
+            ResetColor,
             Print("\r\n")
         )?;
+
         if let Some(time) = snapshot.started_at.and_then(local_time) {
-            queue!(self.0, Print(format!("Started at {time}\r\n")))?;
+            queue!(
+                self.0,
+                Print(&pad),
+                SetForegroundColor(theme.muted),
+                Print("  Started at       "),
+                SetForegroundColor(theme.fg),
+                Print(time),
+                ResetColor,
+                Print("\r\n")
+            )?;
         }
         if let Some(provider) = &snapshot.last_provider {
-            queue!(self.0, Print(format!("Last model call: {}\r\n", clean(provider))))?;
+            queue!(
+                self.0,
+                Print(&pad),
+                SetForegroundColor(theme.muted),
+                Print("  Last model call  "),
+                SetForegroundColor(theme.fg),
+                Print(ui::fit_width(provider, layout.width.saturating_sub(20))),
+                ResetColor,
+                Print("\r\n")
+            )?;
         }
         if let Some(time) = snapshot.snoozed_until.and_then(local_time) {
-            queue!(self.0, Print(format!("Scheduled scans snoozed until {time}\r\n")))?;
+            queue!(
+                self.0,
+                Print(&pad),
+                SetForegroundColor(theme.yellow),
+                Print("  Snoozed until    "),
+                Print(time),
+                ResetColor,
+                Print("\r\n")
+            )?;
         }
+
         queue!(self.0, Print("\r\n"))?;
-        if snapshot.origin.is_none() && !starting_scan {
-            queue!(self.0, Print("[m] Manual scan\r\n"))?;
-        }
-        let integrations_label = if offer {
-            "[i] Integrations (Omarchy widget available)\r\n"
-        } else {
-            "[i] Integrations\r\n"
+
+        let mut draw_action = |key: &str, label: &str, badge: Option<&str>| -> io::Result<()> {
+            queue!(
+                self.0,
+                Print(&pad),
+                SetForegroundColor(theme.accent),
+                SetAttribute(Attribute::Bold),
+                Print(format!("[{key}]")),
+                SetAttribute(Attribute::Reset),
+                Print("  "),
+                SetForegroundColor(theme.fg),
+                Print(label)
+            )?;
+            if let Some(badge) = badge {
+                queue!(
+                    self.0,
+                    Print("  "),
+                    SetForegroundColor(theme.green),
+                    Print(badge)
+                )?;
+            }
+            queue!(self.0, ResetColor, Print("\r\n"))
         };
-        queue!(
-            self.0,
-            Print(
-                "[z] Snooze scheduled scans for one hour\r\n[t] Task Manager\r\n[j] Saved matches\r\n[s] Setup\r\n"
-            ),
-            Print(integrations_label),
-            Print("[d] Open desktop app\r\n[q] Quit\r\n")
+
+        if snapshot.origin.is_none() && !starting_scan {
+            draw_action("m", "Manual scan", None)?;
+        }
+        draw_action("z", "Snooze scheduled scans for one hour", None)?;
+        draw_action("t", "Task Manager", None)?;
+        draw_action("j", "Saved matches", None)?;
+        draw_action("s", "Setup", None)?;
+        draw_action(
+            "i",
+            "Integrations",
+            offer.then_some("● Omarchy widget available"),
         )?;
+        draw_action("d", "Open desktop app", None)?;
+        draw_action("q", "Quit", None)?;
+
         if !message.is_empty() {
-            queue!(self.0, Print("\r\n"), Print(clean(message)))?;
+            queue!(
+                self.0,
+                Print("\r\n"),
+                Print(&pad),
+                SetForegroundColor(theme.accent),
+                Print("● "),
+                SetForegroundColor(theme.bright),
+                Print(ui::fit_width(message, layout.width.saturating_sub(2))),
+                ResetColor
+            )?;
         }
         self.0.flush()
     }
@@ -364,8 +452,4 @@ impl Drop for Screen {
         let _ = execute!(self.0, Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
-}
-
-fn clean(text: &str) -> String {
-    text.chars().filter(|ch| !ch.is_control()).collect()
 }

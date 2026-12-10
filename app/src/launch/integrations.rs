@@ -5,12 +5,12 @@
 //! dynamically from `jobfinder::mail::MailManager` so any driver registered via
 //! `MailManager::extend` appears automatically.
 
-use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
 use jobfinder::account::key_vault::KeyVault;
 use jobfinder::context::Context;
+use jobfinder::job_sites::workspace;
 use jobfinder::mail::AUTO_DRIVER;
 use jobfinder::mail::drivers::tidemail;
 use jobfinder::mail::replies;
@@ -19,6 +19,8 @@ use jobfinder::taxonomy::Taxonomy;
 use sqlx::SqlitePool;
 
 use super::omarchy;
+use super::setup;
+use super::ui::{self, Abort, Cell, Choice, Tone};
 
 struct IntegrationEnv<'a> {
     runtime: &'a tokio::runtime::Runtime,
@@ -28,6 +30,7 @@ struct IntegrationEnv<'a> {
 }
 
 trait IntegrationCategory {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn id(&self) -> &'static str;
     fn label(&self) -> &'static str;
     fn summary(&self, env: &IntegrationEnv<'_>) -> String;
@@ -60,38 +63,34 @@ pub(super) fn run(
     let mut last_notice: Option<String> = None;
 
     loop {
-        println!("\nIntegrations");
-        println!("Enter a number or name to open a category, or press Enter to return.\n");
-        for (idx, category) in registered.iter().enumerate() {
-            println!(
-                "  [{}] {:<12} {}",
-                idx + 1,
-                category.label(),
-                display(&category.summary(&env))
-            );
+        ui::draw_banner(Some("Integrations"));
+        if let Some(note) = &last_notice {
+            ui::notice(Tone::Ok, note);
+            println!();
         }
+
+        let rows: Vec<Vec<Cell>> = registered
+            .iter()
+            .map(|c| vec![Cell::styled(c.label(), Tone::Bright), Cell::plain(c.summary(&env))])
+            .collect();
+        ui::table(&["Category", "Status"], &rows);
         println!();
-        let choice = ask("Category [number/name, Enter to return]")?;
-        if choice.is_empty() || matches!(choice.as_str(), "q" | ":back" | ":later") {
-            return Ok(last_notice);
-        }
-        let picked = choice
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|idx| registered.get(idx))
-            .or_else(|| {
-                registered
-                    .iter()
-                    .find(|c| c.id().eq_ignore_ascii_case(&choice) || c.label().eq_ignore_ascii_case(&choice))
-            });
-        match picked {
-            Some(category) => {
-                if let Some(note) = category.open(&env)? {
+
+        let mut options: Vec<Choice<Option<usize>>> = registered
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| Choice::new(Some(idx), format!("{} — {}", c.label(), c.summary(&env))))
+            .collect();
+        options.push(Choice::new(None, "← Back to dashboard"));
+
+        match ui::choose("Open an integration", &options, Some(0)) {
+            Ok(Some(idx)) => {
+                if let Some(note) = registered[idx].open(&env)? {
                     last_notice = Some(note);
                 }
             }
-            None => println!("Unknown integration category: {}", display(&choice)),
+            Ok(None) | Err(Abort::Back | Abort::Later) => return Ok(last_notice),
+            Err(Abort::Error(err)) => return Err(err),
         }
     }
 }
@@ -119,263 +118,363 @@ impl IntegrationCategory for MailCategory {
 
     fn open(&self, env: &IntegrationEnv<'_>) -> Result<Option<String>, String> {
         let mut last_notice: Option<String> = None;
+        let mut banner_notice: Option<(Tone, String)> = None;
+
         loop {
             let ov = env
                 .runtime
                 .block_on(mail_service::overview(env.context))
                 .map_err(|e| e.message)?;
 
-            println!("\nIntegrations · Mail");
+            ui::draw_banner(Some("Integrations · Mail"));
+            if let Some((tone, msg)) = banner_notice.take() {
+                ui::notice(tone, &msg);
+                println!();
+            }
+
             let mode = if ov.config.driver == AUTO_DRIVER {
                 format!("{} (auto)", ov.status.driver_label)
             } else {
                 ov.status.driver_label.clone()
             };
-            println!("Active: {mode}");
-            println!("Status: {}", display(&ov.status.summary));
             let caps = ov.status.capabilities.summary_labels().join(" · ");
-            if !caps.is_empty() {
-                println!("Supports: {caps}");
-            }
-
-            println!("\nProviders:");
-            let auto_mark = if ov.config.driver == AUTO_DRIVER {
-                " [selected]"
-            } else {
-                ""
-            };
-            println!("  [0] auto{auto_mark} — Pick best installed provider");
-            for (idx, driver) in ov.available_drivers.iter().enumerate() {
-                let active_mark = if ov.resolved_driver == driver.id {
-                    " [active]"
-                } else {
-                    ""
-                };
-                let selected_mark = if ov.config.driver == driver.id {
-                    " [selected]"
-                } else {
-                    ""
-                };
-                println!(
-                    "  [{}] {} ({}){}{} — {}",
-                    idx + 1,
-                    driver.label,
-                    driver.id,
-                    selected_mark,
-                    active_mark,
-                    driver.description
-                );
-            }
-
-            if ov.resolved_driver == tidemail::ID && !ov.status.accounts.is_empty() {
-                let chosen = ov.config.driver_option_str(tidemail::ID, "account");
-                println!("\nTideMail accounts:");
-                for acc in &ov.status.accounts {
-                    let mark = if (!chosen.is_empty() && (chosen == acc.id || chosen.eq_ignore_ascii_case(&acc.name)))
-                        || (chosen.is_empty() && acc.is_default)
-                    {
-                        " [active]"
-                    } else {
-                        ""
-                    };
-                    println!("  - {}{mark}", display(&acc.display_label()));
-                }
-            }
-
             let digest_to = if ov.config.digest_to.trim().is_empty() {
                 "account default"
             } else {
                 ov.config.digest_to.trim()
             };
-            println!(
-                "\nDigests: {} (min score: {}%, to: {}, closed jobs: {})",
-                if ov.config.digest_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
+            let digest_summary = format!(
+                "{} (min {}%, to: {}, closed: {})",
+                if ov.config.digest_enabled { "enabled" } else { "disabled" },
                 ov.config.digest_min_score,
-                display(digest_to),
+                digest_to,
                 if ov.config.digest_include_closed { "yes" } else { "no" },
             );
 
-            println!("\nActions:");
-            println!("  [0..{}] Switch provider", ov.available_drivers.len());
-            if ov.resolved_driver == tidemail::ID {
-                println!("  [o] Configure TideMail account / executable");
+            let mut kv = vec![
+                ("Active provider", mode, Tone::Accent),
+                (
+                    "Status",
+                    ov.status.summary.clone(),
+                    if ov.status.available { Tone::Ok } else { Tone::Warn },
+                ),
+            ];
+            if !caps.is_empty() {
+                kv.push(("Supports", caps, Tone::Normal));
             }
-            println!("  [g] Configure match digests");
+            kv.push(("Digests", digest_summary, Tone::Normal));
+            ui::kv_table(&kv);
+            println!();
+
+            #[derive(Clone, Copy)]
+            enum MailAction {
+                SwitchProvider,
+                TideMailOptions,
+                Digests,
+                PreviewDigest,
+                SendDigest,
+                InboxReplies,
+                SyncReplies,
+                InboxAlerts,
+                InboxCustom,
+                CreateDraft,
+                Back,
+            }
+
+            let mut options = vec![Choice::new(MailAction::SwitchProvider, "Switch mail provider…")];
+            if ov.resolved_driver == tidemail::ID {
+                options.push(Choice::new(
+                    MailAction::TideMailOptions,
+                    "Configure TideMail account / executable…",
+                ));
+            }
+            options.push(Choice::new(MailAction::Digests, "Configure match digests…"));
             if ov.status.capabilities.send && ov.status.available {
-                println!("  [v] Preview match digest (dry run)");
-                println!("  [e] Send test match digest");
+                options.push(Choice::new(MailAction::PreviewDigest, "Preview match digest (dry run)"));
+                options.push(Choice::new(MailAction::SendDigest, "Send test match digest"));
             }
             if ov.status.capabilities.read_inbox && ov.status.available {
-                println!("  [r] Inbox: company replies (and auto-mark outcomes)");
-                println!("  [y] Sync reply statuses now (auto-mark + notifications)");
-                println!("  [a] Inbox: job alerts");
-                println!("  [f] Inbox: custom search");
+                options.push(Choice::new(
+                    MailAction::InboxReplies,
+                    "Inbox: company replies (and auto-mark outcomes)",
+                ));
+                options.push(Choice::new(
+                    MailAction::SyncReplies,
+                    "Sync reply statuses now (auto-mark + notifications)",
+                ));
+                options.push(Choice::new(MailAction::InboxAlerts, "Inbox: job alerts"));
+                options.push(Choice::new(MailAction::InboxCustom, "Inbox: custom search…"));
             }
             if ov.status.capabilities.create_draft && ov.status.available {
-                println!("  [c] Create application draft for a match ID");
+                options.push(Choice::new(
+                    MailAction::CreateDraft,
+                    "Create application draft for a match ID…",
+                ));
             }
-            println!("  [Enter] Back to Integrations\n");
+            options.push(Choice::new(MailAction::Back, "← Back to Integrations"));
 
-            let action = ask("Mail action")?;
-            if action.is_empty() || matches!(action.as_str(), "q" | ":back" | ":later") {
-                return Ok(last_notice);
-            }
+            let action = match ui::choose("Mail actions", &options, Some(0)) {
+                Ok(a) => a,
+                Err(Abort::Back | Abort::Later) => return Ok(last_notice),
+                Err(Abort::Error(err)) => return Err(err),
+            };
 
-            if action == "0" || action.eq_ignore_ascii_case(AUTO_DRIVER) {
-                let mut cfg = ov.config.clone();
-                cfg.driver = AUTO_DRIVER.to_string();
-                let updated = env
-                    .runtime
-                    .block_on(mail_service::save_config(env.context, cfg))
-                    .map_err(|e| e.message)?;
-                let note = format!("Mail driver set to auto ({}).", updated.status.driver_label);
-                println!("{note}");
-                last_notice = Some(note);
-                continue;
-            }
-
-            if let Some(driver) = action
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|idx| ov.available_drivers.get(idx))
-                .or_else(|| {
-                    ov.available_drivers
-                        .iter()
-                        .find(|d| d.id.eq_ignore_ascii_case(&action) || d.label.eq_ignore_ascii_case(&action))
-                })
-            {
-                let mut cfg = ov.config.clone();
-                cfg.driver = driver.id.clone();
-                let updated = env
-                    .runtime
-                    .block_on(mail_service::save_config(env.context, cfg))
-                    .map_err(|e| e.message)?;
-                let note = format!("Mail driver set to {}. {}", driver.label, updated.status.summary);
-                println!("{}", display(&note));
-                last_notice = Some(note);
-                continue;
-            }
-
-            match action.to_ascii_lowercase().as_str() {
-                "o" if ov.resolved_driver == tidemail::ID => {
+            match action {
+                MailAction::Back => return Ok(last_notice),
+                MailAction::SwitchProvider => {
+                    let mut p_opts: Vec<Choice<String>> = vec![Choice::new(
+                        AUTO_DRIVER.to_string(),
+                        format!(
+                            "auto{} — Pick best installed provider",
+                            if ov.config.driver == AUTO_DRIVER { " [selected]" } else { "" }
+                        ),
+                    )];
+                    let mut default_idx = 0usize;
+                    for (idx, driver) in ov.available_drivers.iter().enumerate() {
+                        let mut tags = Vec::new();
+                        if ov.config.driver == driver.id {
+                            tags.push("selected");
+                            default_idx = idx + 1;
+                        }
+                        if ov.resolved_driver == driver.id {
+                            tags.push("active");
+                        }
+                        let tag = if tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", tags.join(", "))
+                        };
+                        p_opts.push(Choice::new(
+                            driver.id.clone(),
+                            format!("{} ({}){} — {}", driver.label, driver.id, tag, driver.description),
+                        ));
+                    }
+                    match ui::choose("Select mail provider", &p_opts, Some(default_idx)) {
+                        Ok(driver_id) => {
+                            let mut cfg = ov.config.clone();
+                            cfg.driver = driver_id.clone();
+                            match env.runtime.block_on(mail_service::save_config(env.context, cfg)) {
+                                Ok(updated) => {
+                                    let note = if driver_id == AUTO_DRIVER {
+                                        format!("Mail driver set to auto ({}).", updated.status.driver_label)
+                                    } else {
+                                        format!(
+                                            "Mail driver set to {}. {}",
+                                            updated.status.driver_label, updated.status.summary
+                                        )
+                                    };
+                                    last_notice = Some(note.clone());
+                                    banner_notice = Some((Tone::Ok, note));
+                                }
+                                Err(err) => banner_notice = Some((Tone::Err, err.message)),
+                            }
+                        }
+                        Err(Abort::Back) => {}
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    }
+                }
+                MailAction::TideMailOptions => {
                     let mut cfg = ov.config.clone();
                     let cur_acc = cfg.driver_option_str(tidemail::ID, "account");
                     let cur_exe = cfg.driver_option_str(tidemail::ID, "executable");
-                    if !ov.status.accounts.is_empty() {
-                        println!("Accounts:");
-                        for (i, acc) in ov.status.accounts.iter().enumerate() {
-                            println!("  [{}] {} ({})", i + 1, display(&acc.display_label()), acc.id);
+
+                    let resolved_acc = if !ov.status.accounts.is_empty() {
+                        let mut acc_opts = vec![Choice::new(String::new(), "Account default (auto)")];
+                        let mut def = 0usize;
+                        for (idx, acc) in ov.status.accounts.iter().enumerate() {
+                            if !cur_acc.is_empty()
+                                && (cur_acc == acc.id || cur_acc.eq_ignore_ascii_case(&acc.name))
+                            {
+                                def = idx + 1;
+                            }
+                            let label = if acc.is_default {
+                                format!("{} [default]", acc.display_label())
+                            } else {
+                                acc.display_label()
+                            };
+                            acc_opts.push(Choice::new(acc.id.clone(), label));
                         }
-                    }
-                    let picked_acc = field("TideMail account (number, id, or - for default)", &cur_acc, true)?;
-                    let resolved_acc = picked_acc
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|n| n.checked_sub(1))
-                        .and_then(|idx| ov.status.accounts.get(idx))
-                        .map(|acc| acc.id.clone())
-                        .unwrap_or(picked_acc);
-                    let exe = field("TideMail executable path (blank = auto-detect)", &cur_exe, true)?;
+                        match ui::choose("TideMail account", &acc_opts, Some(def)) {
+                            Ok(val) => val,
+                            Err(Abort::Back) => continue,
+                            Err(Abort::Later) => return Ok(last_notice),
+                            Err(Abort::Error(err)) => return Err(err),
+                        }
+                    } else {
+                        match ui::input("TideMail account (blank for default)", "", &cur_acc, true) {
+                            Ok(val) => val,
+                            Err(Abort::Back) => continue,
+                            Err(Abort::Later) => return Ok(last_notice),
+                            Err(Abort::Error(err)) => return Err(err),
+                        }
+                    };
+
+                    let exe = match ui::input(
+                        "TideMail executable path",
+                        "Leave empty to auto-detect",
+                        &cur_exe,
+                        true,
+                    ) {
+                        Ok(val) => val,
+                        Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    };
+
                     cfg.set_driver_option(tidemail::ID, "account", resolved_acc);
                     cfg.set_driver_option(tidemail::ID, "executable", exe);
                     match env.runtime.block_on(mail_service::save_config(env.context, cfg)) {
                         Ok(updated) => {
                             let note = format!("Saved TideMail settings. {}", updated.status.summary);
-                            println!("{}", display(&note));
-                            last_notice = Some(note);
+                            last_notice = Some(note.clone());
+                            banner_notice = Some((Tone::Ok, note));
                         }
-                        Err(err) => println!("{}", display(&err.message)),
+                        Err(err) => banner_notice = Some((Tone::Err, err.message)),
                     }
                 }
-                "g" => {
+                MailAction::Digests => {
                     let mut cfg = ov.config.clone();
-                    cfg.digest_enabled = yes("Email a digest after scans find good matches?", cfg.digest_enabled)?;
-                    cfg.digest_to = field("Send digests to (blank = account default)", &cfg.digest_to, true)?;
-                    let score_raw = field("Minimum match score (%)", &cfg.digest_min_score.to_string(), false)?;
+                    cfg.digest_enabled = match ui::confirm(
+                        "Email a digest after scans find good matches?",
+                        cfg.digest_enabled,
+                        "Yes",
+                        "No",
+                    ) {
+                        Ok(v) => v,
+                        Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    };
+                    cfg.digest_to = match ui::input(
+                        "Send digests to",
+                        "Leave empty for account default",
+                        &cfg.digest_to,
+                        true,
+                    ) {
+                        Ok(v) => v,
+                        Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    };
+                    let score_raw = match ui::input(
+                        "Minimum match score (%)",
+                        "0–100",
+                        &cfg.digest_min_score.to_string(),
+                        false,
+                    ) {
+                        Ok(v) => v,
+                        Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    };
                     match score_raw.trim().parse::<i64>() {
                         Ok(score) => cfg.digest_min_score = score,
                         Err(_) => {
-                            println!("Enter a whole number between 0 and 100.");
+                            banner_notice = Some((Tone::Err, "Enter a whole number between 0 and 100.".into()));
                             continue;
                         }
                     }
-                    cfg.digest_include_closed = yes("Include saved jobs that closed?", cfg.digest_include_closed)?;
+                    cfg.digest_include_closed = match ui::confirm(
+                        "Include saved jobs that closed?",
+                        cfg.digest_include_closed,
+                        "Yes",
+                        "No",
+                    ) {
+                        Ok(v) => v,
+                        Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    };
                     match env.runtime.block_on(mail_service::save_config(env.context, cfg)) {
                         Ok(_) => {
                             let note = "Saved match digest settings.".to_string();
-                            println!("{note}");
-                            last_notice = Some(note);
+                            last_notice = Some(note.clone());
+                            banner_notice = Some((Tone::Ok, note));
                         }
-                        Err(err) => println!("{}", display(&err.message)),
+                        Err(err) => banner_notice = Some((Tone::Err, err.message)),
                     }
                 }
-                "v" | "e" if ov.status.capabilities.send && ov.status.available => {
-                    let dry_run = action.eq_ignore_ascii_case("v");
-                    if !dry_run && !yes("Send a test match digest email now?", false)? {
-                        continue;
+                MailAction::PreviewDigest | MailAction::SendDigest => {
+                    let dry_run = matches!(action, MailAction::PreviewDigest);
+                    if !dry_run {
+                        match ui::confirm("Send a test match digest email now?", false, "Send now", "Cancel") {
+                            Ok(true) => {}
+                            Ok(false) | Err(Abort::Back) => continue,
+                            Err(Abort::Later) => return Ok(last_notice),
+                            Err(Abort::Error(err)) => return Err(err),
+                        }
                     }
-                    match env
-                        .runtime
-                        .block_on(mail_service::send_manual_digest(env.context, dry_run))
-                    {
+                    let res = env.runtime.block_on(ui::spin(
+                        if dry_run { "Building digest preview…" } else { "Sending digest email…" },
+                        mail_service::send_manual_digest(env.context, dry_run),
+                    ));
+                    match res {
                         Ok(res) => {
-                            println!("\n{}", display(&res.outcome.summary));
-                            println!("To: {}", display(&res.recipient));
-                            println!("Subject: {}", display(&res.subject));
-                            println!("\n{}\n", display(&res.body));
-                            last_notice = Some(res.outcome.summary);
+                            let content = format!(
+                                "{}\n\nTo: {}\nSubject: {}\n\n{}",
+                                res.outcome.summary, res.recipient, res.subject, res.body
+                            );
+                            let _ = ui::pager("Match digest", &content);
+                            last_notice = Some(res.outcome.summary.clone());
+                            banner_notice = Some((Tone::Ok, res.outcome.summary));
                         }
-                        Err(err) => println!("{}", display(&err.message)),
+                        Err(err) => banner_notice = Some((Tone::Err, err.message)),
                     }
                 }
-                "y" if ov.status.capabilities.read_inbox && ov.status.available => {
-                    match env.runtime.block_on(replies::sync_replies(env.context)) {
+                MailAction::SyncReplies => {
+                    let res = env.runtime.block_on(ui::spin(
+                        "Syncing reply statuses…",
+                        replies::sync_replies(env.context),
+                    ));
+                    match res {
                         Ok(report) => {
-                            let summary = report.summary();
-                            println!("\n{}", display(&summary));
+                            let mut summary = report.summary();
                             if !report.updates.is_empty() {
-                                println!("Reported in JobFinder notifications.");
+                                summary.push_str(" Reported in JobFinder notifications.");
                             }
-                            last_notice = Some(summary);
+                            last_notice = Some(summary.clone());
+                            banner_notice = Some((Tone::Ok, summary));
                         }
-                        Err(err) => println!("{}", display(&err.message)),
+                        Err(err) => banner_notice = Some((Tone::Err, err.message)),
                     }
                 }
-                "r" | "a" | "f" if ov.status.capabilities.read_inbox && ov.status.available => {
-                    if action.eq_ignore_ascii_case("r")
+                MailAction::InboxReplies | MailAction::InboxAlerts | MailAction::InboxCustom => {
+                    if matches!(action, MailAction::InboxReplies)
                         && let Ok(report) = env.runtime.block_on(replies::sync_replies(env.context))
                         && !report.updates.is_empty()
                     {
-                        let summary = report.summary();
-                        println!("\n{}", display(&summary));
-                        println!("Reported in JobFinder notifications.");
-                        last_notice = Some(summary);
+                        let mut summary = report.summary();
+                        summary.push_str(" Reported in JobFinder notifications.");
+                        last_notice = Some(summary.clone());
+                        banner_notice = Some((Tone::Ok, summary));
                     }
-                    let preset = match action.to_ascii_lowercase().as_str() {
-                        "r" => InboxPreset::CompanyReplies,
-                        "a" => InboxPreset::JobAlerts,
-                        _ => {
-                            let q = ask("Search inbox for")?;
-                            if matches!(q.as_str(), ":back" | ":later") {
-                                continue;
-                            }
-                            InboxPreset::Custom(q)
-                        }
+                    let preset = match action {
+                        MailAction::InboxReplies => InboxPreset::CompanyReplies,
+                        MailAction::InboxAlerts => InboxPreset::JobAlerts,
+                        _ => match ui::input("Search inbox for", "Company, title, or keyword", "", false) {
+                            Ok(q) if !q.is_empty() => InboxPreset::Custom(q),
+                            Ok(_) | Err(Abort::Back) => continue,
+                            Err(Abort::Later) => return Ok(last_notice),
+                            Err(Abort::Error(err)) => return Err(err),
+                        },
                     };
                     browse_inbox(env, preset)?;
                 }
-                "c" if ov.status.capabilities.create_draft && ov.status.available => {
-                    let raw_id = ask("Saved match ID to draft an application email for")?;
-                    if raw_id.is_empty() || matches!(raw_id.as_str(), ":back" | ":later") {
-                        continue;
-                    }
+                MailAction::CreateDraft => {
+                    let raw_id = match ui::input(
+                        "Saved match ID",
+                        "Numeric ID from Saved matches",
+                        "",
+                        false,
+                    ) {
+                        Ok(v) if !v.is_empty() => v,
+                        Ok(_) | Err(Abort::Back) => continue,
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    };
                     let Ok(match_id) = raw_id.parse::<i64>() else {
-                        println!("Enter a numeric match ID.");
+                        banner_notice = Some((Tone::Err, "Enter a numeric match ID.".into()));
                         continue;
                     };
                     match env.runtime.block_on(mail_service::create_application_draft_for_match(
@@ -384,70 +483,76 @@ impl IntegrationCategory for MailCategory {
                         false,
                     )) {
                         Ok(outcome) => {
-                            println!("{}", display(&outcome.summary));
-                            last_notice = Some(outcome.summary);
+                            last_notice = Some(outcome.summary.clone());
+                            banner_notice = Some((Tone::Ok, outcome.summary));
                         }
-                        Err(err) => println!("{}", display(&err.message)),
+                        Err(err) => banner_notice = Some((Tone::Err, err.message)),
                     }
                 }
-                _ => println!("Choose one of the listed actions."),
             }
         }
     }
 }
 
 fn browse_inbox(env: &IntegrationEnv<'_>, preset: InboxPreset) -> Result<(), String> {
-    let found = match env.runtime.block_on(mail_service::search_inbox(env.context, preset)) {
+    let found = match env.runtime.block_on(ui::spin(
+        "Reading cached inbox…",
+        mail_service::search_inbox(env.context, preset),
+    )) {
         Ok(found) => found,
         Err(err) => {
-            println!("{}", display(&err.message));
+            ui::notice(Tone::Err, &err.message);
+            let _ = ui::pause("Press Enter to continue");
             return Ok(());
         }
     };
-    println!("\n{} ({})", display(&found.heading), found.driver);
-    println!("{}\n", display(&found.note));
-    if found.messages.is_empty() {
-        println!("No matching messages found in the cached inbox.");
-        let _ = ask("Press Enter to continue")?;
-        return Ok(());
-    }
+
     loop {
-        for (idx, msg) in found.messages.iter().enumerate() {
-            let unread = if msg.read { " " } else { "*" };
-            let date = msg.date.split('T').next().unwrap_or(&msg.date);
-            let tag = msg
-                .matched_tag
-                .as_deref()
-                .map(|t| format!("[{}] ", display(t)))
-                .unwrap_or_default();
-            println!(
-                "  [{:>2}]{unread} {date} | {tag}{} — {}",
-                idx + 1,
-                display(&msg.from),
-                display(&msg.subject)
-            );
-        }
-        let pick = ask("Message number to read (Enter to go back)")?;
-        if pick.is_empty() || matches!(pick.as_str(), "q" | ":back" | ":later") {
+        ui::draw_banner(Some(&format!("{} ({})", found.heading, found.driver)));
+        ui::paragraph(&found.note, Tone::Muted);
+        println!();
+        if found.messages.is_empty() {
+            ui::notice(Tone::Muted, "No matching messages found in the cached inbox.");
+            let _ = ui::pause("Press Enter to return");
             return Ok(());
         }
-        let Some(msg) = pick
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|idx| found.messages.get(idx))
-        else {
-            println!("Enter a message number from 1 to {}.", found.messages.len());
-            continue;
-        };
-        match env.runtime.block_on(mail_service::read_message(env.context, &msg.id)) {
-            Ok(detail) => {
-                println!("\nSubject: {}", display(&detail.summary.subject));
-                println!("From:    {}", display(&detail.summary.from));
-                println!("Date:    {}", display(&detail.summary.date));
-                println!("---\n{}\n---", display(&detail.text_body));
+
+        let mut options: Vec<Choice<Option<usize>>> = found
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, msg)| {
+                let unread = if msg.read { " " } else { "●" };
+                let date = msg.date.split('T').next().unwrap_or(&msg.date);
+                let tag = msg
+                    .matched_tag
+                    .as_deref()
+                    .map(|t| format!("[{t}] "))
+                    .unwrap_or_default();
+                Choice::new(Some(idx), format!("{unread} {date} · {tag}{} — {}", msg.from, msg.subject))
+            })
+            .collect();
+        options.push(Choice::new(None, "← Back to Mail"));
+
+        match ui::choose("Select a message to read", &options, Some(0)) {
+            Ok(Some(idx)) => {
+                let msg = &found.messages[idx];
+                match env.runtime.block_on(mail_service::read_message(env.context, &msg.id)) {
+                    Ok(detail) => {
+                        let body = format!(
+                            "Subject: {}\nFrom:    {}\nDate:    {}\n\n{}",
+                            detail.summary.subject, detail.summary.from, detail.summary.date, detail.text_body
+                        );
+                        let _ = ui::pager(&detail.summary.subject, &body);
+                    }
+                    Err(err) => {
+                        ui::notice(Tone::Err, &err.message);
+                        let _ = ui::pause("Press Enter to continue");
+                    }
+                }
             }
-            Err(err) => println!("{}", display(&err.message)),
+            Ok(None) | Err(Abort::Back | Abort::Later) => return Ok(()),
+            Err(Abort::Error(err)) => return Err(err),
         }
     }
 }
@@ -464,107 +569,117 @@ impl IntegrationCategory for DesktopCategory {
     }
 
     fn summary(&self, _env: &IntegrationEnv<'_>) -> String {
-        match omarchy::status() {
-            omarchy::Status::Installed(_) => "Omarchy scan widget (installed)".to_string(),
-            omarchy::Status::Available => "Omarchy scan widget (available to install)".to_string(),
-            omarchy::Status::Unavailable => "No desktop bar providers detected".to_string(),
+        let widget = match omarchy::status() {
+            omarchy::Status::Installed(_) => "Omarchy widget installed",
+            omarchy::Status::Available => "Omarchy widget available",
+            omarchy::Status::Unavailable => "No desktop bar providers detected",
+        };
+        if workspace::omarchy_hyprland() {
+            format!("{widget} · scan browser: {}", workspace::effective().label())
+        } else {
+            widget.to_string()
         }
     }
 
     fn open(&self, env: &IntegrationEnv<'_>) -> Result<Option<String>, String> {
         let mut last_notice: Option<String> = None;
+        let mut banner_notice: Option<(Tone, String)> = None;
+
         loop {
-            println!("\nIntegrations · Desktop");
-            match omarchy::status() {
+            ui::draw_banner(Some("Integrations · Desktop"));
+            if let Some((tone, msg)) = banner_notice.take() {
+                ui::notice(tone, &msg);
+                println!();
+            }
+
+            let status = omarchy::status();
+            let on_hyprland = workspace::omarchy_hyprland();
+
+            let mut rows = Vec::new();
+            match &status {
                 omarchy::Status::Installed(path) => {
-                    println!(
-                        "  [1] Omarchy scan widget [installed] — {}",
-                        display(&path.display().to_string())
-                    );
-                    println!("\nPress Enter to return.");
-                    let _ = ask("Desktop action")?;
-                    return Ok(last_notice);
+                    rows.push(("Omarchy widget", "✓ Installed".into(), Tone::Ok));
+                    rows.push(("Plugin path", path.display().to_string(), Tone::Normal));
                 }
                 omarchy::Status::Available => {
-                    println!(
-                        "  [1] Omarchy scan widget [available] — Live scan progress, tasks, and shortlist in the Omarchy bar"
-                    );
-                    println!("\nActions:");
-                    println!("  [1] Install Omarchy scan widget");
-                    println!("  [Enter] Back to Integrations\n");
-                    let choice = ask("Desktop action")?;
-                    if choice.is_empty() || matches!(choice.as_str(), "q" | ":back" | ":later") {
-                        return Ok(last_notice);
-                    }
-                    if choice == "1" || choice.eq_ignore_ascii_case("omarchy") {
-                        if yes(super::INSTALL_QUESTION, true)? {
-                            match omarchy::install(env.database, Some(env.port)) {
-                                Ok(()) => {
-                                    let note = "JobFinder was added to the Omarchy bar.".to_string();
-                                    println!("{note}");
-                                    last_notice = Some(note);
-                                }
-                                Err(err) => println!("{}", display(&err)),
-                            }
-                        }
-                    } else {
-                        println!("Choose one of the listed actions.");
-                    }
+                    rows.push(("Omarchy widget", "Available".into(), Tone::Accent));
+                    rows.push((
+                        "Includes",
+                        "Live scan progress, tasks, notifications, and shortlist in the Omarchy bar".into(),
+                        Tone::Normal,
+                    ));
                 }
-                omarchy::Status::Unavailable => {
-                    println!("  Omarchy is not detected in this session.");
-                    let _ = ask("Press Enter to return")?;
+                omarchy::Status::Unavailable if !on_hyprland => {
+                    ui::notice(Tone::Muted, "Omarchy is not detected in this session.");
+                    let _ = ui::pause("Press Enter to return");
                     return Ok(last_notice);
                 }
+                omarchy::Status::Unavailable => {
+                    rows.push(("Omarchy widget", "Unavailable".into(), Tone::Muted));
+                }
+            }
+            if on_hyprland {
+                rows.push(("Scan browser", workspace::effective().label(), Tone::Accent));
+            }
+            ui::kv_table(&rows);
+            println!();
+
+            #[derive(Clone, Copy)]
+            enum Action {
+                InstallWidget,
+                ScanWorkspace,
+                Back,
+            }
+
+            let mut options = Vec::new();
+            if matches!(status, omarchy::Status::Available) {
+                options.push(Choice::new(Action::InstallWidget, "Install Omarchy scan widget"));
+            }
+            if on_hyprland {
+                options.push(Choice::new(
+                    Action::ScanWorkspace,
+                    "Configure scan browser workspace…",
+                ));
+            }
+            options.push(Choice::new(Action::Back, "← Back to Integrations"));
+
+            match ui::choose("Desktop integration", &options, Some(0)) {
+                Ok(Action::InstallWidget) => {
+                    match ui::confirm(super::INSTALL_QUESTION, true, "Install widget", "Cancel") {
+                        Ok(true) => match omarchy::install(env.database, Some(env.port)) {
+                            Ok(()) => {
+                                let note = "JobFinder was added to the Omarchy bar.".to_string();
+                                last_notice = Some(note.clone());
+                                banner_notice = Some((Tone::Ok, note));
+                            }
+                            Err(err) => banner_notice = Some((Tone::Err, err)),
+                        },
+                        Ok(false) | Err(Abort::Back) => {}
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    }
+                }
+                Ok(Action::ScanWorkspace) => {
+                    ui::draw_banner(Some("Integrations · Desktop"));
+                    match setup::prompt_scan_workspace(&workspace::effective()) {
+                        Ok(chosen) => match workspace::save(&chosen) {
+                            Ok(()) => {
+                                let note = format!("Scan browser set to {}.", chosen.label());
+                                last_notice = Some(note.clone());
+                                banner_notice = Some((Tone::Ok, note));
+                            }
+                            Err(err) => banner_notice = Some((Tone::Err, err)),
+                        },
+                        Err(Abort::Back) => {}
+                        Err(Abort::Later) => return Ok(last_notice),
+                        Err(Abort::Error(err)) => return Err(err),
+                    }
+                }
+                Ok(Action::Back) | Err(Abort::Back | Abort::Later) => return Ok(last_notice),
+                Err(Abort::Error(err)) => return Err(err),
             }
         }
     }
-}
-
-fn ask(prompt: &str) -> Result<String, String> {
-    print!("{prompt} > ");
-    io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut value = String::new();
-    if io::stdin().read_line(&mut value).map_err(|e| e.to_string())? == 0 {
-        return Ok(String::new());
-    }
-    Ok(value.trim().to_owned())
-}
-
-fn field(label: &str, value: &str, can_clear: bool) -> Result<String, String> {
-    let prompt = if value.is_empty() {
-        label.to_string()
-    } else {
-        let clear = if can_clear { ", - to clear" } else { "" };
-        format!("{label} [{}{clear}]", display(value))
-    };
-    let typed = ask(&prompt)?;
-    if typed.is_empty() {
-        Ok(value.to_string())
-    } else if can_clear && typed == "-" {
-        Ok(String::new())
-    } else {
-        Ok(typed)
-    }
-}
-
-fn yes(label: &str, default: bool) -> Result<bool, String> {
-    let choices = if default { "Y/n" } else { "y/N" };
-    loop {
-        match ask(&format!("{label} [{choices}]"))?.to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
-            "" => return Ok(default),
-            _ => println!("Enter yes or no."),
-        }
-    }
-}
-
-fn display(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
 }
 
 #[cfg(test)]

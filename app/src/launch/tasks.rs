@@ -3,11 +3,13 @@ use std::io::{self, Write};
 use crossterm::{
     cursor::MoveTo,
     queue,
-    style::{Attribute, Print, SetAttribute},
+    style::{Attribute, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
 use jobfinder::{instance::LiveTask, job_scan::scan_status::Snapshot, task_manager::running_work::WorkKind};
 use unicode_width::UnicodeWidthChar;
+
+use super::ui::Theme;
 
 pub(super) fn include_external_scan(tasks: &mut Vec<LiveTask>, snapshot: &Snapshot) {
     let Some(origin) = snapshot.origin.as_deref() else {
@@ -59,6 +61,7 @@ pub(super) fn draw(
     offset: &mut usize,
     message: &str,
 ) -> io::Result<()> {
+    let theme = Theme::load();
     let (width, height) = terminal::size()?;
     let count = usize::from(height.saturating_sub(5));
     *offset = (*offset).min(tasks.len().saturating_sub(count.max(1)));
@@ -66,28 +69,42 @@ pub(super) fn draw(
         out,
         MoveTo(0, 0),
         Clear(ClearType::All),
+        SetForegroundColor(theme.brand_spark),
+        Print(fit("✦ ", width)),
         SetAttribute(Attribute::Bold),
-        Print(fit("JobFinder · Task Manager", width)),
-        SetAttribute(Attribute::Reset)
+        SetForegroundColor(theme.brand_primary),
+        Print(fit("Job", width.saturating_sub(2))),
+        SetForegroundColor(theme.brand_secondary),
+        Print(fit("Finder", width.saturating_sub(5))),
+        SetAttribute(Attribute::Reset),
+        SetForegroundColor(theme.muted),
+        Print(fit(" · Task Manager", width.saturating_sub(11))),
+        ResetColor
     )?;
-    let summary = if tasks.is_empty() {
-        "No running tasks."
+    let (summary, summary_color) = if tasks.is_empty() {
+        ("No running tasks.", theme.muted)
     } else if connected {
-        "Live JobFinder tasks"
+        ("● Live JobFinder tasks", theme.green)
     } else {
-        "Scan activity · desktop task list unavailable"
+        ("● Scan activity · desktop task list unavailable", theme.accent)
     };
     if height > 1 {
-        queue!(out, MoveTo(0, 1), Print(fit(summary, width)))?;
+        queue!(
+            out,
+            MoveTo(0, 1),
+            SetForegroundColor(summary_color),
+            Print(fit(summary, width)),
+            ResetColor
+        )?;
     }
     let now = chrono::Utc::now().timestamp();
     for (index, task) in tasks.iter().skip(*offset).take(count).enumerate() {
-        let state = if task.stopping {
-            "stopping"
+        let (state, row_color) = if task.stopping {
+            (" (stopping)", theme.red)
         } else if task.paused {
-            "paused"
+            (" (paused)", theme.yellow)
         } else {
-            ""
+            ("", theme.fg)
         };
         let age = task
             .started_at
@@ -97,14 +114,15 @@ pub(super) fn draw(
             })
             .unwrap_or_default();
         let pid = task.process_id.map(|pid| format!(" PID {pid}")).unwrap_or_default();
-        let state = if state.is_empty() {
-            String::new()
-        } else {
-            format!(" ({state})")
-        };
         let indent = "  ".repeat(task.depth.min(6));
         let line = format!("{indent}{}{state}{age}{pid}  {}", task.kind, task.what);
-        queue!(out, MoveTo(0, index as u16 + 2), Print(fit(&line, width)))?;
+        queue!(
+            out,
+            MoveTo(0, index as u16 + 2),
+            SetForegroundColor(row_color),
+            Print(fit(&line, width)),
+            ResetColor
+        )?;
     }
     if height > 2 {
         let status = if !message.is_empty() {
@@ -116,13 +134,21 @@ pub(super) fn draw(
         } else {
             String::new()
         };
-        queue!(out, MoveTo(0, height - 2), Print(fit(&status, width)))?;
+        queue!(
+            out,
+            MoveTo(0, height - 2),
+            SetForegroundColor(theme.accent),
+            Print(fit(&status, width)),
+            ResetColor
+        )?;
     }
     if height > 0 {
         queue!(
             out,
             MoveTo(0, height - 1),
-            Print(fit("[g] Full Task Manager in GUI   [Esc] Back   [q] Quit", width))
+            SetForegroundColor(theme.muted),
+            Print(fit("[g] Full Task Manager in GUI   [Esc] Back   [q] Quit", width)),
+            ResetColor
         )?;
     }
     out.flush()

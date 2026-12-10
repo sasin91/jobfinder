@@ -51,8 +51,8 @@ pub struct Colors {
     primary_pressed: Color,
     /// Text on the main button.
     on_primary: Color,
-    /// A web address: rust, as the web page's links.
-    link: Color,
+    /// A web address: fjord blue, as the web page's links.
+    pub link: Color,
     /// A web address under the pointer.
     link_hover: Color,
     /// A plain button's face under the pointer, and the selected sidebar item.
@@ -73,7 +73,7 @@ pub struct Colors {
     success: Color,
     success_tint: Color,
     /// Needs attention: amber on an amber tint.
-    warning: Color,
+    pub warning: Color,
     warning_tint: Color,
     warning_border: Color,
     /// Something failed, and the face of a button that deletes.
