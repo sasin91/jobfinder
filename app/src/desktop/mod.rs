@@ -170,6 +170,7 @@ pub enum Message {
     OpenPage(String),
     OpenWeb(String),
     BillingChanged,
+    LlmJobsChanged,
     DismissBilling(Provider),
     Do(Work),
     Said(String),
@@ -235,6 +236,7 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
     let detected = context.game_mode.detected();
     let detected_game = detected.borrow().clone();
     let billing_changes = context.billing.changes();
+    let llm_job_changes = context.llm_jobs.changes();
     let shell = Shell {
         context,
         runtime,
@@ -278,6 +280,13 @@ fn boot(launch: Launch, staged_update: Sender<Staged>) -> (Shell, Task<Message>)
                 Some(((), changes))
             }),
             |()| Message::BillingChanged,
+        ),
+        Task::run(
+            iced::futures::stream::unfold(llm_job_changes, |mut changes| async {
+                changes.changed().await.ok()?;
+                Some(((), changes))
+            }),
+            |()| Message::LlmJobsChanged,
         ),
         Task::run(
             iced::futures::stream::unfold(detected, |mut detected| async {
@@ -609,6 +618,11 @@ fn handle(shell: &mut Shell, message: Message) -> Task<Message> {
             }
         }
         Message::BillingChanged => {}
+        Message::LlmJobsChanged => {
+            if shell.context.llm_jobs.active_count() == 0 {
+                return Task::done(Message::Reload);
+            }
+        }
         Message::DismissBilling(provider) => shell.context.billing.dismiss(provider),
         Message::Notifications(msg) => {
             let runner = shell.runner();
@@ -838,6 +852,8 @@ fn place_for(path: &str) -> Option<Place> {
         "joblog_extension" => Place::Screen(Screen::JoblogExtension),
         "devices" => Place::Screen(Screen::Devices),
         "email" => Place::Screen(Screen::Email),
+        "writing" => Place::Screen(Screen::Writing),
+        "taxonomy" => Place::Screen(Screen::Taxonomy),
         "job_scan" => Place::JobSearches(job_searches::Page::List),
         "job_scan/create" => Place::JobSearches(job_searches::Page::Form(0)),
         "companies" => Place::Companies(companies_screen::Page::List),
@@ -968,6 +984,7 @@ fn view(shell: &Shell) -> Element<'_, Message> {
         status_line(
             &shell.status,
             local_model::preparation_status(&shell.setup.models),
+            shell.context.llm_jobs.summary_line(),
             shell.drawer_open,
             shell.unread,
         )
@@ -1153,6 +1170,7 @@ fn not_listening(context: &Context) -> Option<String> {
 fn status_line(
     status: &[(Health, String)],
     preparation: Option<(Health, String)>,
+    llm_activity: Option<String>,
     drawer_open: bool,
     unread: i64,
 ) -> Element<'_, Message> {
@@ -1182,6 +1200,18 @@ fn status_line(
             .padding([4, 8])
             .style(style::standard_button)
             .on_press(Message::Show(Screen::LocalModel)),
+        );
+    }
+    if let Some(activity) = llm_activity {
+        parts = parts.push(
+            button(
+                row![style::dot(Health::Ready), text(activity).size(style::CAPTION_SIZE)]
+                    .spacing(6)
+                    .align_y(Center),
+            )
+            .padding([4, 8])
+            .style(style::standard_button)
+            .on_press(Message::Show(Screen::TaskManager)),
         );
     }
     let line = row![parts, bell(drawer_open, unread)].align_y(Center);

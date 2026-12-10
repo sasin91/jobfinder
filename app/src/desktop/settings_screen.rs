@@ -8,6 +8,7 @@ use super::{GAP, Message, Runner, Screen, style, updates, widgets};
 use crate::context::Context;
 use crate::dashboard::Health;
 use crate::job_scan::scan_service;
+use crate::preferences;
 
 /// The padding inside a card.
 const CARD_PADDING: f32 = 16.0;
@@ -16,6 +17,8 @@ const COUNT_WIDTH: f32 = 90.0;
 #[derive(Default)]
 pub struct State {
     auto_write_top: String,
+    pdf_save_dir: String,
+    pdf_status: Option<(Health, String)>,
     loaded: bool,
     busy: bool,
     status: Option<(Health, String)>,
@@ -24,10 +27,16 @@ pub struct State {
 #[derive(Clone)]
 pub enum Msg {
     Load,
-    Loaded(Result<i64, String>),
+    Loaded(Result<(i64, String), String>),
     EditAutoWriteTop(String),
     SaveAutoWriteTop,
     SavedAutoWriteTop(Result<i64, String>),
+    EditPdfSaveDir(String),
+    BrowsePdfSaveDir,
+    PdfSaveDirPicked(Option<String>),
+    SavePdfSaveDir,
+    ResetPdfSaveDir,
+    SavedPdfSaveDir(Result<String, String>),
 }
 
 pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -35,15 +44,22 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::Load => {
             state.busy = true;
             return runner.run(
-                |context| async move { scan_service::auto_write_top(context.db()).await.map_err(|e| e.to_string()) },
+                |context| async move {
+                    let limit = scan_service::auto_write_top(context.db())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let pdf_dir = preferences::pdf_save_dir(context.db()).await.display().to_string();
+                    Ok((limit, pdf_dir))
+                },
                 |answer| Msg::Loaded(answer.and_then(|r| r)),
             );
         }
         Msg::Loaded(result) => {
             state.busy = false;
             match result {
-                Ok(limit) => {
+                Ok((limit, pdf_dir)) => {
                     state.auto_write_top = limit.to_string();
+                    state.pdf_save_dir = pdf_dir;
                     state.loaded = true;
                 }
                 Err(why) => state.status = Some((Health::Attention, why)),
@@ -89,6 +105,74 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     state.status = Some((Health::Ready, text));
                 }
                 Err(why) => state.status = Some((Health::Attention, why)),
+            }
+        }
+        Msg::EditPdfSaveDir(value) => {
+            state.pdf_save_dir = value;
+            state.pdf_status = None;
+        }
+        Msg::BrowsePdfSaveDir if !state.busy => {
+            state.busy = true;
+            state.pdf_status = None;
+            let start = preferences::expand_tilde(&state.pdf_save_dir);
+            return runner.run(
+                move |_| async move {
+                    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose default PDF save folder");
+                    if start.is_dir() {
+                        dialog = dialog.set_directory(&start);
+                    }
+                    dialog.pick_folder().await.map(|f| f.path().display().to_string())
+                },
+                |answer| Msg::PdfSaveDirPicked(answer.ok().flatten()),
+            );
+        }
+        Msg::PdfSaveDirPicked(picked) => {
+            state.busy = false;
+            if let Some(folder) = picked {
+                state.pdf_save_dir = folder;
+                return update(state, Msg::SavePdfSaveDir, runner);
+            }
+        }
+        Msg::SavePdfSaveDir if !state.busy => {
+            let typed = state.pdf_save_dir.clone();
+            if let Err(why) = preferences::parse_pdf_save_dir(&typed) {
+                state.pdf_status = Some((Health::Attention, why));
+                return Task::none();
+            }
+            state.busy = true;
+            state.pdf_status = None;
+            return runner.run(
+                move |context| async move {
+                    preferences::save_pdf_save_dir(context.db(), &typed)
+                        .await
+                        .map(|path| path.display().to_string())
+                        .map_err(|e| e.message)
+                },
+                |answer| Msg::SavedPdfSaveDir(answer.and_then(|r| r)),
+            );
+        }
+        Msg::ResetPdfSaveDir if !state.busy => {
+            state.busy = true;
+            state.pdf_status = None;
+            return runner.run(
+                |context| async move {
+                    preferences::save_pdf_save_dir(context.db(), "")
+                        .await
+                        .map(|path| path.display().to_string())
+                        .map_err(|e| e.message)
+                },
+                |answer| Msg::SavedPdfSaveDir(answer.and_then(|r| r)),
+            );
+        }
+        Msg::SavedPdfSaveDir(result) => {
+            state.busy = false;
+            match result {
+                Ok(path) => {
+                    state.pdf_save_dir = path.clone();
+                    state.loaded = true;
+                    state.pdf_status = Some((Health::Ready, format!("Saved. PDFs default to {path}.")));
+                }
+                Err(why) => state.pdf_status = Some((Health::Attention, why)),
             }
         }
         _ => {}
@@ -176,6 +260,40 @@ pub fn view<'a>(context: &'a Context, state: &'a State, update: &'a updates::Sta
     if let Some((health, message)) = &state.status {
         scan_writing = scan_writing.push(widgets::message_bar(*health, message.as_str()));
     }
+    let default_pdf_hint = preferences::default_pdf_save_dir().display().to_string();
+    let mut pdf_export = column![
+        text("Default PDF save folder")
+            .font(style::semibold())
+            .size(style::BODY_SIZE),
+        row![
+            text_input(&default_pdf_hint, &state.pdf_save_dir)
+                .on_input(|v| Message::Settings(Msg::EditPdfSaveDir(v)))
+                .on_submit(Message::Settings(Msg::SavePdfSaveDir))
+                .size(style::BODY_SIZE)
+                .padding(8)
+                .width(Fill)
+                .style(style::text_field),
+            button(text("Browse…").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && state.loaded).then_some(Message::Settings(Msg::BrowsePdfSaveDir))),
+            button(text("Save").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && state.loaded).then_some(Message::Settings(Msg::SavePdfSaveDir))),
+            button(text("Reset").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && state.loaded).then_some(Message::Settings(Msg::ResetPdfSaveDir))),
+        ]
+        .spacing(8)
+        .align_y(Center),
+        text("Default folder offered when saving applications, résumés, CVs, or job ads as PDFs (default: ~/Documents).")
+            .size(style::CAPTION_SIZE)
+            .style(style::secondary),
+    ]
+    .spacing(6)
+    .padding([12.0, CARD_PADDING]);
+    if let Some((health, message)) = &state.pdf_status {
+        pdf_export = pdf_export.push(widgets::message_bar(*health, message.as_str()));
+    }
     let database = if context.database.path.is_empty() {
         "In memory".to_string()
     } else {
@@ -199,6 +317,8 @@ pub fn view<'a>(context: &'a Context, state: &'a State, update: &'a updates::Sta
         container(pages).width(Fill).style(style::card),
         text("Automatic writing").font(style::semibold()).size(style::SECTION_SIZE),
         container(scan_writing).width(Fill).style(style::card),
+        text("PDF exports").font(style::semibold()).size(style::SECTION_SIZE),
+        container(pdf_export).width(Fill).style(style::card),
         text("Your data").font(style::semibold()).size(style::SECTION_SIZE),
         container(data).width(Fill).style(style::card),
     ]

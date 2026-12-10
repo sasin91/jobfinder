@@ -19,6 +19,7 @@ use crate::job_sites::signed_in::SignedInBrowser;
 use crate::laya::laya_client::LayaClient;
 use crate::llama::llama_server::LlamaServer;
 use crate::llm::billing::Billing;
+use crate::llm_jobs::LlmJobs;
 use crate::matches::match_model::SortOrder;
 use crate::matches::match_service;
 use crate::matches::page_reader::Readers;
@@ -60,6 +61,8 @@ pub struct Context {
     pub signed_in: Option<SignedInBrowser>,
     /// The work running now, for the task manager (task_manager::running_work).
     pub running: Arc<RunningWork>,
+    /// User-initiated LLM generation tasks running in the background (llm_jobs).
+    pub llm_jobs: Arc<LlmJobs>,
     /// Whether a game runs, as last looked (game_mode).
     pub game_mode: GameMode,
     /// How the system's notifications are raised (notifications; none unless main sets it).
@@ -99,6 +102,7 @@ impl Context {
             scan_in_memory: AtomicBool::new(false),
             signed_in: None,
             running: Arc::default(),
+            llm_jobs: Arc::default(),
             game_mode: GameMode::default(),
             toasts: Toasts::default(),
             devices: Devices::default(),

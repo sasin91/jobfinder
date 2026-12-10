@@ -37,23 +37,56 @@ pub const PAUSE_BETWEEN_READS: Duration = Duration::from_secs(2);
 const READ_TIME_LIMIT: Duration = Duration::from_secs(90);
 
 /// What the sites write on a post that no longer takes applications, in lower case.
-const CLOSED_PHRASES: [&str; 16] = [
+const CLOSED_PHRASES: [&str; 49] = [
     "annoncen er udløbet",
     "annoncen er ikke længere aktiv",
     "jobannoncen ikke længere er aktuel",
+    "jobannoncen er udløbet",
+    "jobannoncen er lukket",
+    "jobannoncen er ikke længere aktiv",
+    "jobannoncen er ikke længere tilgængelig",
+    "denne jobannonce er udløbet",
+    "denne jobannonce er lukket",
+    "denne jobannonce er ikke længere tilgængelig",
+    "ikke længere åben for ansøgninger",
+    "modtager ikke længere ansøgninger",
+    "accepterer ikke længere ansøgninger",
     "jobbet er ikke længere aktivt",
+    "jobbet er ikke længere tilgængeligt",
+    "jobbet er udløbet",
+    "jobbet er lukket",
+    "dette job er udløbet",
     "opslaget er udløbet",
+    "opslaget er ikke længere aktivt",
+    "opslaget er lukket",
     "stillingen er besat",
     "stillingen er blevet besat",
+    "stillingen er ikke længere aktiv",
+    "stillingen er ikke længere ledig",
+    "stillingen er lukket",
+    "stillingen er udløbet",
     "ansøgningsfristen er udløbet",
+    "ansøgningsfristen er overskredet",
+    "ansøgningsfristen er passeret",
+    "vi kunne ikke finde dette job",
     "no longer accepting applications",
+    "applications are closed",
+    "applications are no longer accepted",
+    "applications are no longer being accepted",
     "this job has expired",
     "this job ad has expired",
     "this job is no longer available",
+    "job is no longer available",
+    "job no longer available",
     "this job posting has expired",
+    "this job posting is closed",
+    "this job posting is no longer available",
     "this position has been filled",
     "the position has been filled",
+    "this position is no longer available",
+    "this position is closed",
     "this job is closed",
+    "we couldn't find this job",
 ];
 
 /// The start of the path of a site's search page: a post's link that lands there was taken down
@@ -77,10 +110,18 @@ pub enum Closed {
     SaysClosed,
     /// Its link now lands on the site's front page or search page.
     Moved,
+    /// The user marked it as unavailable.
+    ByHand,
 }
 
 impl Closed {
-    const ALL: [Closed; 4] = [Closed::Deadline, Closed::Gone, Closed::SaysClosed, Closed::Moved];
+    const ALL: [Closed; 5] = [
+        Closed::Deadline,
+        Closed::Gone,
+        Closed::SaysClosed,
+        Closed::Moved,
+        Closed::ByHand,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -88,6 +129,7 @@ impl Closed {
             Closed::Gone => "gone",
             Closed::SaysClosed => "says_closed",
             Closed::Moved => "moved",
+            Closed::ByHand => "by_hand_closed",
         }
     }
 
@@ -102,6 +144,7 @@ impl Closed {
             Closed::Gone => "the post was taken down",
             Closed::SaysClosed => "the post says it is closed",
             Closed::Moved => "the link now goes to the site's front page",
+            Closed::ByHand => "marked as unavailable",
         }
     }
 }
@@ -221,25 +264,48 @@ pub async fn read_post(url: &str, readers: Readers<'_>) -> Finding {
         };
     }
     if job_sites::is_signed_in_post(url) {
-        if readers.signed_in.is_none() {
-            return Finding::Unknown("It is read in JobFinder's signed-in browser, which isn't set up.".to_string());
-        }
-        return match job_sites::read_post(url, readers).await {
-            Some(Ok(page)) => judge_page(url, &page.url, &page.text),
-            Some(Err(why)) => Finding::Unknown(why),
-            None => Finding::Unknown("JobFinder's signed-in browser couldn't read it.".to_string()),
-        };
+        return job_sites::check_signed_in_open(url, readers).await;
     }
     let resolved = job_sites::jobindex::post_link(url);
     let fetch_url = resolved.as_deref().unwrap_or(url);
     match page_reader::get_or_status(fetch_url, &page_reader::PAGE).await {
         // An opening on a career page is looked for on the whole page, as it was found there.
         Ok(Got::Page(fetched)) => match crate::companies::company_check::inline_opening(url) {
-            Some(title) => judge_opening(&title, &page_reader::whole_text(&fetched.body, &fetched.content_type)),
-            None => match page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url) {
-                Ok(page) => judge_page(url, &fetched.url, &page.text),
-                Err(why) => Finding::Unknown(why),
-            },
+            Some(title) => {
+                let text = page_reader::whole_text(&fetched.body, &fetched.content_type);
+                let needs_browser = page_reader::is_too_short(&text)
+                    || page_reader::has_js_placeholder(&fetched.body, &fetched.content_type, &fetched.url, &text);
+                if needs_browser
+                    && let Ok(Some(rendered)) = page_reader::render_text_in_browser(&fetched.url, "", readers).await
+                {
+                    return judge_opening(&title, &rendered.text);
+                }
+                judge_opening(&title, &text)
+            }
+            None => {
+                let (finding, needs_browser) =
+                    match page_reader::to_text(&fetched.body, &fetched.content_type, &fetched.url) {
+                        Ok(page) => {
+                            let finding = judge_page(url, &fetched.url, &page.text);
+                            let placeholder = page_reader::has_js_placeholder(
+                                &fetched.body,
+                                &fetched.content_type,
+                                &fetched.url,
+                                &page.text,
+                            );
+                            let needs = matches!(finding, Finding::Unknown(_)) || placeholder;
+                            (finding, needs)
+                        }
+                        Err(why) => (Finding::Unknown(why), true),
+                    };
+                if needs_browser
+                    && !matches!(finding, Finding::Closed(_))
+                    && let Ok(Some(rendered)) = page_reader::render_text_in_browser(&fetched.url, "", readers).await
+                {
+                    return judge_page(url, &rendered.url, &rendered.text);
+                }
+                finding
+            }
         },
         Ok(Got::Status { status, .. }) if GONE_STATUSES.contains(&status) => Finding::Closed(Closed::Gone),
         Ok(Got::Status { status, .. }) => Finding::Unknown(format!("The page answered HTTP {status}.")),
@@ -292,6 +358,12 @@ impl CheckReport {
 /// found closed, not said to be open by the user): each one's deadline, then its post when it
 /// wasn't read in READ_EVERY_SECONDS, pause apart. What couldn't be read is logged.
 pub async fn check(context: &Context, pause: Duration) -> Result<CheckReport, ServiceError> {
+    check_with_force(context, pause, false).await
+}
+
+/// Like `check`, but when `force` is true every open match with a URL is re-read even if it was
+/// checked within READ_EVERY_SECONDS.
+pub async fn check_with_force(context: &Context, pause: Duration, force: bool) -> Result<CheckReport, ServiceError> {
     let db = context.db();
     let mut report = CheckReport::default();
     let today = today();
@@ -309,7 +381,12 @@ pub async fn check(context: &Context, pause: Duration) -> Result<CheckReport, Se
             report.closed += 1;
             continue;
         }
-        let Some(url) = url_to_read(&saved, now) else {
+        let url = if force {
+            saved.job_url.as_deref().map(str::trim).filter(|url| !url.is_empty())
+        } else {
+            url_to_read(&saved, now)
+        };
+        let Some(url) = url else {
             continue;
         };
         if read_one {
@@ -326,13 +403,14 @@ pub async fn check(context: &Context, pause: Duration) -> Result<CheckReport, Se
         let finding = running_work::timeout_unpaused(READ_TIME_LIMIT, read_post(url, context.readers()))
             .await
             .unwrap_or_else(|_| Finding::Unknown(format!("It took over {} s to read.", READ_TIME_LIMIT.as_secs())));
-        match_model::mark_open_checked(db, saved.id, now).await?;
+        let checked_at = chrono::Utc::now().timestamp();
+        match_model::mark_open_checked(db, saved.id, checked_at).await?;
         report.read += 1;
         match finding {
             Finding::Open => {}
             Finding::Closed(why) => {
                 crate::say!("still_open: match {}: closed, {}.", saved.id, why.says());
-                match_model::close(db, saved.id, why.as_str(), now).await?;
+                match_model::close(db, saved.id, why.as_str(), checked_at).await?;
                 report.closed += 1;
             }
             Finding::Unknown(why) => {
@@ -345,6 +423,37 @@ pub async fn check(context: &Context, pause: Duration) -> Result<CheckReport, Se
         }
     }
     Ok(report)
+}
+
+/// Checks a single saved match immediately (ignoring READ_EVERY_SECONDS): updates its deadline /
+/// checked timestamp and marks it closed when its deadline passed or its post is closed.
+pub async fn check_one(context: &Context, id: i64) -> Result<Finding, ServiceError> {
+    let db = context.db();
+    let Some(saved) = match_model::open_to_check_one(db, id).await? else {
+        return Err(ServiceError::new(
+            ErrorKind::NotFound,
+            "That saved match was not found.",
+        ));
+    };
+    let today = today();
+    let now = chrono::Utc::now().timestamp();
+    if deadline_passed(context, &saved, today).await? {
+        match_model::close(db, saved.id, Closed::Deadline.as_str(), now).await?;
+        return Ok(Finding::Closed(Closed::Deadline));
+    }
+    let Some(url) = saved.job_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else {
+        return Ok(Finding::Unknown("This match has no link to check.".to_string()));
+    };
+    let finding = running_work::timeout_unpaused(READ_TIME_LIMIT, read_post(url, context.readers()))
+        .await
+        .unwrap_or_else(|_| Finding::Unknown(format!("It took over {} s to read.", READ_TIME_LIMIT.as_secs())));
+    let checked_at = chrono::Utc::now().timestamp();
+    match_model::mark_open_checked(db, saved.id, checked_at).await?;
+    if let Finding::Closed(why) = &finding {
+        crate::say!("still_open: match {}: closed, {}.", saved.id, why.says());
+        match_model::close(db, saved.id, why.as_str(), checked_at).await?;
+    }
+    Ok(finding)
 }
 
 /// Whether saved's deadline has passed by today. A deadline not kept yet (a match saved before
@@ -375,6 +484,20 @@ fn url_to_read(saved: &OpenToCheck, now: i64) -> Option<&str> {
 /// The check, by hand ("Check now" on Saved matches): what it found, in words.
 pub async fn check_now(context: &Context) -> Result<String, ServiceError> {
     Ok(check(context, PAUSE_BETWEEN_READS).await?.summary())
+}
+
+/// The user saying saved match id's job is no longer open: it moves to the No longer open list
+/// without rejecting it or affecting ranking feedback.
+pub async fn mark_unavailable(context: &Context, id: i64) -> Result<(), ServiceError> {
+    let now = chrono::Utc::now().timestamp();
+    if match_model::close_by_hand(context.db(), id, Closed::ByHand.as_str(), now).await? {
+        Ok(())
+    } else {
+        Err(ServiceError::new(
+            ErrorKind::NotFound,
+            "That saved match was not found.",
+        ))
+    }
 }
 
 /// The user saying saved match id's job is still open: it leaves the No longer open list, and
@@ -623,5 +746,70 @@ mod tests {
         assert_eq!(check(&context, Duration::ZERO).await.unwrap(), CheckReport::default());
         let all = match_model::best_first(&pool, 10, "", "all").await.unwrap();
         assert_eq!(all.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn marking_unavailable_moves_a_match_to_closed_without_rejecting_it() {
+        let pool = db::open_in_memory().await.unwrap();
+        pool.execute(sqlx::raw_sql(SEED)).await.unwrap();
+        let context = Context::new(
+            pool.clone(),
+            std::sync::Arc::new(crate::taxonomy::Taxonomy::load()),
+            crate::account::key_vault::KeyVault::with_key_in_memory(),
+        );
+
+        mark_unavailable(&context, 2).await.unwrap();
+        let closed = match_model::best_first(&pool, 10, "", match_model::CLOSED)
+            .await
+            .unwrap();
+        assert_eq!(closed.rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(closed.rows[0].opening.closed_why, Closed::ByHand.as_str());
+        assert!(
+            describe(&closed.rows[0].opening, today()).ends_with("marked as unavailable"),
+            "{}",
+            describe(&closed.rows[0].opening, today())
+        );
+
+        // Rejected list is untouched.
+        let rejected = match_model::best_first(&pool, 10, "", "rejected")
+            .await
+            .unwrap();
+        assert_eq!(rejected.rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![3]);
+
+        // Reversible with keep_open, and can be marked unavailable again afterwards.
+        keep_open(&context, 2).await.unwrap();
+        let closed = match_model::best_first(&pool, 10, "", match_model::CLOSED)
+            .await
+            .unwrap();
+        assert!(closed.rows.is_empty());
+
+        mark_unavailable(&context, 2).await.unwrap();
+        let closed = match_model::best_first(&pool, 10, "", match_model::CLOSED)
+            .await
+            .unwrap();
+        assert_eq!(closed.rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(closed.rows[0].opening.closed_why, Closed::ByHand.as_str());
+
+        // Missing match id returns NotFound.
+        let err = mark_unavailable(&context, 9999).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn check_one_closes_a_single_expired_match() {
+        let pool = db::open_in_memory().await.unwrap();
+        pool.execute(sqlx::raw_sql(SEED)).await.unwrap();
+        let context = Context::new(
+            pool.clone(),
+            std::sync::Arc::new(crate::taxonomy::Taxonomy::load()),
+            crate::account::key_vault::KeyVault::with_key_in_memory(),
+        );
+
+        assert_eq!(check_one(&context, 1).await.unwrap(), Finding::Closed(Closed::Deadline));
+        let closed = match_model::best_first(&pool, 10, "", match_model::CLOSED)
+            .await
+            .unwrap();
+        assert_eq!(closed.rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(check_one(&context, 9999).await.unwrap_err().kind, ErrorKind::NotFound);
     }
 }

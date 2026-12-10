@@ -17,8 +17,8 @@ pub(super) enum Outcome {
 
 fn kind_tone(kind: Option<Kind>) -> Tone {
     match kind {
-        Some(Kind::GoodMatch | Kind::ScanFinished | Kind::ApplicationReply) => Tone::Ok,
-        Some(Kind::ScanFailed | Kind::JobsClosed | Kind::FollowUp) => Tone::Warn,
+        Some(Kind::GoodMatch | Kind::ScanFinished | Kind::ApplicationReply | Kind::GenerationDone) => Tone::Ok,
+        Some(Kind::ScanFailed | Kind::JobsClosed | Kind::FollowUp | Kind::GenerationFailed) => Tone::Warn,
         Some(Kind::CompanyChanged) | None => Tone::Accent,
     }
 }

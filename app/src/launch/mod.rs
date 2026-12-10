@@ -8,9 +8,10 @@ mod settings;
 mod setup;
 mod shortlist;
 mod tasks;
-mod ui;
-mod writing;
 mod taxonomy;
+mod ui;
+mod vim;
+mod writing;
 
 use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use jobfinder::setup::setup_steps::Step as SetupStep;
 use jobfinder::task_manager;
 
 use self::ui::{Layout, Theme};
+use self::vim::{ListView, MotionOutcome, MotionState};
 
 const INSTALL_QUESTION: &str = "Add JobFinder scan status to the Omarchy bar?";
 const SHORTLIST_PREVIEW_LIMIT: usize = 5;
@@ -259,7 +261,9 @@ fn terminal_app(
     let mut show_tasks = false;
     let mut task_selected = 0usize;
     let mut task_offset = 0usize;
+    let mut task_motion = MotionState::default();
     let mut shortlist_selected = 0usize;
+    let mut dash_motion = MotionState::default();
 
     let mut message = String::new();
     if !runtime.block_on(progress::read(context.db()))?.completed
@@ -270,6 +274,7 @@ fn terminal_app(
     let mut offer = omarchy::available();
     let mut dash = runtime.block_on(DashboardData::load(&context));
     let mut last_dash_refresh = Instant::now();
+    let mut last_llm_version = context.llm_jobs.version();
     let mut pending_link: Option<String> = None;
 
     let mut screen = Screen::open()?;
@@ -308,6 +313,16 @@ fn terminal_app(
                 message = format!("Desktop Task Manager exited with {status}.");
             }
         }
+        let llm_version = context.llm_jobs.version();
+        if llm_version != last_llm_version {
+            last_llm_version = llm_version;
+            dash = runtime.block_on(DashboardData::load(&context));
+            last_dash_refresh = Instant::now();
+            let done = context.llm_jobs.take_all_finished();
+            if let Some(last) = done.last() {
+                message = format!("{}: {}", last.title, last.message);
+            }
+        }
         if last_dash_refresh.elapsed() >= DASHBOARD_REFRESH_EVERY {
             dash = runtime.block_on(DashboardData::load(&context));
             last_dash_refresh = Instant::now();
@@ -326,6 +341,7 @@ fn terminal_app(
             let (rows, connected) = runtime.block_on(tasks::collect(&context, live, &snapshot));
             desktop_connected = connected;
             current_tasks = rows;
+            let task_cmd = task_motion.showcmd();
             tasks::draw(
                 &mut screen.0,
                 &current_tasks,
@@ -333,8 +349,10 @@ fn terminal_app(
                 &mut task_selected,
                 &mut task_offset,
                 &message,
+                &task_cmd,
             )?;
         } else {
+            let dash_cmd = dash_motion.showcmd();
             screen.draw(
                 &context,
                 &dash,
@@ -343,6 +361,7 @@ fn terminal_app(
                 offer,
                 manual_scan.is_some(),
                 &message,
+                &dash_cmd,
             )?;
         }
 
@@ -352,27 +371,52 @@ fn terminal_app(
         let Event::Key(KeyEvent {
             code,
             modifiers,
-            kind: KeyEventKind::Press,
+            kind,
             ..
         }) = event::read()?
         else {
             continue;
         };
+        if !matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
         if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
             break;
         }
 
         if show_tasks {
+            if code == KeyCode::Esc && task_motion.is_pending() {
+                task_motion.clear();
+                continue;
+            }
+            let page = tasks::page_size()?;
+            match vim::apply_list_motion(
+                code,
+                modifiers,
+                ListView {
+                    len: current_tasks.len(),
+                    offset: task_offset,
+                    visible: page,
+                    selected: task_selected,
+                },
+                &mut task_motion,
+                true,
+            ) {
+                MotionOutcome::Moved(next) => {
+                    task_selected = next;
+                    continue;
+                }
+                MotionOutcome::Pending => continue,
+                MotionOutcome::Unhandled => {}
+            }
+
             match code {
                 KeyCode::Char('q') => break,
-                KeyCode::Esc | KeyCode::Char('t') => {
+                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h' | 't') => {
                     show_tasks = false;
+                    task_motion.clear();
                     message.clear();
                 }
-                KeyCode::Up | KeyCode::Char('k') => task_selected = task_selected.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => task_selected = task_selected.saturating_add(1),
-                KeyCode::PageUp => task_selected = task_selected.saturating_sub(tasks::page_size()?),
-                KeyCode::PageDown => task_selected = task_selected.saturating_add(tasks::page_size()?),
                 KeyCode::Char('p') => {
                     if let Some(row) = current_tasks.get(task_selected)
                         && let Some(task) = row.local_task
@@ -396,7 +440,7 @@ fn terminal_app(
                         }
                     }
                 }
-                KeyCode::Char('o') => {
+                KeyCode::Char('o' | 'l') | KeyCode::Right | KeyCode::Enter => {
                     if let Some(url) = current_tasks.get(task_selected).and_then(|r| r.link.as_deref()) {
                         message = match ui::open_in_browser(url) {
                             Ok(()) => "Opened task link in browser.".into(),
@@ -404,7 +448,7 @@ fn terminal_app(
                         };
                     }
                 }
-                KeyCode::Char('g') => {
+                KeyCode::Char('d') => {
                     if desktop_connected && runtime.block_on(jobfinder::instance::bring_to_front(port, true)) {
                         message = "Desktop Task Manager opened.".into();
                     } else if desktop_launch.is_none() {
@@ -417,22 +461,48 @@ fn terminal_app(
                         };
                     }
                 }
+                KeyCode::Char('?') => {
+                    let (next, _) =
+                        screen.suspend(|| ui::pager("Vim navigation & keybindings", vim::HELP_TEXT))?;
+                    screen = next;
+                }
                 _ => {}
             }
             continue;
         }
 
+        if code == KeyCode::Esc && dash_motion.is_pending() {
+            dash_motion.clear();
+            continue;
+        }
+        // Keep `M` free on the dashboard for `[M] Language & local models` (shortlist preview has <= 5 rows).
+        if code != KeyCode::Char('M') {
+            match vim::apply_list_motion(
+                code,
+                modifiers,
+                ListView {
+                    len: dash.shortlist.len(),
+                    offset: 0,
+                    visible: dash.shortlist.len().max(1),
+                    selected: shortlist_selected,
+                },
+                &mut dash_motion,
+                false,
+            ) {
+                MotionOutcome::Moved(next) => {
+                    shortlist_selected = next;
+                    continue;
+                }
+                MotionOutcome::Pending => continue,
+                MotionOutcome::Unhandled => {}
+            }
+        } else {
+            dash_motion.clear();
+        }
+
         match code {
             KeyCode::Char('q') | KeyCode::Esc => break,
-            KeyCode::Up | KeyCode::Char('k') => {
-                shortlist_selected = shortlist_selected.saturating_sub(1);
-            }
-            KeyCode::Down => {
-                if !dash.shortlist.is_empty() {
-                    shortlist_selected = (shortlist_selected + 1).min(dash.shortlist.len() - 1);
-                }
-            }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(row) = dash.shortlist.get(shortlist_selected) {
                     let id = row.id;
                     let (next, answer) =
@@ -477,7 +547,24 @@ fn terminal_app(
                     }
                 }
             }
-            KeyCode::Char('j') => {
+            KeyCode::Char('/') => {
+                let (next, answer) =
+                    screen.suspend(|| runtime.block_on(shortlist::browse_search(&context, SHORTLIST)))?;
+                screen = next;
+                dash = runtime.block_on(DashboardData::load(&context));
+                last_dash_refresh = Instant::now();
+                match answer {
+                    Ok(shortlist::Outcome::OpenLanguageModels) => pending_link = Some("account".into()),
+                    Ok(shortlist::Outcome::Back(msg)) => message = msg.unwrap_or_default(),
+                    Err(err) => message = err,
+                }
+            }
+            KeyCode::Char('?') => {
+                let (next, _) =
+                    screen.suspend(|| ui::pager("Vim navigation & keybindings", vim::HELP_TEXT))?;
+                screen = next;
+            }
+            KeyCode::Char('b') => {
                 let (next, answer) =
                     screen.suspend(|| runtime.block_on(shortlist::browse(&context, SHORTLIST)))?;
                 screen = next;
@@ -514,7 +601,7 @@ fn terminal_app(
                 last_dash_refresh = Instant::now();
                 message = answer.unwrap_or_else(Some).unwrap_or_default();
             }
-            KeyCode::Char('l') => {
+            KeyCode::Char('M') => {
                 let (next, answer) =
                     screen.suspend(|| runtime.block_on(models::run_language_models(&context)))?;
                 screen = next;
@@ -581,7 +668,7 @@ fn terminal_app(
                     Err(err) => message = err,
                 }
             }
-            KeyCode::Char('g') => {
+            KeyCode::Char('p') => {
                 let next = !context.game_mode.manual();
                 context.game_mode.set_manual(next);
                 message = if next {
@@ -594,6 +681,7 @@ fn terminal_app(
                 show_tasks = true;
                 task_selected = 0;
                 task_offset = 0;
+                task_motion.clear();
                 message.clear();
             }
             KeyCode::Char('s') => {
@@ -785,6 +873,7 @@ impl Screen {
         offer: bool,
         starting_scan: bool,
         message: &str,
+        showcmd: &str,
     ) -> io::Result<()> {
         let theme = Theme::load();
         let layout = Layout::measure();
@@ -821,6 +910,17 @@ impl Screen {
                 SetForegroundColor(theme.green),
                 SetAttribute(Attribute::Bold),
                 Print("● Game mode"),
+                SetAttribute(Attribute::Reset),
+            )?;
+        }
+        let active_ai = context.llm_jobs.active_count();
+        if active_ai > 0 {
+            queue!(
+                self.0,
+                Print("   "),
+                SetForegroundColor(theme.accent),
+                SetAttribute(Attribute::Bold),
+                Print(format!("⟳ {active_ai} AI")),
                 SetAttribute(Attribute::Reset),
             )?;
         }
@@ -937,11 +1037,17 @@ impl Screen {
                     Print("\r\n")
                 )?;
             }
+            let hint = if showcmd.is_empty() {
+                "  j/k select · gg/G · l/Enter or 1–5 open · / search · [b] full Shortlist"
+            } else {
+                "  [g] press g for top · Esc cancel"
+            };
             queue!(
                 self.0,
                 Print(&pad),
                 SetForegroundColor(theme.muted),
-                Print("  ↑/↓ select · Enter or 1–5 open · [j] full Shortlist & filters\r\n"),
+                Print(ui::fit_width(hint, layout.width)),
+                Print("\r\n"),
                 ResetColor
             )?;
         }
@@ -978,6 +1084,21 @@ impl Screen {
             )?;
         }
         queue!(self.0, ResetColor, Print("\r\n"))?;
+
+        if let Some(ai_summary) = context.llm_jobs.summary_line() {
+            queue!(
+                self.0,
+                Print(&pad),
+                SetForegroundColor(theme.accent),
+                SetAttribute(Attribute::Bold),
+                Print("⟳ AI generating: "),
+                SetAttribute(Attribute::Reset),
+                SetForegroundColor(theme.bright),
+                Print(ui::fit_width(&ai_summary, layout.width.saturating_sub(17))),
+                ResetColor,
+                Print("\r\n")
+            )?;
+        }
 
         if let Some(provider) = &snapshot.last_provider {
             queue!(
@@ -1043,7 +1164,7 @@ impl Screen {
         };
 
         let left: Vec<(&str, String)> = vec![
-            ("j", format!("Shortlist ({shortlist_count})")),
+            ("b", format!("Shortlist ({shortlist_count})")),
             ("a", "Match a job".into()),
             ("f", "Job searches".into()),
             ("c", "Companies".into()),
@@ -1053,14 +1174,14 @@ impl Screen {
             ("d", "Open desktop app".into()),
         ];
         let right: Vec<(&str, String)> = vec![
-            ("l", "Language & local models".into()),
+            ("M", "Language & local models".into()),
             ("w", "Writing & profile".into()),
             ("x", "Taxonomy".into()),
             ("n", notif_label),
             ("i", int_label),
-            ("g", game_label.into()),
+            ("p", game_label.into()),
             ("s", "Setup wizard".into()),
-            ("o", "Settings & updates  [q] Quit".into()),
+            ("o", "Settings  [?] Keys  [q] Quit".into()),
         ];
 
         let col_width = (layout.width / 2).max(20);

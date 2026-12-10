@@ -12,6 +12,7 @@ use jobfinder::context::Context;
 use jobfinder::game_mode::stand_in;
 use jobfinder::llama::hardware::gigabytes;
 use jobfinder::llm::{ANTHROPIC, LLAMA_CPP, LOCAL, OPENAI};
+use jobfinder::llm_jobs::{self, JobKey, JobOutcome, StartOutcome};
 use jobfinder::setup::setup_steps;
 
 use super::ui::{self, Abort, Cell, Choice, Tone};
@@ -380,6 +381,19 @@ pub(super) async fn run_local_models(context: &Arc<Context>) -> Result<Option<St
             ui::notice(tone, &msg);
             println!();
         }
+        let completed_checks = context
+            .llm_jobs
+            .take_finished_matching(|j| matches!(j.key, JobKey::CheckLocalModel { .. }));
+        if !completed_checks.is_empty() {
+            for done in completed_checks {
+                ui::notice(
+                    if done.ok { Tone::Ok } else { Tone::Err },
+                    &format!("{}: {}", done.title, done.message),
+                );
+            }
+            println!();
+        }
+        ui::show_bg_jobs(context, None);
 
         let mut kv = vec![
             ("Computer", view.computer.clone(), Tone::Normal),
@@ -542,15 +556,33 @@ pub(super) async fn run_local_models(context: &Arc<Context>) -> Result<Option<St
                 }
             }
             Ok(Pick::CheckTaskModel(file)) => {
-                let res = ui::spin(
-                    &format!("Running local check on {file}…"),
-                    Box::pin(context.running.within(model_plan::check(context, &file))),
-                )
-                .await;
-                match res {
-                    Ok(msg) => notice = Some((Tone::Ok, msg)),
-                    Err(err) => notice = Some((Tone::Err, err.message)),
-                }
+                let file_owned = file.clone();
+                let start = llm_jobs::spawn(
+                    context,
+                    JobKey::CheckLocalModel {
+                        file: file_owned.clone(),
+                    },
+                    format!("Checking {}", ui::fit_width(&file_owned, 28)),
+                    "Running local model check…",
+                    "llama_setup",
+                    format!("Local check failed ({file_owned})"),
+                    move |ctx, _say| async move {
+                        let msg = model_plan::check(&ctx, &file_owned)
+                            .await
+                            .map_err(|err| err.message)?;
+                        Ok(JobOutcome::simple("Local model check passed", msg))
+                    },
+                );
+                notice = Some(match start {
+                    StartOutcome::Started => (
+                        Tone::Accent,
+                        format!("⟳ Running local check on {file} in background. You'll be notified when done."),
+                    ),
+                    StartOutcome::AlreadyRunning(step) => (
+                        Tone::Accent,
+                        format!("Local check on {file} is already running ({step})."),
+                    ),
+                });
             }
             Ok(Pick::DownloadServer) => match llama_setup_service::download_server(context) {
                 Ok(()) => notice = Some((

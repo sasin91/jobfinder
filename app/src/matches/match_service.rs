@@ -1258,8 +1258,13 @@ pub async fn write_document(
         });
     }
     let found = saved_match(&context, id).await?;
-    let application_too =
-        found.application_text.is_none() && llm_key::ai_uses(&context).await?.of(document_box::APPLICATION);
+    let app_already_running = context.llm_jobs.is_running(&crate::llm_jobs::JobKey::DocumentWrite {
+        match_id: id,
+        kind: document_box::APPLICATION,
+    });
+    let application_too = found.application_text.is_none()
+        && !app_already_running
+        && llm_key::ai_uses(&context).await?.of(document_box::APPLICATION);
     let mut problem = None;
     if application_too {
         say("Writing the application…");

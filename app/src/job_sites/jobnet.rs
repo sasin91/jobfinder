@@ -117,7 +117,9 @@ pub async fn find_post(id: &str) -> Result<Option<Page>, String> {
         },
         Ok(Got::Status { status, .. }) => (
             format!("Jobnet answered HTTP {status}."),
-            GONE_STATUSES.contains(&status),
+            // Jobnet's anonymous BFF returns 401 for unpublished/archived ads while public
+            // FindJob/Search still succeeds (verified by listed_ad below).
+            GONE_STATUSES.contains(&status) || status == 401,
         ),
         Err(why) => (why, false),
     };

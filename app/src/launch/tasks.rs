@@ -179,6 +179,7 @@ pub(super) fn draw(
     selected: &mut usize,
     offset: &mut usize,
     message: &str,
+    showcmd: &str,
 ) -> io::Result<()> {
     let theme = Theme::load();
     let (width, height) = terminal::size()?;
@@ -283,11 +284,13 @@ pub(super) fn draw(
 
     let current = tasks.get(*selected);
     if height > 3 {
-        let status = if !message.is_empty() {
+        let status = if !showcmd.is_empty() {
+            format!("[{showcmd}]  j/k move · gg/G top/end · Esc cancel")
+        } else if !message.is_empty() {
             message.to_owned()
         } else if tasks.len() > count {
             format!(
-                "{}–{} of {} · ↑/↓ select",
+                "{}–{} of {} · j/k move · gg/G · Ctrl+d/u",
                 *offset + 1,
                 (*offset + count).min(tasks.len()),
                 tasks.len()
@@ -316,11 +319,12 @@ pub(super) fn draw(
                 hints.push(if label == "Unload" { "[x] Unload" } else { "[x] Stop" });
             }
             if row.link.is_some() {
-                hints.push("[o] Open link");
+                hints.push("[o/l] Open link");
             }
         }
-        hints.push("[g] GUI");
-        hints.push("[Esc] Back");
+        hints.push("[d] GUI");
+        hints.push("[h/Esc] Back");
+        hints.push("[?] Keys");
         hints.push("[q] Quit");
         queue!(
             out,

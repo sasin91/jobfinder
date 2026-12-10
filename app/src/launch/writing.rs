@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use jobfinder::account::task_model;
 use jobfinder::context::Context;
+use jobfinder::llm_jobs::{self, JobKey, JobOutcome, JobPayload, StartOutcome};
 use jobfinder::matches::document_box::APPLICATION;
 use jobfinder::matches::document_writer::{WritingPreference, WritingPreferences};
 use jobfinder::matches::{llm_key, match_service};
 use jobfinder::profile;
 use jobfinder::setup::setup_steps;
+use jobfinder::task_manager::running_work::{Stopped, WorkKind};
 
 use super::ui::{self, Abort, Choice, Tone};
 
@@ -33,6 +35,29 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
         ui::draw_banner(Some("Writing & Profile"));
         if let Some((tone, msg)) = notice.take() {
             ui::notice(tone, &msg);
+            println!();
+        }
+        let completed = context.llm_jobs.take_finished_matching(|j| {
+            matches!(j.key, JobKey::ReadCv | JobKey::LearnWritingStyle)
+        });
+        if !completed.is_empty() {
+            for done in completed {
+                ui::notice(
+                    if done.ok { Tone::Ok } else { Tone::Err },
+                    &format!("{}: {}", done.title, done.message),
+                );
+            }
+            println!();
+        }
+        let cv_running = context.llm_jobs.step_of(&JobKey::ReadCv);
+        let style_running = context.llm_jobs.step_of(&JobKey::LearnWritingStyle);
+        let pending_style = context.llm_jobs.pending_writing_style();
+        ui::show_bg_jobs(context, None);
+        if pending_style.is_some() {
+            ui::notice(
+                Tone::Ok,
+                "✓ A newly learned writing style profile is ready to review and save.",
+            );
             println!();
         }
 
@@ -82,6 +107,8 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
 
         #[derive(Clone, Copy)]
         enum Pick {
+            Refresh,
+            ReviewLearnedStyle,
             EditAppPrompt,
             ResetAppPrompt,
             EditResumePrompt,
@@ -95,12 +122,20 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
             Back,
         }
 
-        let mut options = vec![
-            Choice::new(Pick::StyleWizard, "Learn your writing style (Wizard)…"),
-            Choice::new(Pick::EditAppPrompt, "Edit Application prompt…"),
-            Choice::new(Pick::EditResumePrompt, "Edit Résumé prompt…"),
-            Choice::new(Pick::EditStyle, "Edit Writing style profile…"),
-        ];
+        let mut options = Vec::new();
+        if cv_running.is_some() || style_running.is_some() {
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh status (background AI running)"));
+        }
+        if pending_style.is_some() {
+            options.push(Choice::new(
+                Pick::ReviewLearnedStyle,
+                "Review & save learned writing style…",
+            ));
+        }
+        options.push(Choice::new(Pick::StyleWizard, "Learn your writing style (Wizard)…"));
+        options.push(Choice::new(Pick::EditAppPrompt, "Edit Application prompt…"));
+        options.push(Choice::new(Pick::EditResumePrompt, "Edit Résumé prompt…"));
+        options.push(Choice::new(Pick::EditStyle, "Edit Writing style profile…"));
         if app_prefs.prompt.is_some() {
             options.push(Choice::new(Pick::ResetAppPrompt, "Reset Application prompt to default"));
         }
@@ -123,6 +158,14 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
 
         match ui::choose("Writing & Profile", &options, Some(0)) {
             Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Ok(Pick::Refresh) => continue,
+            Ok(Pick::ReviewLearnedStyle) => {
+                if let Some(style) = context.llm_jobs.pending_writing_style()
+                    && let Some(msg) = review_learned_style(context, style).await?
+                {
+                    notice = Some((Tone::Ok, msg));
+                }
+            }
             Ok(Pick::EditAppPrompt) => {
                 let current = app_prefs
                     .prompt
@@ -167,8 +210,8 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
                 notice = Some((Tone::Ok, "Writing style cleared.".into()));
             }
             Ok(Pick::StyleWizard) => {
-                if let Some(msg) = Box::pin(style_wizard(context)).await? {
-                    notice = Some((Tone::Ok, msg));
+                if let Some((tone, msg)) = Box::pin(style_wizard(context)).await? {
+                    notice = Some((tone, msg));
                 }
             }
             Ok(Pick::ViewProfile) => {
@@ -216,15 +259,33 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
                             }
                         }
                     };
-                    match ui::spin(
+                    let start = llm_jobs::spawn(
+                        context,
+                        JobKey::ReadCv,
+                        format!("Reading CV ({})", ui::fit_width(&name, 26)),
                         "Reading your CV into your profile…",
-                        Box::pin(setup_steps::read_cv(context, &text, &name, replace)),
-                    )
-                    .await
-                    {
-                        Ok(msg) => notice = Some((Tone::Ok, msg)),
-                        Err(err) => notice = Some((Tone::Err, err.message)),
-                    }
+                        "writing",
+                        "CV import failed",
+                        move |ctx, _say| async move {
+                            let msg = Arc::clone(&ctx.running)
+                                .run(WorkKind::Matching, format!("Reading CV ({name})"), async {
+                                    setup_steps::read_cv(&ctx, &text, &name, replace).await
+                                })
+                                .await
+                                .map_err(|Stopped| Stopped::SAID.to_string())?
+                                .map_err(|e| e.message)?;
+                            Ok(JobOutcome::simple("CV profile updated", msg))
+                        },
+                    );
+                    notice = Some(match start {
+                        StartOutcome::Started => (
+                            Tone::Accent,
+                            "⟳ Reading your CV into your profile in background. You'll be notified when done.".into(),
+                        ),
+                        StartOutcome::AlreadyRunning(step) => {
+                            (Tone::Accent, format!("CV import is already running in background ({step})."))
+                        }
+                    });
                 }
             }
             Ok(Pick::EditYears) => {
@@ -271,7 +332,7 @@ async fn edit_preference(
 }
 
 /// Interactive 4-prompt Writing Style Wizard matching `desktop/writing_screen.rs`.
-async fn style_wizard(context: &Arc<Context>) -> Result<Option<String>, String> {
+async fn style_wizard(context: &Arc<Context>) -> Result<Option<(Tone, String)>, String> {
     const PROMPTS: [(&str, &str); 4] = [
         (
             "Sample 1 of 4 · Own writing",
@@ -313,7 +374,7 @@ async fn style_wizard(context: &Arc<Context>) -> Result<Option<String>, String> 
     }
 
     if samples.is_empty() {
-        return Ok(Some("No writing samples entered; nothing changed.".into()));
+        return Ok(Some((Tone::Muted, "No writing samples entered; nothing changed.".into())));
     }
 
     let model = llm_key::llm(context, task_model::writing(APPLICATION))
@@ -334,15 +395,46 @@ async fn style_wizard(context: &Arc<Context>) -> Result<Option<String>, String> 
         return Ok(None);
     }
 
-    let model = llm_key::llm(context, task_model::writing(APPLICATION))
-        .await
-        .map_err(|e| e.message)?;
-    let mut learned = ui::spin(
-        "Learning your writing style…",
-        Box::pin(context.running.within(setup_steps::learn_writing_style(&model, samples))),
-    )
-    .await?;
+    let outcome = llm_jobs::spawn(
+        context,
+        JobKey::LearnWritingStyle,
+        "Learning writing style",
+        "Analyzing your writing samples…",
+        "writing",
+        "Writing style learning failed",
+        move |ctx, _say| async move {
+            let model = llm_key::llm(&ctx, task_model::writing(APPLICATION))
+                .await
+                .map_err(|e| e.message)?;
+            if model.written_by != model_name {
+                return Err("The writing model changed. Review it before learning.".into());
+            }
+            let style = Arc::clone(&ctx.running)
+                .run(WorkKind::Writing, "Learning writing style", async {
+                    setup_steps::learn_writing_style(&model, samples).await
+                })
+                .await
+                .map_err(|Stopped| Stopped::SAID.to_string())??;
+            Ok(JobOutcome::simple(
+                "Writing style learned",
+                "Open Writing & Profile to review and save your learned style.",
+            )
+            .with_payload(JobPayload::WritingStyleLearned { style }))
+        },
+    );
+    Ok(Some(match outcome {
+        StartOutcome::Started => (
+            Tone::Accent,
+            "⟳ Learning your writing style in background. You'll be notified when it's ready to review.".into(),
+        ),
+        StartOutcome::AlreadyRunning(step) => (
+            Tone::Accent,
+            format!("Writing style learning is already running in background ({step})."),
+        ),
+    }))
+}
 
+pub(super) async fn review_learned_style(context: &Context, mut learned: String) -> Result<Option<String>, String> {
     loop {
         ui::draw_banner(Some("Writing style wizard · Review"));
         let lines: Vec<String> = learned.lines().map(ToOwned::to_owned).collect();
@@ -353,6 +445,7 @@ async fn style_wizard(context: &Arc<Context>) -> Result<Option<String>, String> 
             Choice::new(0, "Save this writing style"),
             Choice::new(1, "Edit before saving…"),
             Choice::new(2, "Discard"),
+            Choice::new(3, "Decide later"),
         ];
         match ui::choose("Review writing style", &opts, Some(0)) {
             Ok(0) => {
@@ -360,12 +453,17 @@ async fn style_wizard(context: &Arc<Context>) -> Result<Option<String>, String> 
                     .save(context.db(), &learned)
                     .await
                     .map_err(|e| e.to_string())?;
+                context.llm_jobs.clear_pending_writing_style();
                 return Ok(Some("Writing style saved.".into()));
             }
             Ok(1) => {
                 if let Ok(edited) = ui::edit_in_editor(&learned, ".txt") {
                     learned = edited.trim().to_string();
                 }
+            }
+            Ok(2) => {
+                context.llm_jobs.clear_pending_writing_style();
+                return Ok(Some("Discarded learned writing style.".into()));
             }
             _ => return Ok(None),
         }

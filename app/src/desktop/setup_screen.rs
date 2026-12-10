@@ -15,12 +15,13 @@ use super::{GAP, Runner};
 use super::{drawings, local_model};
 use crate::companies::company_service::{self, CompanyForm};
 use crate::dashboard::Health;
+use crate::llm_jobs::{self, ActiveGuard, JobKey, JobPayload};
 use crate::job_scan::{
     scan_lock, scan_service,
     search_service::{self, SaveError, SearchForm},
 };
 use crate::scan_schedule::{DEFAULT_INTERVAL_HOURS, INTERVALS};
-use crate::setup::setup_steps::{self, CvStep, DatabaseStep, LayaStep, ScheduleStep, Step};
+use crate::setup::setup_steps::{self, CvStep, DatabaseStep, LayaStep, PdfFolderStep, ScheduleStep, Step};
 
 /// The CV box's height.
 const CV_BOX_HEIGHT: f32 = 220.0;
@@ -32,6 +33,7 @@ const YEARS_BOX_WIDTH: f32 = 80.0;
 /// The setup steps' data as read.
 pub struct Steps {
     database: DatabaseStep,
+    pdf_folder: PdfFolderStep,
     laya: LayaStep,
     cv: CvStep,
     schedule: ScheduleStep,
@@ -103,6 +105,10 @@ pub struct State {
     finish_error: Option<String>,
     /// Whether Laya's setup instructions are expanded when Laya is already ready.
     laya_instructions_open: bool,
+    /// Default folder offered when saving PDFs.
+    pdf_save_dir: String,
+    pdf_save_dir_dirty: bool,
+    pdf_save_dir_error: Option<String>,
 }
 
 impl State {
@@ -177,6 +183,11 @@ pub enum Msg {
     CopyLayaFolder(String),
     CopyLayaCommands(String),
     CopyLayaAgentPrompt(String),
+    PdfDirEdit(String),
+    BrowsePdfDir,
+    PdfDirPicked(Option<String>),
+    SavePdfDir,
+    PdfDirSaved(Option<Step>, Result<String, String>),
 }
 
 pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -204,6 +215,7 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     let cv = setup_steps::cv(&context).await?;
                     Ok(Arc::new(Steps {
                         database: setup_steps::database(&context),
+                        pdf_folder: setup_steps::pdf_folder(&context).await,
                         laya: setup_steps::laya(&context),
                         cv,
                         schedule: setup_steps::schedule(&context).await,
@@ -226,6 +238,9 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     state.search_form = steps.search.form.clone();
                     state.ranking_priorities = steps.search.ranking_priorities.clone();
                     state.auto_write_top = steps.search.auto_write_top.clone();
+                }
+                if !state.pdf_save_dir_dirty {
+                    state.pdf_save_dir = steps.pdf_folder.path.clone();
                 }
             }
             if let Err(why) = &steps {
@@ -250,6 +265,23 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 return Task::none();
             }
             state.finish_error = None;
+            if state.stage == Step::Storage
+                && stage > Step::Storage
+                && let Some(Ok(steps)) = &state.steps
+                && (state.pdf_save_dir_dirty || !steps.pdf_folder.saved)
+            {
+                let typed = if state.pdf_save_dir.trim().is_empty() {
+                    steps.pdf_folder.default_path.clone()
+                } else {
+                    state.pdf_save_dir.clone()
+                };
+                state.busy = true;
+                state.pdf_save_dir_error = None;
+                return runner.run(
+                    move |context| async move { setup_steps::save_pdf_folder(&context, &typed).await },
+                    move |answer| Msg::PdfDirSaved(Some(stage), answer.and_then(|r| r.map_err(|e| e.message))),
+                );
+            }
             if state.stage == Step::Jobs
                 && stage > Step::Jobs
                 && let Some(Ok(steps)) = &state.steps
@@ -468,8 +500,46 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             state.cv_error = None;
             state.said = Some((Health::Neutral, "Your AI model is reading the CV…".to_string()));
             let (cv_text, cv_name, replace) = (state.cv_text.text(), state.cv_name.clone(), state.replace);
+            let label = if cv_name.is_empty() {
+                "Reading CV into profile".to_string()
+            } else {
+                format!("Reading CV ({cv_name})")
+            };
+            runner
+                .context
+                .llm_jobs
+                .begin(JobKey::ReadCv, label, "Reading your CV into your profile…", "setup#cv");
             return runner.run(
-                move |context| async move { setup_steps::read_cv(&context, &cv_text, &cv_name, replace).await },
+                move |context| async move {
+                    let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), JobKey::ReadCv);
+                    let res = setup_steps::read_cv(&context, &cv_text, &cv_name, replace).await;
+                    guard.disarm();
+                    match &res {
+                        Ok(said) => {
+                            context.llm_jobs.finish(
+                                &JobKey::ReadCv,
+                                true,
+                                "CV profile updated".into(),
+                                said.clone(),
+                                "setup#cv".into(),
+                                JobPayload::None,
+                            );
+                            llm_jobs::notify(&context, true, "CV profile updated", said, "setup#cv").await;
+                        }
+                        Err(err) => {
+                            context.llm_jobs.finish(
+                                &JobKey::ReadCv,
+                                false,
+                                "CV import failed".into(),
+                                err.message.clone(),
+                                "setup#cv".into(),
+                                JobPayload::None,
+                            );
+                            llm_jobs::notify(&context, false, "CV import failed", &err.message, "setup#cv").await;
+                        }
+                    }
+                    res
+                },
                 |answer| Msg::CvRead(answer.and_then(|said| said.map_err(|e| e.message))),
             );
         }
@@ -548,6 +618,75 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             ));
             return iced::clipboard::write(prompt);
         }
+        Msg::PdfDirEdit(value) => {
+            state.pdf_save_dir = value;
+            state.pdf_save_dir_dirty = true;
+            state.pdf_save_dir_error = None;
+        }
+        Msg::BrowsePdfDir => {
+            if state.busy {
+                return Task::none();
+            }
+            state.busy = true;
+            state.pdf_save_dir_error = None;
+            let start = crate::preferences::expand_tilde(&state.pdf_save_dir);
+            return runner.run(
+                move |_| async move {
+                    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose default PDF save folder");
+                    if start.is_dir() {
+                        dialog = dialog.set_directory(&start);
+                    }
+                    dialog.pick_folder().await.map(|f| f.path().display().to_string())
+                },
+                |answer| Msg::PdfDirPicked(answer.ok().flatten()),
+            );
+        }
+        Msg::PdfDirPicked(picked) => {
+            state.busy = false;
+            if let Some(folder) = picked {
+                state.pdf_save_dir = folder;
+                state.pdf_save_dir_dirty = true;
+                return update(state, Msg::SavePdfDir, runner);
+            }
+        }
+        Msg::SavePdfDir => {
+            if state.busy {
+                return Task::none();
+            }
+            let typed = if state.pdf_save_dir.trim().is_empty() {
+                crate::preferences::default_pdf_save_dir().display().to_string()
+            } else {
+                state.pdf_save_dir.clone()
+            };
+            state.busy = true;
+            state.pdf_save_dir_error = None;
+            return runner.run(
+                move |context| async move { setup_steps::save_pdf_folder(&context, &typed).await },
+                |answer| Msg::PdfDirSaved(None, answer.and_then(|r| r.map_err(|e| e.message))),
+            );
+        }
+        Msg::PdfDirSaved(next_stage, result) => {
+            state.busy = false;
+            match result {
+                Ok(said) => {
+                    state.pdf_save_dir_dirty = false;
+                    state.pdf_save_dir_error = None;
+                    state.said = Some((Health::Ready, said));
+                    if let Some(stage) = next_stage {
+                        state.stage = stage;
+                        return Task::batch([
+                            runner.run(
+                                move |context| async move { setup_steps::visit(&context, stage).await },
+                                |r| Msg::StageRecorded(r.and_then(|s| s.map_err(|e| e.message))),
+                            ),
+                            Task::done(Msg::LoadSteps),
+                        ]);
+                    }
+                    return Task::done(Msg::LoadSteps);
+                }
+                Err(why) => state.pdf_save_dir_error = Some(why),
+            }
+        }
         Msg::ShowLanguageModels
         | Msg::ShowLocalModel
         | Msg::ShowWritingWizard
@@ -620,6 +759,8 @@ pub fn view(state: &State) -> Element<'_, Msg> {
     let content = match state.stage {
         Step::Storage => step("Choose where JobFinder stores files", true, column![
             database_step(&steps.database),
+            widgets::divider(),
+            pdf_folder_step(&steps.pdf_folder, state),
             widgets::divider(),
             local_model::setup_folder(&state.models).map(Msg::Models),
         ].spacing(12).into()),
@@ -944,6 +1085,37 @@ fn database_step(database: &DatabaseStep) -> Element<'_, Msg> {
     ]
     .spacing(6)
     .into()
+}
+
+fn pdf_folder_step<'a>(folder: &'a PdfFolderStep, state: &'a State) -> Element<'a, Msg> {
+    let mut body = column![
+        widgets::section_title("PDF save folder"),
+        widgets::caption(
+            "Default folder offered when saving applications, résumés, CVs, and job ads as PDFs (defaults to ~/Documents)."
+        ),
+        row![
+            text_input(&folder.default_path, &state.pdf_save_dir)
+                .on_input_maybe((!state.busy).then_some(Msg::PdfDirEdit))
+                .on_submit_maybe((!state.busy).then_some(Msg::SavePdfDir))
+                .size(style::BODY_SIZE)
+                .padding(8)
+                .width(Fill)
+                .style(style::text_field),
+            button(text("Browse…").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy).then_some(Msg::BrowsePdfDir)),
+            button(text("Save").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy).then_some(Msg::SavePdfDir)),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    ]
+    .spacing(6);
+    if let Some(why) = &state.pdf_save_dir_error {
+        body = body.push(widgets::errors_line(why.clone()));
+    }
+    body.into()
 }
 
 fn laya_step<'a>(laya: &'a LayaStep, state: &'a State) -> Element<'a, Msg> {

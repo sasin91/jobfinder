@@ -170,7 +170,7 @@ pub struct Opening {
 }
 
 /// A saved match the still-open check looks at (queries/match_model/open_to_check.sql).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct OpenToCheck {
     pub id: i64,
     pub job_url: Option<String>,
@@ -709,6 +709,18 @@ pub async fn open_to_check(db: &SqlitePool, by_hand_open: &str) -> sqlx::Result<
         .await
 }
 
+/// One saved match as the still-open check needs it, or None when there is no such match.
+pub async fn open_to_check_one(db: &SqlitePool, id: i64) -> sqlx::Result<Option<OpenToCheck>> {
+    sqlx::query_as(
+        "SELECT id, job_url, job_text, created_at, deadline, still_open_checked_at
+         FROM matches
+         WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Keeps the application deadline read from match id's post.
 pub async fn save_deadline(db: &SqlitePool, id: i64, deadline: &str) -> sqlx::Result<()> {
     sqlx::query!("UPDATE matches SET deadline = ?2 WHERE id = ?1", id, deadline)
@@ -736,6 +748,23 @@ pub async fn close(db: &SqlitePool, id: i64, why: &str, at: i64) -> sqlx::Result
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Marks match id's job closed by the user at `at`, unless it is already closed; false when
+/// there is no such match.
+pub async fn close_by_hand(db: &SqlitePool, id: i64, why: &str, at: i64) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE matches
+         SET closed_at = COALESCE(closed_at, ?3),
+             closed_why = CASE WHEN closed_at IS NULL THEN ?2 ELSE closed_why END
+         WHERE id = ?1",
+    )
+    .bind(id)
+    .bind(why)
+    .bind(at)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// Marks match id open again, with closed_why by_hand_open so the check leaves it alone; false

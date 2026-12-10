@@ -63,6 +63,8 @@ const USAGE: &str = "usage: jobfinder [--database <file>]
        jobfinder tui [--database <file>] [--port <port>]
        jobfinder --desktop [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder scan [--database <file>]
+       jobfinder check-open [--force] [--id <match-id>] [--database <file>]
+       jobfinder mark-unavailable <match-id> [--undo] [--database <file>]
        jobfinder re-evaluate <match-id> [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder cleanup [--database <file>]
        jobfinder scan-status [--database <file>]
@@ -91,6 +93,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("scan") => run_scan(&args[1..]),
+        Some("check-open") => run_check_open(&args[1..]),
+        Some("mark-unavailable") => run_mark_unavailable(&args[1..]),
         Some("re-evaluate" | "reevaluate") => run_reevaluate(&args[1..]),
         Some("tui") => launch::tui(&args[1..]),
         Some("--desktop") => run_server(&args[1..], instance::FrontTarget::Window),
@@ -746,6 +750,213 @@ fn scan_control(command: &str, args: &[String]) -> ExitCode {
 
 /// `jobfinder re-evaluate <match-id>`: re-evaluates a saved match in place against the current
 /// profile (or its tailored résumé) and prints the updated score.
+fn run_check_open(args: &[String]) -> ExitCode {
+    const CHECK_OPEN_USAGE: &str = "usage: jobfinder check-open [--force] [--id <match-id>] [--database <file>]";
+
+    let mut database: Option<PathBuf> = None;
+    let mut force = false;
+    let mut match_id: Option<i64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{CHECK_OPEN_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--id" => {
+                let Some(Ok(id)) = args.get(i + 1).map(|value| value.parse::<i64>()) else {
+                    eprintln!("--id needs a number\n{CHECK_OPEN_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                match_id = Some(id);
+                i += 2;
+            }
+            "-h" | "--help" | "help" => {
+                println!("{CHECK_OPEN_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            _ => {
+                eprintln!("{CHECK_OPEN_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let database = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let moved = from_recruiter::move_data_folder(&database);
+    open_log(database.parent().unwrap_or(Path::new(".")));
+    if let Err(why) = said_move(moved) {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
+    let Ok(_held) = cleanup::hold(&database, cleanup::Hold::Running) else {
+        eprintln!(
+            "JobFinder's cleanup is running on {}, so the open check couldn't run.",
+            database.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    let db = match runtime.block_on(db::open(&database)) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Couldn't open {}: {e}", database.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut context = Context::new(
+        db,
+        Arc::new(Taxonomy::load()),
+        KeyVault::of_database(&database),
+    );
+    let data_folder = database.parent().unwrap_or(Path::new("."));
+    context.signed_in = Some(SignedInBrowser::new(data_folder.join(signed_in::FOLDER)));
+    if let Some(id) = match_id {
+        match runtime.block_on(jobfinder::matches::still_open::check_one(&context, id)) {
+            Ok(jobfinder::matches::still_open::Finding::Open) => {
+                println!("Match #{id}: still open.");
+                ExitCode::SUCCESS
+            }
+            Ok(jobfinder::matches::still_open::Finding::Closed(why)) => {
+                println!("Match #{id}: closed ({}).", why.says());
+                ExitCode::SUCCESS
+            }
+            Ok(jobfinder::matches::still_open::Finding::Unknown(why)) => {
+                println!("Match #{id}: couldn't tell ({why})");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Couldn't check match #{id}: {}", e.message);
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        match runtime.block_on(jobfinder::matches::still_open::check_with_force(
+            &context,
+            jobfinder::matches::still_open::PAUSE_BETWEEN_READS,
+            force,
+        )) {
+            Ok(report) => {
+                println!("{}", report.summary());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Couldn't check saved matches: {}", e.message);
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run_mark_unavailable(args: &[String]) -> ExitCode {
+    const MARK_USAGE: &str = "usage: jobfinder mark-unavailable <match-id> [--undo] [--database <file>]";
+
+    let mut database: Option<PathBuf> = None;
+    let mut match_id: Option<i64> = None;
+    let mut undo = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{MARK_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--undo" => {
+                undo = true;
+                i += 1;
+            }
+            "-h" | "--help" | "help" => {
+                println!("{MARK_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            raw if match_id.is_none() => match raw.parse::<i64>() {
+                Ok(id) => {
+                    match_id = Some(id);
+                    i += 1;
+                }
+                Err(_) => {
+                    eprintln!("Invalid match id: {raw}\n{MARK_USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {
+                eprintln!("{MARK_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(id) = match_id else {
+        eprintln!("{MARK_USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let database = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let db = match runtime.block_on(db::open(&database)) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Couldn't open {}: {e}", database.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let context = Context::new(
+        db,
+        Arc::new(Taxonomy::load()),
+        KeyVault::of_database(&database),
+    );
+    let outcome = if undo {
+        runtime.block_on(jobfinder::matches::still_open::keep_open(&context, id))
+    } else {
+        runtime.block_on(jobfinder::matches::still_open::mark_unavailable(&context, id))
+    };
+    match outcome {
+        Ok(()) if undo => {
+            println!("Match #{id} marked as still open.");
+            ExitCode::SUCCESS
+        }
+        Ok(()) => {
+            println!("Match #{id} marked as unavailable (moved to No longer open).");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Couldn't update match #{id}: {}", e.message);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_reevaluate(args: &[String]) -> ExitCode {
     const REEVALUATE_USAGE: &str =
         "usage: jobfinder re-evaluate <match-id> [--database <file>] [--laya <folder>] [--llama <folder>]";

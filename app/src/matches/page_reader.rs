@@ -302,6 +302,18 @@ pub async fn read(url: &str, readers: Readers<'_>) -> Result<Page, String> {
 /// address), returning None when no browser/PDF reader is available or the rendered page is still
 /// too short. Used as a fallback when a plain HTTP read turned out to contain no job post.
 pub async fn render_in_browser(url: &str, title: &str, readers: Readers<'_>) -> Result<Option<Page>, String> {
+    let Some(page) = render_text_in_browser(url, title, readers).await? else {
+        return Ok(None);
+    };
+    if is_too_short(&page.text) {
+        return Ok(None);
+    }
+    Ok(Some(page))
+}
+
+/// Renders url directly in the computer's headless browser without discarding short pages, so
+/// still-open checks can still read brief closed notices rendered by JavaScript.
+pub async fn render_text_in_browser(url: &str, title: &str, readers: Readers<'_>) -> Result<Option<Page>, String> {
     let Some(pdf_reader) = readers.pdf_reader else {
         return Ok(None);
     };
@@ -316,7 +328,7 @@ pub async fn render_in_browser(url: &str, title: &str, readers: Readers<'_>) -> 
         return Ok(None);
     };
     let text = tidy(&rendered);
-    if is_too_short(&text) {
+    if text.is_empty() {
         return Ok(None);
     }
     Ok(Some(Page {

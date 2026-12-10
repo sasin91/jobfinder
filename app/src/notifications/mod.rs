@@ -43,11 +43,15 @@ pub enum Kind {
     CompanyChanged,
     /// An email reply from a company updated an application's status (mail::replies).
     ApplicationReply,
+    /// A background LLM generation task finished (document, match, CV import, style).
+    GenerationDone,
+    /// A background LLM generation task failed.
+    GenerationFailed,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 9] = [
         Kind::GoodMatch,
         Kind::ScanFinished,
         Kind::ScanFailed,
@@ -55,6 +59,8 @@ impl Kind {
         Kind::FollowUp,
         Kind::CompanyChanged,
         Kind::ApplicationReply,
+        Kind::GenerationDone,
+        Kind::GenerationFailed,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -66,6 +72,8 @@ impl Kind {
             Kind::FollowUp => "follow_up",
             Kind::CompanyChanged => "company_changed",
             Kind::ApplicationReply => "application_reply",
+            Kind::GenerationDone => "generation_done",
+            Kind::GenerationFailed => "generation_failed",
         }
     }
 

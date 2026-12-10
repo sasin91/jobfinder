@@ -255,6 +255,36 @@ pub struct DatabaseStep {
     pub storage: String,
 }
 
+/// The PDF save folder setting shown in the Storage step of setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfFolderStep {
+    pub path: String,
+    pub default_path: String,
+    /// True once the user has explicitly saved a folder (including confirming the default).
+    pub saved: bool,
+}
+
+/// Reads the configured (or default `~/Documents`) PDF save folder for setup.
+pub async fn pdf_folder(context: &Context) -> PdfFolderStep {
+    let default_dir = crate::preferences::default_pdf_save_dir();
+    let saved = crate::preferences::saved_pdf_save_dir(context.db())
+        .await
+        .ok()
+        .flatten();
+    let effective = saved.clone().unwrap_or_else(|| default_dir.clone());
+    PdfFolderStep {
+        path: effective.display().to_string(),
+        default_path: default_dir.display().to_string(),
+        saved: saved.is_some(),
+    }
+}
+
+/// Saves the PDF save folder typed in setup (empty resets to `~/Documents`).
+pub async fn save_pdf_folder(context: &Context, typed: &str) -> Result<String, ServiceError> {
+    let effective = crate::preferences::save_pdf_save_dir(context.db(), typed).await?;
+    Ok(format!("PDF save folder set to {}.", effective.display()))
+}
+
 /// The AI step: the saved keys, and the suggestion while there are none.
 pub struct AiStep {
     /// Each saved key as "This app's own model (llama.cpp), Qwen3-8B-Q4_K_M.gguf".

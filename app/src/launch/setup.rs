@@ -16,14 +16,15 @@ use jobfinder::llama::catalog;
 use jobfinder::llama::hardware::gigabytes;
 use jobfinder::llama::model_choice::{self, Fit};
 use jobfinder::llm::{ANTHROPIC, LOCAL, OPENAI};
+use jobfinder::llm_jobs::{self, JobKey, JobOutcome, JobPayload, StartOutcome};
 use jobfinder::matches::document_box::APPLICATION;
-use jobfinder::matches::document_writer::WritingPreference;
 use jobfinder::matches::{llm_key, match_service};
 use jobfinder::scan_schedule::INTERVALS;
 use jobfinder::setup::{
     progress,
     setup_steps::{self, Step},
 };
+use jobfinder::task_manager::running_work::{Stopped, WorkKind};
 
 use super::omarchy;
 use super::ui::{self, Abort, Cell, Choice, Tone};
@@ -155,16 +156,23 @@ async fn setup(context: &Arc<Context>, database: &Path, port: u16, mut step: Ste
 async fn storage(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()> {
     loop {
         let database = setup_steps::database(context);
+        let pdf_folder = setup_steps::pdf_folder(context).await;
         ui::draw_setup_header(Step::Storage);
         if let Some((tone, msg)) = notice.take() {
             ui::notice(tone, &msg);
             println!();
         }
 
+        let pdf_display = if pdf_folder.saved {
+            pdf_folder.path.clone()
+        } else {
+            format!("{} (default)", pdf_folder.path)
+        };
         let mut rows = vec![
             ("Database", database.path, Tone::Bright),
             ("System", database.system, Tone::Normal),
             ("Storage", database.storage, Tone::Normal),
+            ("PDF save folder", pdf_display, Tone::Accent),
         ];
         if let Some(server) = &context.llama {
             rows.push((
@@ -179,12 +187,18 @@ async fn storage(context: &Context, mut notice: Option<(Tone, String)>) -> Resul
         #[derive(Clone, Copy)]
         enum Action {
             Continue,
+            PdfBrowse,
+            PdfPath,
             MoveBrowse,
             MovePath,
             Later,
         }
 
-        let mut options = vec![Choice::new(Action::Continue, "Continue →")];
+        let mut options = vec![
+            Choice::new(Action::Continue, "Continue →"),
+            Choice::new(Action::PdfBrowse, "Change PDF save folder (browse)…"),
+            Choice::new(Action::PdfPath, "Change PDF save folder (enter path)…"),
+        ];
         if context.llama.is_some() {
             options.push(Choice::new(Action::MoveBrowse, "Move local models folder (browse)…"));
             options.push(Choice::new(Action::MovePath, "Move local models folder (enter path)…"));
@@ -192,8 +206,65 @@ async fn storage(context: &Context, mut notice: Option<(Tone, String)>) -> Resul
         options.push(Choice::new(Action::Later, "Pause setup (resume later)"));
 
         match ui::choose("Storage", &options, Some(0))? {
-            Action::Continue => return Ok(()),
+            Action::Continue => {
+                if !pdf_folder.saved {
+                    println!();
+                    ui::paragraph(
+                        "Choose the default folder offered when saving applications, résumés, CVs, or job ads as PDFs.",
+                        Tone::Muted,
+                    );
+                    match ui::input(
+                        "Default PDF save folder",
+                        &pdf_folder.default_path,
+                        &pdf_folder.path,
+                        true,
+                    ) {
+                        Ok(typed) => {
+                            let target = if typed.trim().is_empty() {
+                                pdf_folder.default_path.as_str()
+                            } else {
+                                typed.as_str()
+                            };
+                            setup_steps::save_pdf_folder(context, target).await?;
+                        }
+                        Err(Abort::Back) => continue,
+                        Err(other) => return Err(other.into()),
+                    }
+                }
+                return Ok(());
+            }
             Action::Later => return Err(Flow::Later),
+            Action::PdfBrowse => {
+                let current = PathBuf::from(&pdf_folder.path);
+                let start = if current.is_dir() {
+                    current
+                } else {
+                    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                };
+                match ui::pick_file("Choose default PDF save folder", &start, true) {
+                    Ok(folder) => {
+                        let saved = jobfinder::preferences::save_pdf_save_dir_path(context.db(), &folder).await?;
+                        notice = Some((Tone::Ok, format!("PDF save folder set to {}.", saved.display())));
+                    }
+                    Err(Abort::Back) => continue,
+                    Err(other) => return Err(other.into()),
+                }
+            }
+            Action::PdfPath => {
+                match ui::input("Default PDF save folder", &pdf_folder.default_path, &pdf_folder.path, true) {
+                    Ok(typed) => {
+                        let target = if typed.trim().is_empty() {
+                            pdf_folder.default_path.as_str()
+                        } else {
+                            typed.as_str()
+                        };
+                        let msg = setup_steps::save_pdf_folder(context, target).await?;
+                        notice = Some((Tone::Ok, msg));
+                    }
+                    Err(Abort::Back) => continue,
+                    Err(other) => return Err(other.into()),
+                }
+            }
             Action::MoveBrowse => {
                 let start = context
                     .llama
@@ -687,18 +758,38 @@ async fn save_provider(context: &Context, provider: &str) -> Result<String> {
     Ok(message)
 }
 
-async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()> {
+async fn cv(context: &Arc<Context>, mut notice: Option<(Tone, String)>) -> Result<()> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
     loop {
+        let completed = context.llm_jobs.take_finished_matching(|j| {
+            matches!(j.key, JobKey::ReadCv | JobKey::LearnWritingStyle)
+        });
         let current = setup_steps::cv(context).await.map_err(Flow::Error)?;
         let profile_text = jobfinder::profile::text_for_user(context.db()).await?;
+        let cv_running = context.llm_jobs.step_of(&JobKey::ReadCv);
+        let style_running = context.llm_jobs.step_of(&JobKey::LearnWritingStyle);
+        let pending_style = context.llm_jobs.pending_writing_style();
 
         ui::draw_setup_header(Step::Cv);
         ui::paragraph(jobfinder::dashboard::PRIVACY_GUIDANCE, Tone::Muted);
         println!();
         if let Some((tone, msg)) = notice.take() {
             ui::notice(tone, &msg);
+            println!();
+        }
+        if !completed.is_empty() {
+            for done in completed {
+                ui::notice(
+                    if done.ok { Tone::Ok } else { Tone::Err },
+                    &format!("{}: {}", done.title, done.message),
+                );
+            }
+            println!();
+        }
+        ui::show_bg_jobs(context, None);
+        if pending_style.is_some() {
+            ui::notice(Tone::Ok, "✓ Learned writing style is ready to review and save.");
             println!();
         }
 
@@ -730,6 +821,8 @@ async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()>
 
         #[derive(Clone, Copy)]
         enum Action {
+            Refresh,
+            ReviewLearnedStyle,
             Continue,
             ImportBrowse,
             ImportPath,
@@ -742,6 +835,15 @@ async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()>
         }
 
         let mut options = Vec::new();
+        if cv_running.is_some() || style_running.is_some() {
+            options.push(Choice::new(Action::Refresh, "↻ Refresh status (background AI running)"));
+        }
+        if pending_style.is_some() {
+            options.push(Choice::new(
+                Action::ReviewLearnedStyle,
+                "Review & save learned writing style…",
+            ));
+        }
         if current.filled.is_some() {
             options.push(Choice::new(Action::Continue, "Continue →"));
         }
@@ -778,6 +880,16 @@ async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()>
         let default_idx = Some(0);
         let picked = ui::choose("CV & voice", &options, default_idx)?;
         match picked {
+            Action::Refresh => continue,
+            Action::ReviewLearnedStyle => {
+                if let Some(style) = context.llm_jobs.pending_writing_style()
+                    && let Some(msg) = super::writing::review_learned_style(context, style)
+                        .await
+                        .map_err(Flow::Error)?
+                {
+                    notice = Some((Tone::Ok, msg));
+                }
+            }
             Action::Continue => return Ok(()),
             Action::Back => return Err(Flow::Back),
             Action::Later => return Err(Flow::Later),
@@ -807,19 +919,14 @@ async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()>
                         ui::draw_setup_header(Step::Cv);
                         match ui::write_text("Paste your CV text", "Paste your CV content here…") {
                             Ok(text) if text.trim().is_empty() => Err(Flow::Back),
-                            Ok(text) => ui::spin(
-                                "Reading your CV into your profile…",
-                                Box::pin(setup_steps::read_cv(context, &text, "", replace)),
-                            )
-                            .await
-                            .map_err(Flow::from),
+                            Ok(text) => Ok(start_background_cv_read(context, text, String::new(), replace)),
                             Err(abort) => Err(abort.into()),
                         }
                     }
                     _ => unreachable!(),
                 };
                 match result {
-                    Ok(msg) => notice = Some((Tone::Ok, msg)),
+                    Ok((tone, msg)) => notice = Some((tone, msg)),
                     Err(Flow::Back) => {}
                     Err(Flow::Later) => return Err(Flow::Later),
                     Err(Flow::Error(err)) => notice = Some((Tone::Err, err)),
@@ -849,7 +956,7 @@ async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()>
                 }
             }
             Action::LearnStyle => match learn_style_flow(context).await {
-                Ok(Some(msg)) => notice = Some((Tone::Ok, msg)),
+                Ok(Some((tone, msg))) => notice = Some((tone, msg)),
                 Ok(None) | Err(Flow::Back) => {}
                 Err(Flow::Later) => return Err(Flow::Later),
                 Err(Flow::Error(err)) => notice = Some((Tone::Err, err)),
@@ -858,7 +965,43 @@ async fn cv(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()>
     }
 }
 
-async fn import_cv_from_path(context: &Context, path: &Path, replace: bool) -> Result<String> {
+fn start_background_cv_read(context: &Arc<Context>, text: String, name: String, replace: bool) -> (Tone, String) {
+    let label = if name.is_empty() {
+        "Reading CV into profile".to_string()
+    } else {
+        format!("Reading CV ({})", ui::fit_width(&name, 24))
+    };
+    let work_label = label.clone();
+    match llm_jobs::spawn(
+        context,
+        JobKey::ReadCv,
+        label,
+        "Reading your CV into your profile…",
+        "setup#cv",
+        "CV import failed",
+        move |ctx, _say| async move {
+            let msg = Arc::clone(&ctx.running)
+                .run(WorkKind::Matching, work_label, async {
+                    setup_steps::read_cv(&ctx, &text, &name, replace).await
+                })
+                .await
+                .map_err(|Stopped| Stopped::SAID.to_string())?
+                .map_err(|e| e.message)?;
+            Ok(JobOutcome::simple("CV profile updated", msg))
+        },
+    ) {
+        StartOutcome::Started => (
+            Tone::Accent,
+            "⟳ Reading your CV into your profile in background. You'll be notified when done.".into(),
+        ),
+        StartOutcome::AlreadyRunning(step) => (
+            Tone::Accent,
+            format!("CV import is already running in background ({step})."),
+        ),
+    }
+}
+
+async fn import_cv_from_path(context: &Arc<Context>, path: &Path, replace: bool) -> Result<(Tone, String)> {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -873,15 +1016,10 @@ async fn import_cv_from_path(context: &Context, path: &Path, replace: bool) -> R
     } else {
         String::from_utf8(bytes)?
     };
-    let msg = ui::spin(
-        "Reading your CV into your profile…",
-        Box::pin(setup_steps::read_cv(context, &text, &name, replace)),
-    )
-    .await?;
-    Ok(msg)
+    Ok(start_background_cv_read(context, text, name, replace))
 }
 
-async fn learn_style_flow(context: &Context) -> Result<Option<String>> {
+async fn learn_style_flow(context: &Arc<Context>) -> Result<Option<(Tone, String)>> {
     ui::draw_setup_header(Step::Cv);
     let sample = ui::write_text(
         "Paste a writing sample (previous cover letter or email)",
@@ -901,25 +1039,43 @@ async fn learn_style_flow(context: &Context) -> Result<Option<String>> {
     )? {
         return Ok(None);
     }
-    let model = llm_key::llm(context, task_model::writing(APPLICATION)).await?;
-    if model.written_by != model_name {
-        return Err(Flow::Error(
-            "The writing model changed. Review it before learning.".into(),
-        ));
-    }
-    let style = ui::spin(
+    let outcome = llm_jobs::spawn(
+        context,
+        JobKey::LearnWritingStyle,
+        "Learning writing style",
         "Analyzing your writing style…",
-        Box::pin(setup_steps::learn_writing_style(&model, vec![sample])),
-    )
-    .await
-    .map_err(Flow::Error)?;
-    let _ = ui::pager("Learned writing style", &style);
-    if ui::confirm("Save this writing style?", true, "Save style", "Discard")? {
-        WritingPreference::Style.save(context.db(), &style).await?;
-        Ok(Some("Writing style saved.".into()))
-    } else {
-        Ok(None)
-    }
+        "setup#cv",
+        "Writing style learning failed",
+        move |ctx, _say| async move {
+            let model = llm_key::llm(&ctx, task_model::writing(APPLICATION))
+                .await
+                .map_err(|e| e.message)?;
+            if model.written_by != model_name {
+                return Err("The writing model changed. Review it before learning.".into());
+            }
+            let style = Arc::clone(&ctx.running)
+                .run(WorkKind::Writing, "Learning writing style", async {
+                    setup_steps::learn_writing_style(&model, vec![sample]).await
+                })
+                .await
+                .map_err(|Stopped| Stopped::SAID.to_string())??;
+            Ok(JobOutcome::simple(
+                "Writing style learned",
+                "Open CV & voice or Writing & Profile to review and save it.",
+            )
+            .with_payload(JobPayload::WritingStyleLearned { style }))
+        },
+    );
+    Ok(Some(match outcome {
+        StartOutcome::Started => (
+            Tone::Accent,
+            "⟳ Learning your writing style in background. You'll be notified when it's ready to review.".into(),
+        ),
+        StartOutcome::AlreadyRunning(step) => (
+            Tone::Accent,
+            format!("Writing style learning is already running in background ({step})."),
+        ),
+    }))
 }
 
 async fn jobs_and_sites(context: &Context, mut notice: Option<(Tone, String)>) -> Result<()> {
@@ -1455,6 +1611,7 @@ async fn schedule(
 
 async fn render_review_summary(context: &Context, status_msg: Option<&str>) -> Result<()> {
     let db_info = setup_steps::database(context);
+    let pdf_folder = setup_steps::pdf_folder(context).await;
     let plan = model_plan::overview(context).await?;
     let cv_info = setup_steps::cv(context).await.map_err(Flow::Error)?;
     let search = setup_steps::search_step(context).await?;
@@ -1510,6 +1667,7 @@ async fn render_review_summary(context: &Context, status_msg: Option<&str>) -> R
 
     let mut review_rows = vec![
         ("Database", db_info.path, Tone::Normal),
+        ("PDF save folder", pdf_folder.path, Tone::Normal),
         ("Models", models_summary, Tone::Bright),
         (
             "Profile",

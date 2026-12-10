@@ -8,6 +8,7 @@ use jobfinder::job_scan::job_search_summary::RunState;
 use jobfinder::job_scan::scan_service;
 use jobfinder::job_scan::scan_timeline::ScanTimeline;
 use jobfinder::job_scan::search_service::{self, SaveError, SearchForm};
+use jobfinder::llm_jobs::{self, JobKey, JobOutcome, StartOutcome};
 
 use super::shortlist;
 use super::ui::{self, Abort, Cell, Choice, Tone};
@@ -141,6 +142,19 @@ pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Optio
             ui::notice(tone, &msg);
             println!();
         }
+        let completed_posts = context.llm_jobs.take_finished_matching(|j| {
+            matches!(j.key, JobKey::AddSearchPost { search_id, .. } if search_id == id)
+        });
+        if !completed_posts.is_empty() {
+            for done in completed_posts {
+                ui::notice(
+                    if done.ok { Tone::Ok } else { Tone::Err },
+                    &format!("{}: {}", done.title, done.message),
+                );
+            }
+            println!();
+        }
+        ui::show_bg_jobs(context, None);
         if !page.search.active {
             ui::notice(Tone::Muted, "This search is turned off (inactive).");
         }
@@ -270,15 +284,33 @@ pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Optio
             },
             Ok(Pick::AddPost) => match ui::input("Job post URL", "https://…", "", false) {
                 Ok(url) if !url.trim().is_empty() => {
-                    match ui::spin(
-                        "Adding and matching job post…",
-                        Box::pin(scan_service::add_post(Arc::clone(context), id, url.trim())),
-                    )
-                    .await
-                    {
-                        Ok(said) => notice = Some((Tone::Ok, said.to_string())),
-                        Err(err) => notice = Some((Tone::Err, err.message)),
-                    }
+                    let trimmed = url.trim().to_string();
+                    let start = llm_jobs::spawn(
+                        context,
+                        JobKey::AddSearchPost {
+                            search_id: id,
+                            url: trimmed.clone(),
+                        },
+                        format!("Matching post ({})", ui::fit_width(&trimmed, 26)),
+                        "Fetching and matching job post…",
+                        "job_scan",
+                        "Adding job post failed",
+                        move |ctx, _say| async move {
+                            let said = scan_service::add_post(Arc::clone(&ctx), id, &trimmed)
+                                .await
+                                .map_err(|err| err.message)?;
+                            Ok(JobOutcome::simple("Job post matched", said))
+                        },
+                    );
+                    notice = Some(match start {
+                        StartOutcome::Started => (
+                            Tone::Accent,
+                            "⟳ Adding and matching job post in background. You'll be notified when done.".into(),
+                        ),
+                        StartOutcome::AlreadyRunning(step) => {
+                            (Tone::Accent, format!("That job post is already being matched ({step})."))
+                        }
+                    });
                 }
                 Ok(_) | Err(Abort::Back) => {}
                 Err(Abort::Later) => return Ok(None),

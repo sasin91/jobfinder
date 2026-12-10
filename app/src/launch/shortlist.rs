@@ -1,14 +1,13 @@
 //! Shortlist, match lists, match detail, documents (with PR-style comments & diffs),
 //! Apply delivery, Jobnet joblog, Calls & notes recordings, and manual single/batch matching.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use jobfinder::context::Context;
+use jobfinder::llm_jobs::{self, FinishedJob, JobKey, JobOutcome, JobPayload, StartOutcome};
 use jobfinder::mail::service::{self as mail_service, ApplicationDraftRequest};
 use jobfinder::matches::application_delivery::{self, EMAIL};
-use jobfinder::matches::batch_row::BatchRow;
 use jobfinder::matches::cvr::{self, CvrAddress};
 use jobfinder::matches::document_box::{APPLICATION, DocumentBox, RESUME};
 use jobfinder::matches::document_question::Question;
@@ -18,7 +17,7 @@ use jobfinder::matches::joblog_panel::{self, JoblogPanel};
 use jobfinder::matches::match_model::{LISTS, SHORTLIST, SortOrder};
 use jobfinder::matches::match_result::{MatchResult, Section};
 use jobfinder::matches::match_service::{
-    self, JobAsk, MAX_JOBS, MatchAnswer, MatchAsk, ReadCv, RejectOutcome, WriteAnswer,
+    self, JobAsk, MAX_JOBS, MatchAsk, ReadCv, RejectOutcome,
 };
 use jobfinder::matches::reject_reason;
 use jobfinder::matches::resume_comparison::ResumeComparison;
@@ -27,6 +26,7 @@ use jobfinder::matches::text_changes::{self, Change};
 use jobfinder::matches::verdict_row::VerdictRow;
 use jobfinder::profile;
 use jobfinder::recordings::recording_service;
+use jobfinder::task_manager::running_work::{Stopped, WorkKind};
 
 use super::ui::{self, Abort, Cell, Choice, Tone};
 
@@ -38,87 +38,315 @@ const CVR_POSTCODE: &str = "postalCodeAndCity";
 const CVR_COUNTRY: &str = "companyCountry";
 const CVR_UNKNOWN_POSTCODE: &str = "unknownPostalOrCity";
 
-/// Tracks match re-evaluations running in the background so the user can return to the shortlist
-/// and browse other matches without waiting for the LLM.
-#[derive(Default)]
-struct ReevalState {
-    running: BTreeMap<i64, String>,
-    finished: Vec<(i64, Tone, String)>,
+fn doc_label(kind: &str) -> &'static str {
+    if kind == RESUME {
+        "Tailored résumé"
+    } else {
+        "Job application"
+    }
 }
 
-impl ReevalState {
-    fn begin(&mut self, id: i64) -> bool {
-        if self.running.contains_key(&id) {
-            return false;
+fn match_tag_for_jobs(jobs: &[llm_jobs::ActiveJob], match_id: i64) -> Vec<String> {
+    let mut tags = Vec::new();
+    for job in jobs {
+        match job.key {
+            JobKey::ReevaluateMatch { match_id: id } if id == match_id => tags.push("re-evaluating…".into()),
+            JobKey::DocumentWrite { match_id: id, kind } if id == match_id => {
+                tags.push(if kind == RESUME {
+                    "writing résumé…".into()
+                } else {
+                    "writing app…".into()
+                });
+            }
+            JobKey::AskWriter { match_id: id, .. } if id == match_id => tags.push("asking writer…".into()),
+            _ => {}
         }
-        self.finished.retain(|(done_id, ..)| *done_id != id);
-        self.running.insert(id, "Starting…".into());
-        true
     }
-
-    fn update_step(&mut self, id: i64, step: &str) {
-        if let Some(current) = self.running.get_mut(&id) {
-            *current = step.to_string();
-        }
-    }
-
-    fn finish(&mut self, id: i64, tone: Tone, message: String) {
-        self.running.remove(&id);
-        self.finished.retain(|(done_id, ..)| *done_id != id);
-        self.finished.push((id, tone, message));
-    }
-
-    fn step_of(&self, id: i64) -> Option<String> {
-        self.running.get(&id).cloned()
-    }
-
-    fn running_list(&self) -> Vec<(i64, String)> {
-        self.running.iter().map(|(id, step)| (*id, step.clone())).collect()
-    }
-
-    fn take_for(&mut self, id: i64) -> Option<(Tone, String)> {
-        let pos = self.finished.iter().position(|(done_id, ..)| *done_id == id)?;
-        let (_, tone, message) = self.finished.remove(pos);
-        Some((tone, message))
-    }
-
-    fn take_all(&mut self) -> Vec<(i64, Tone, String)> {
-        std::mem::take(&mut self.finished)
-    }
+    tags
 }
 
-fn reeval_state() -> std::sync::MutexGuard<'static, ReevalState> {
-    static STATE: OnceLock<Mutex<ReevalState>> = OnceLock::new();
-    let mutex = STATE.get_or_init(|| Mutex::new(ReevalState::default()));
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn start_background_reevaluate(context: &Arc<Context>, id: i64) -> (Tone, String) {
-    if !reeval_state().begin(id) {
-        return (
+fn start_background_reevaluate(context: &Arc<Context>, id: i64, heading: &str) -> (Tone, String) {
+    let heading_owned = heading.to_string();
+    let label = format!("Re-evaluating #{id}");
+    let link = format!("match/{id}");
+    match llm_jobs::spawn(
+        context,
+        JobKey::ReevaluateMatch { match_id: id },
+        label,
+        "Starting…",
+        link,
+        format!("Re-evaluation failed (#{id})"),
+        move |ctx, say| async move {
+            let answer = match_service::reevaluate(&ctx, id, &*say)
+                .await
+                .map_err(|err| err.message)?;
+            let summary = answer.summary();
+            let detail = if heading_owned.is_empty() {
+                format!("Match #{id}: {summary}")
+            } else {
+                format!("{heading_owned} — {summary}")
+            };
+            Ok(JobOutcome::simple("Match re-evaluated", detail)
+                .with_payload(JobPayload::MatchReevaluated { match_id: id }))
+        },
+    ) {
+        StartOutcome::Started => (
             Tone::Accent,
-            format!("Match #{id} is already being re-evaluated in the background."),
-        );
+            format!("⟳ Re-evaluating match #{id} in background. You'll be notified when done."),
+        ),
+        StartOutcome::AlreadyRunning(step) => (
+            Tone::Accent,
+            format!("Match #{id} is already being re-evaluated in background ({step})."),
+        ),
     }
-    let ctx = Arc::clone(context);
-    context.running.clone().spawn(async move {
-        let outcome = match_service::reevaluate(&ctx, id, &|step| {
-            reeval_state().update_step(id, step);
-        })
-        .await;
-        match outcome {
-            Ok(answer) => {
-                reeval_state().finish(id, Tone::Ok, format!("Match #{id}: {}", answer.summary()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_background_write(
+    context: &Arc<Context>,
+    id: i64,
+    heading: &str,
+    notes: &str,
+    kind: &'static str,
+    revision: Option<Revision>,
+    revised_before: Option<String>,
+) -> (Tone, String) {
+    let title = doc_label(kind);
+    let is_revision = revision.is_some();
+    let initial_step = match (kind == RESUME, is_revision) {
+        (true, false) => "Tailoring the résumé…",
+        (true, true) => "Revising the résumé…",
+        (false, false) => "Writing the application…",
+        (false, true) => "Revising the application…",
+    };
+    let label = if is_revision {
+        format!("Revising {title} (#{id})")
+    } else {
+        format!("{title} (#{id})")
+    };
+    let notes_owned = notes.to_string();
+    let heading_owned = heading.to_string();
+    let link = format!("match/{id}");
+
+    match llm_jobs::spawn(
+        context,
+        JobKey::DocumentWrite { match_id: id, kind },
+        label,
+        initial_step,
+        link,
+        format!("{title} failed"),
+        move |ctx, say| async move {
+            let answer = match_service::write_document(
+                Arc::clone(&ctx),
+                id,
+                &notes_owned,
+                kind,
+                revision,
+                &*say,
+            )
+            .await
+            .map_err(|err| err.message)?;
+            let status_text = match &answer.problem {
+                Some(p) => format!("{}. {p}", answer.done),
+                None => format!("{}.", answer.done),
+            };
+            let detail = if heading_owned.is_empty() {
+                status_text
+            } else {
+                format!("{heading_owned} — {status_text}")
+            };
+            Ok(JobOutcome::simple(format!("{title} ready"), detail).with_payload(
+                JobPayload::DocumentWritten {
+                    match_id: id,
+                    kind,
+                    boxes: answer.boxes,
+                    comparison: answer.comparison,
+                    revised_before,
+                },
+            ))
+        },
+    ) {
+        StartOutcome::Started => (
+            Tone::Accent,
+            format!("⟳ Started {title} in background. You can keep working and will be notified when done."),
+        ),
+        StartOutcome::AlreadyRunning(step) => (
+            Tone::Accent,
+            format!("{title} is already running in background ({step})."),
+        ),
+    }
+}
+
+fn start_background_ask_writer(
+    context: &Arc<Context>,
+    id: i64,
+    heading: &str,
+    question: Question,
+) -> (Tone, String) {
+    let kind = question.kind;
+    let passage = question.comment.passage.clone();
+    let title = doc_label(kind);
+    let heading_owned = heading.to_string();
+    let link = format!("match/{id}");
+
+    match llm_jobs::spawn(
+        context,
+        JobKey::AskWriter { match_id: id, kind },
+        format!("Asking writer · {title} (#{id})"),
+        "Waiting for writer's reply…",
+        link,
+        "Writer question failed",
+        move |ctx, _say| async move {
+            let answer = match_service::ask_about(&ctx, id, &question)
+                .await
+                .map_err(|err| err.message)?;
+            let reply = answer.said();
+            let detail = if heading_owned.is_empty() {
+                format!("{title} (#{id}): writer replied to your comment.")
+            } else {
+                format!("{heading_owned} — writer replied on {title}.")
+            };
+            Ok(JobOutcome::simple("Writer replied", detail).with_payload(JobPayload::WriterReplied {
+                match_id: id,
+                kind,
+                passage,
+                reply,
+            }))
+        },
+    ) {
+        StartOutcome::Started => (
+            Tone::Accent,
+            "⟳ Sent question to writer in background. You'll be notified when the reply is ready.".into(),
+        ),
+        StartOutcome::AlreadyRunning(step) => (
+            Tone::Accent,
+            format!("Writer is already answering a question on this document ({step})."),
+        ),
+    }
+}
+
+fn start_background_match_single(
+    context: &Arc<Context>,
+    label: String,
+    job_text: String,
+    job_url: String,
+    cv_text: String,
+    read_cv: Option<ReadCv>,
+) -> (Tone, String) {
+    let job_id = context.llm_jobs.next_job_id();
+    let work_label = format!("Matching {}", ui::fit_width(&label, 34));
+    let _ = llm_jobs::spawn(
+        context,
+        JobKey::MatchJobs { id: job_id },
+        work_label.clone(),
+        "Starting…",
+        "match/shortlist",
+        "Job match failed",
+        move |ctx, say| async move {
+            let answer = Arc::clone(&ctx.running)
+                .run(WorkKind::Matching, work_label, async {
+                    let ask = MatchAsk {
+                        job_text: &job_text,
+                        job_url: &job_url,
+                        cv_text: &cv_text,
+                        read_cv: read_cv.as_ref(),
+                    };
+                    match_service::match_job(&ctx, ask, &*say).await
+                })
+                .await
+                .map_err(|Stopped| Stopped::SAID.to_string())?
+                .map_err(|err| err.message)?;
+
+            let res = &answer.result;
+            let mut summary = format!("{} — {}% ({})", res.heading, res.score.percent, res.score.tag_name);
+            if let Some(err) = &answer.save_error {
+                summary.push_str(&format!(" (save error: {err})"));
             }
-            Err(err) => {
-                reeval_state().finish(id, Tone::Err, format!("Match #{id} re-evaluation failed: {}", err.message));
+            let mut outcome = JobOutcome::simple("Match ready", summary);
+            if let Some(saved_id) = res.saved_id {
+                outcome = outcome
+                    .with_link(format!("match/{saved_id}"))
+                    .with_payload(JobPayload::MatchCompleted {
+                        saved_ids: vec![saved_id],
+                    });
             }
-        }
-    });
+            Ok(outcome)
+        },
+    );
     (
         Tone::Accent,
-        format!("Re-evaluating match #{id} in the background. You can go back and browse other matches."),
+        "⟳ Matching job post in background. You'll be notified when it's ready.".into(),
     )
+}
+
+fn start_background_match_batch(
+    context: &Arc<Context>,
+    asks: Vec<JobAsk>,
+    cv_text: String,
+    read_cv: Option<ReadCv>,
+) -> (Tone, String) {
+    let count = asks.len();
+    let job_id = context.llm_jobs.next_job_id();
+    let work_label = format!("Matching {count} job posts");
+    let _ = llm_jobs::spawn(
+        context,
+        JobKey::MatchJobs { id: job_id },
+        work_label.clone(),
+        "Starting…",
+        "match/shortlist",
+        "Batch match failed",
+        move |ctx, say| async move {
+            let answers = Arc::clone(&ctx.running)
+                .run(WorkKind::Matching, work_label, async {
+                    match_service::match_jobs(&ctx, &asks, &cv_text, read_cv, &*say).await
+                })
+                .await
+                .map_err(|Stopped| Stopped::SAID.to_string())?
+                .map_err(|err| err.message)?;
+
+            let mut saved_ids = Vec::new();
+            let mut best: Option<(i64, String, Option<i64>)> = None;
+            let mut failed = 0usize;
+            for ans in answers {
+                match ans {
+                    Ok(a) => {
+                        if let Some(id) = a.result.saved_id {
+                            saved_ids.push(id);
+                        }
+                        let pct = a.result.score.percent;
+                        if best.as_ref().is_none_or(|(b, ..)| pct > *b) {
+                            best = Some((pct, a.result.heading.clone(), a.result.saved_id));
+                        }
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            let succeeded = count.saturating_sub(failed);
+            let mut msg = format!("Matched {succeeded} of {count} job posts.");
+            if let Some((pct, ref heading, _)) = best {
+                msg.push_str(&format!(" Best: {pct}% — {heading}."));
+            }
+            if failed > 0 {
+                msg.push_str(&format!(" {failed} failed."));
+            }
+            let link = if saved_ids.len() == 1 {
+                format!("match/{}", saved_ids[0])
+            } else {
+                "match/shortlist".to_string()
+            };
+            Ok(JobOutcome::simple("Batch match finished", msg)
+                .with_link(link)
+                .with_payload(JobPayload::MatchCompleted { saved_ids }))
+        },
+    );
+    (
+        Tone::Accent,
+        format!("⟳ Matching {count} job posts in background. You'll be notified when done."),
+    )
+}
+
+fn finished_notice_tone(job: &FinishedJob) -> Tone {
+    if job.ok { Tone::Ok } else { Tone::Err }
 }
 
 /// Navigation outcome from Shortlist screens when user clicks a cross-screen action.
@@ -149,9 +377,27 @@ fn tag_tone(tag: &str, percent: i64) -> Tone {
 
 /// Interactive Shortlist & match lists browser. Defaults to `SHORTLIST`.
 pub(super) async fn browse(context: &Arc<Context>, initial_list: &'static str) -> Result<Outcome, String> {
+    browse_with_query(context, initial_list, String::new()).await
+}
+
+/// Prompt for a search query first (invoked by `/` from the dashboard), then browse matching jobs.
+pub(super) async fn browse_search(context: &Arc<Context>, initial_list: &'static str) -> Result<Outcome, String> {
+    ui::draw_banner(Some("Search saved matches"));
+    match ui::input("Search title or company", "Leave empty to browse all", "", true) {
+        Ok(query) => browse_with_query(context, initial_list, query).await,
+        Err(Abort::Back | Abort::Later) => Ok(Outcome::Back(None)),
+        Err(Abort::Error(err)) => Err(err),
+    }
+}
+
+async fn browse_with_query(
+    context: &Arc<Context>,
+    initial_list: &'static str,
+    initial_search: String,
+) -> Result<Outcome, String> {
     let (mut current_list, _, _) = list_meta(initial_list);
     let mut sort = context.saved_match_sort();
-    let mut search = String::new();
+    let mut search = initial_search;
     let mut after_stack: Vec<String> = vec![String::new()];
     let mut notice: Option<(Tone, String)> = None;
 
@@ -176,25 +422,15 @@ pub(super) async fn browse(context: &Arc<Context>, initial_list: &'static str) -
             ui::notice(tone, &msg);
             println!();
         }
-        let finished_reevals = reeval_state().take_all();
-        if !finished_reevals.is_empty() {
-            for (_, tone, msg) in finished_reevals {
-                ui::notice(tone, &msg);
+        let finished_jobs = context.llm_jobs.take_all_finished();
+        if !finished_jobs.is_empty() {
+            for job in finished_jobs {
+                ui::notice(finished_notice_tone(&job), &format!("{}: {}", job.title, job.message));
             }
             println!();
         }
-        let running_reevals = reeval_state().running_list();
-        if !running_reevals.is_empty() {
-            let summary: Vec<String> = running_reevals
-                .iter()
-                .map(|(id, step)| format!("#{id} ({step})"))
-                .collect();
-            ui::notice(
-                Tone::Accent,
-                &format!("Re-evaluating in background: {}", summary.join(", ")),
-            );
-            println!();
-        }
+        let active_jobs = context.llm_jobs.active();
+        ui::show_bg_jobs(context, None);
 
         // Compact counts summary across all 6 lists.
         let summary_parts: Vec<String> = LISTS
@@ -223,10 +459,7 @@ pub(super) async fn browse(context: &Arc<Context>, initial_list: &'static str) -
                 .matches
                 .iter()
                 .map(|row| {
-                    let mut status_parts = Vec::new();
-                    if running_reevals.iter().any(|(id, _)| *id == row.id) {
-                        status_parts.push("re-evaluating…".to_string());
-                    }
+                    let mut status_parts = match_tag_for_jobs(&active_jobs, row.id);
                     if !row.done.is_empty() {
                         status_parts.push(row.done.clone());
                     }
@@ -267,10 +500,11 @@ pub(super) async fn browse(context: &Arc<Context>, initial_list: &'static str) -
 
         let mut options: Vec<Choice<Pick>> = Vec::new();
         for row in &page.matches {
-            let reeval_tag = if running_reevals.iter().any(|(id, _)| *id == row.id) {
-                " [re-evaluating…]"
+            let active_tags = match_tag_for_jobs(&active_jobs, row.id);
+            let bg_tag = if active_tags.is_empty() {
+                String::new()
             } else {
-                ""
+                format!(" [⟳ {}]", active_tags.join(", "))
             };
             let extra = if !row.done.is_empty() {
                 format!(" [{}]", row.done)
@@ -281,11 +515,11 @@ pub(super) async fn browse(context: &Arc<Context>, initial_list: &'static str) -
             };
             options.push(Choice::new(
                 Pick::Open(row.id),
-                format!("#{} · {}% · {}{}{}", row.id, row.percent, row.title, reeval_tag, extra),
+                format!("#{} · {}% · {}{}{}", row.id, row.percent, row.title, bg_tag, extra),
             ));
         }
-        if !running_reevals.is_empty() {
-            options.push(Choice::new(Pick::Refresh, "↻ Refresh list (re-evaluation running)"));
+        if !active_jobs.is_empty() {
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh list (background AI running)"));
         }
         if let Some(next) = page.next_after.clone() {
             options.push(Choice::new(Pick::NextPage(next), "Next page →"));
@@ -408,16 +642,50 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
     let mut doc_state = DocSession::from_result(&result);
 
     loop {
+        let mut match_jobs = Vec::new();
         let mut reeval_step = None;
         if let Some(id) = result.saved_id {
-            if let Some((tone, msg)) = reeval_state().take_for(id) {
-                if let Ok(fresh) = match_service::saved_result(context, id).await {
+            let completed = context.llm_jobs.take_finished_for_match(id);
+            if !completed.is_empty() {
+                let mut reload_from_db = false;
+                for done in completed {
+                    let tone = finished_notice_tone(&done);
+                    let summary = format!("{}: {}", done.title, done.message);
+                    match done.payload {
+                        JobPayload::DocumentWritten {
+                            kind,
+                            boxes,
+                            comparison,
+                            revised_before,
+                            ..
+                        } => {
+                            doc_state.apply_write_parts(&boxes, comparison, revised_before.map(|b| (kind, b)));
+                            edited_app = doc_state.text_of(APPLICATION);
+                            edited_resume = doc_state.text_of(RESUME);
+                            reload_from_db = true;
+                        }
+                        JobPayload::WriterReplied {
+                            kind,
+                            passage,
+                            reply,
+                            ..
+                        } => {
+                            doc_state.attach_writer_reply(kind, &passage, reply);
+                        }
+                        JobPayload::MatchReevaluated { .. } => {
+                            reload_from_db = true;
+                        }
+                        _ => {}
+                    }
+                    notice = Some((tone, summary));
+                }
+                if reload_from_db && let Ok(fresh) = match_service::saved_result(context, id).await {
                     result = fresh;
                     doc_state.refresh_from_result(&result);
                 }
-                notice = Some((tone, msg));
             }
-            reeval_step = reeval_state().step_of(id);
+            match_jobs = context.llm_jobs.active_for_match(id);
+            reeval_step = context.llm_jobs.step_of(&JobKey::ReevaluateMatch { match_id: id });
         }
 
         let heading = if result.heading.is_empty() {
@@ -435,13 +703,21 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
             ui::notice(tone, &msg);
             println!();
         }
-        if let Some(step) = &reeval_step {
+        if !match_jobs.is_empty() {
+            let summary: Vec<String> = match_jobs
+                .iter()
+                .map(|j| format!("{} ({})", j.label, j.step))
+                .collect();
             ui::notice(
                 Tone::Accent,
-                &format!("Re-evaluating in background ({step}). Press ← Back to browse other matches."),
+                &format!(
+                    "⟳ Generating in background: {}. Press ← Back to browse other matches.",
+                    summary.join(" · ")
+                ),
             );
             println!();
         }
+        ui::show_bg_jobs(context, result.saved_id);
 
         // Core match summary table.
         let score_line = format!(
@@ -551,6 +827,7 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
 
         #[derive(Clone, Copy)]
         enum Action {
+            Refresh,
             Verdicts,
             JobAd,
             OpenUrl,
@@ -562,20 +839,23 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
             Recordings,
             CopyPrompt,
             KeepOpen,
+            MarkUnavailable,
             Reject,
             BringBack,
             Back,
         }
 
-        let mut options = vec![
-            Choice::new(Action::Verdicts, "Verdicts & requirement breakdown…"),
-            Choice::new(Action::JobAd, "Read full job ad text"),
-        ];
+        let mut options = Vec::new();
+        if !match_jobs.is_empty() {
+            options.push(Choice::new(Action::Refresh, "↻ Refresh status (background AI running)"));
+        }
+        options.push(Choice::new(Action::Verdicts, "Verdicts & requirement breakdown…"));
+        options.push(Choice::new(Action::JobAd, "Read full job ad text"));
         if match_service::is_link(&result.job_url) {
             options.push(Choice::new(Action::OpenUrl, "Open job post in browser ↗"));
         }
         if let Some(id) = result.saved_id {
-            let doc_summary = doc_state.summary();
+            let doc_summary = doc_state.summary_with_jobs(&match_jobs);
             options.push(Choice::new(
                 Action::Documents,
                 format!("Documents (Application & Résumé){doc_summary}…"),
@@ -597,6 +877,11 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
             options.push(Choice::new(Action::CopyPrompt, "Copy match as AI prompt"));
             if result.opening.as_ref().is_some_and(|o| o.closed) {
                 options.push(Choice::new(Action::KeepOpen, "Mark as still open"));
+            } else {
+                options.push(Choice::new(
+                    Action::MarkUnavailable,
+                    "Mark as unavailable (no longer open)",
+                ));
             }
             if let Some(reject) = &result.reject {
                 if reject.rejected {
@@ -617,6 +902,7 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
 
         match action {
             Action::Back => return Ok(Outcome::Back(None)),
+            Action::Refresh => continue,
             Action::Verdicts => browse_verdicts(&result)?,
             Action::JobAd => {
                 let _ = ui::pager(&format!("Job ad · {heading}"), &result.job_text);
@@ -709,7 +995,7 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
                         // Just loop to check if it finished and reload fresh data.
                         continue;
                     }
-                    notice = Some(start_background_reevaluate(context, id));
+                    notice = Some(start_background_reevaluate(context, id, &heading));
                 }
             }
             Action::Recordings => {
@@ -752,6 +1038,22 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
                                 Tone::Ok,
                                 "Marked as still open: it is back in your lists, and JobFinder won't check it again."
                                     .into(),
+                            ));
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    }
+                }
+            }
+            Action::MarkUnavailable => {
+                if let Some(id) = result.saved_id {
+                    match still_open::mark_unavailable(context, id).await {
+                        Ok(()) => {
+                            if let Ok(fresh) = match_service::saved_result(context, id).await {
+                                result = fresh;
+                            }
+                            notice = Some((
+                                Tone::Ok,
+                                "Marked as unavailable: moved to No longer open.".into(),
                             ));
                         }
                         Err(err) => notice = Some((Tone::Err, err.message)),
@@ -1029,8 +1331,13 @@ impl DocSession {
         }
     }
 
-    fn apply_write(&mut self, answer: &WriteAnswer, revised_kind: Option<(&str, String)>) {
-        for fresh in &answer.boxes {
+    fn apply_write_parts(
+        &mut self,
+        boxes: &[DocumentBox],
+        comparison: Option<Result<ResumeComparison, String>>,
+        revised_kind: Option<(&str, String)>,
+    ) {
+        for fresh in boxes {
             if let Some(existing) = self.boxes.iter_mut().find(|b| b.doc.kind == fresh.kind) {
                 if existing.doc.written_at != fresh.written_at {
                     if let Some((rk, before)) = &revised_kind
@@ -1047,9 +1354,66 @@ impl DocSession {
                 }
             }
         }
-        if let Some(cmp) = &answer.comparison {
-            self.comparison = Some(cmp.clone());
+        if let Some(cmp) = comparison {
+            self.comparison = Some(cmp);
         }
+    }
+
+    fn attach_writer_reply(&mut self, kind: &str, passage: &str, reply: String) {
+        if let Some(entry) = self.boxes.iter_mut().find(|b| b.doc.kind == kind)
+            && let Some(thread) = entry
+                .threads
+                .iter_mut()
+                .rev()
+                .find(|t| t.passage == passage)
+        {
+            thread.said.push(Said {
+                by: By::Writer,
+                text: reply,
+            });
+        }
+    }
+
+    fn drain_finished_for_match(
+        &mut self,
+        context: &Context,
+        id: i64,
+        edited_app: Option<&mut Option<String>>,
+        edited_resume: Option<&mut Option<String>>,
+    ) -> Vec<(Tone, String)> {
+        let mut notices = Vec::new();
+        for done in context.llm_jobs.take_finished_for_match(id) {
+            let tone = finished_notice_tone(&done);
+            let msg = format!("{}: {}", done.title, done.message);
+            match done.payload {
+                JobPayload::DocumentWritten {
+                    kind,
+                    boxes,
+                    comparison,
+                    revised_before,
+                    ..
+                } => {
+                    self.apply_write_parts(&boxes, comparison, revised_before.map(|b| (kind, b)));
+                }
+                JobPayload::WriterReplied {
+                    kind,
+                    passage,
+                    reply,
+                    ..
+                } => {
+                    self.attach_writer_reply(kind, &passage, reply);
+                }
+                _ => {}
+            }
+            notices.push((tone, msg));
+        }
+        if let Some(app) = edited_app {
+            *app = self.text_of(APPLICATION);
+        }
+        if let Some(res) = edited_resume {
+            *res = self.text_of(RESUME);
+        }
+        notices
     }
 
     fn text_of(&self, kind: &str) -> Option<String> {
@@ -1060,17 +1424,32 @@ impl DocSession {
             .filter(|t| !t.trim().is_empty())
     }
 
-    fn summary(&self) -> String {
-        let written: Vec<&str> = self
+    fn summary_with_jobs(&self, match_jobs: &[llm_jobs::ActiveJob]) -> String {
+        let mut parts: Vec<String> = self
             .boxes
             .iter()
             .filter(|b| !b.edited.trim().is_empty())
-            .map(|b| if b.doc.kind == APPLICATION { "app" } else { "résumé" })
+            .map(|b| {
+                if b.doc.kind == APPLICATION {
+                    "app".to_string()
+                } else {
+                    "résumé".to_string()
+                }
+            })
             .collect();
-        if written.is_empty() {
+        for job in match_jobs {
+            if let JobKey::DocumentWrite { kind, .. } = job.key {
+                parts.push(if kind == APPLICATION {
+                    "⟳ writing app".to_string()
+                } else {
+                    "⟳ writing résumé".to_string()
+                });
+            }
+        }
+        if parts.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", written.join(", "))
+            format!(" [{}]", parts.join(", "))
         }
     }
 }
@@ -1093,6 +1472,20 @@ async fn documents_menu(
     let mut notice: Option<(Tone, String)> = None;
 
     loop {
+        let completed = session.drain_finished_for_match(
+            context,
+            id,
+            Some(&mut *edited_app),
+            Some(&mut *edited_resume),
+        );
+        if !completed.is_empty()
+            && let Ok(fresh) = match_service::saved_result(context, id).await
+        {
+            session.refresh_from_result(&fresh);
+            *edited_app = session.text_of(APPLICATION);
+            *edited_resume = session.text_of(RESUME);
+        }
+
         ui::draw_banner(Some(&format!("Documents · #{id} · {heading}")));
         if !session.error.is_empty() {
             ui::notice(Tone::Warn, &session.error);
@@ -1102,13 +1495,38 @@ async fn documents_menu(
             ui::notice(tone, &msg);
             println!();
         }
+        if !completed.is_empty() {
+            for (tone, msg) in completed {
+                ui::notice(tone, &msg);
+            }
+            println!();
+        }
+
+        let match_jobs = context.llm_jobs.active_for_match(id);
+        let any_doc_running = match_jobs.iter().any(|j| {
+            matches!(
+                j.key,
+                JobKey::DocumentWrite { .. } | JobKey::AskWriter { .. }
+            )
+        });
+        ui::show_bg_jobs(context, Some(id));
 
         let mut rows = Vec::new();
         for entry in &session.boxes {
-            let status = if entry.doc.off {
-                format!("Off ({})", entry.doc.off_note)
+            let write_step = context.llm_jobs.step_of(&JobKey::DocumentWrite {
+                match_id: id,
+                kind: entry.doc.kind,
+            });
+            let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
+                match_id: id,
+                kind: entry.doc.kind,
+            });
+            let (status, tone) = if let Some(step) = write_step {
+                (format!("⟳ {step}"), Tone::Accent)
+            } else if entry.doc.off {
+                (format!("Off ({})", entry.doc.off_note), Tone::Muted)
             } else if entry.edited.trim().is_empty() {
-                "Not written yet".into()
+                ("Not written yet".into(), Tone::Muted)
             } else {
                 let words = entry.edited.split_whitespace().count();
                 let threads = if entry.threads.is_empty() {
@@ -1121,18 +1539,19 @@ async fn documents_menu(
                 } else {
                     format!(" · {} earlier", entry.doc.earlier.len())
                 };
-                format!("✓ {words} words{threads}{earlier}")
+                let asking = if ask_step.is_some() {
+                    " · ⟳ asking writer…"
+                } else {
+                    ""
+                };
+                (
+                    format!("✓ {words} words{threads}{earlier}{asking}"),
+                    if ask_step.is_some() { Tone::Accent } else { Tone::Ok },
+                )
             };
             rows.push(vec![
                 Cell::styled(entry.doc.title, Tone::Bright),
-                Cell::styled(
-                    status,
-                    if entry.edited.trim().is_empty() {
-                        Tone::Muted
-                    } else {
-                        Tone::Ok
-                    },
-                ),
+                Cell::styled(status, tone),
             ]);
         }
         ui::table(&["Document", "Status"], &rows);
@@ -1155,6 +1574,8 @@ async fn documents_menu(
 
         #[derive(Clone)]
         enum Pick {
+            Refresh,
+            WriteNow(usize),
             OpenDoc(usize),
             EditNotes,
             OpenComparison(i64),
@@ -1163,16 +1584,35 @@ async fn documents_menu(
         }
 
         let mut options = Vec::new();
+        if any_doc_running {
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh status (writing in background)"));
+        }
         for (idx, entry) in session.boxes.iter().enumerate() {
-            let verb = if entry.edited.trim().is_empty() {
-                entry.doc.write
+            let write_step = context.llm_jobs.step_of(&JobKey::DocumentWrite {
+                match_id: id,
+                kind: entry.doc.kind,
+            });
+            if let Some(step) = write_step {
+                options.push(Choice::new(
+                    Pick::OpenDoc(idx),
+                    format!("{} — ⟳ {step}", entry.doc.title),
+                ));
+            } else if entry.edited.trim().is_empty() && !entry.doc.off && entry.doc.earlier.is_empty() {
+                options.push(Choice::new(
+                    Pick::WriteNow(idx),
+                    format!("{} — {} (in background)", entry.doc.title, entry.doc.write),
+                ));
             } else {
-                "Open / edit / export"
-            };
-            options.push(Choice::new(
-                Pick::OpenDoc(idx),
-                format!("{} — {verb}", entry.doc.title),
-            ));
+                let verb = if entry.edited.trim().is_empty() {
+                    entry.doc.write
+                } else {
+                    "Open / edit / export"
+                };
+                options.push(Choice::new(
+                    Pick::OpenDoc(idx),
+                    format!("{} — {verb}", entry.doc.title),
+                ));
+            }
         }
         options.push(Choice::new(
             Pick::EditNotes,
@@ -1202,6 +1642,7 @@ async fn documents_menu(
                 *edited_resume = session.text_of(RESUME);
                 return Ok(DocNav::Back(None));
             }
+            Ok(Pick::Refresh) => continue,
             Ok(Pick::LanguageModels) => return Ok(DocNav::OpenLanguageModels),
             Ok(Pick::OpenComparison(open_id)) => return Ok(DocNav::OpenMatch(open_id)),
             Ok(Pick::EditNotes) => {
@@ -1214,6 +1655,18 @@ async fn documents_menu(
                     Err(Abort::Later) => return Ok(DocNav::Back(None)),
                     Err(Abort::Error(err)) => return Err(err),
                 }
+            }
+            Ok(Pick::WriteNow(idx)) => {
+                let kind = session.boxes[idx].doc.kind;
+                notice = Some(start_background_write(
+                    context,
+                    id,
+                    heading,
+                    notes,
+                    kind,
+                    None,
+                    None,
+                ));
             }
             Ok(Pick::OpenDoc(idx)) => {
                 let kind = session.boxes[idx].doc.kind;
@@ -1247,14 +1700,46 @@ async fn single_document_menu(
     let mut notice: Option<(Tone, String)> = None;
 
     loop {
+        let completed = session.drain_finished_for_match(context, id, None, None);
+        if !completed.is_empty()
+            && let Ok(fresh) = match_service::saved_result(context, id).await
+        {
+            session.refresh_from_result(&fresh);
+        }
+
         let entry = &session.boxes[idx];
         let kind = entry.doc.kind;
         let title = entry.doc.title;
         let has_text = !entry.edited.trim().is_empty();
+        let write_step = context.llm_jobs.step_of(&JobKey::DocumentWrite {
+            match_id: id,
+            kind,
+        });
+        let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
+            match_id: id,
+            kind,
+        });
 
         ui::draw_banner(Some(&format!("{title} · #{id} · {heading}")));
         if let Some((tone, msg)) = notice.take() {
             ui::notice(tone, &msg);
+            println!();
+        }
+        if !completed.is_empty() {
+            for (tone, msg) in completed {
+                ui::notice(tone, &msg);
+            }
+            println!();
+        }
+        if let Some(step) = &write_step {
+            ui::notice(
+                Tone::Accent,
+                &format!("⟳ Generating {title} in background ({step}). You can go back and will be notified when done."),
+            );
+            println!();
+        }
+        if let Some(step) = &ask_step {
+            ui::notice(Tone::Accent, &format!("⟳ Asking writer in background ({step})."));
             println!();
         }
         if entry.doc.off {
@@ -1285,6 +1770,7 @@ async fn single_document_menu(
 
         #[derive(Clone, Copy)]
         enum Action {
+            Refresh,
             View,
             Write,
             EditGum,
@@ -1300,11 +1786,20 @@ async fn single_document_menu(
         }
 
         let mut options = Vec::new();
+        if write_step.is_some() || ask_step.is_some() {
+            options.push(Choice::new(Action::Refresh, "↻ Refresh status (background AI running)"));
+        }
         if has_text {
             options.push(Choice::new(Action::View, format!("Read {title}")));
         }
         if !entry.doc.off {
-            let label = if has_text { "Write it again (AI)" } else { entry.doc.write };
+            let label = if write_step.is_some() {
+                format!("⟳ {title} running in background…")
+            } else if has_text {
+                "Write it again (AI, in background)".to_string()
+            } else {
+                format!("{} (in background)", entry.doc.write)
+            };
             options.push(Choice::new(Action::Write, label));
         } else {
             options.push(Choice::new(
@@ -1326,7 +1821,7 @@ async fn single_document_menu(
             if !entry.threads.is_empty() && !entry.doc.off {
                 options.push(Choice::new(
                     Action::Revise,
-                    format!("Revise on {} comment thread(s) (AI)", entry.threads.len()),
+                    format!("Revise on {} comment thread(s) (AI, in background)", entry.threads.len()),
                 ));
             }
             if entry.last_changes.is_some() {
@@ -1349,12 +1844,16 @@ async fn single_document_menu(
 
         match picked {
             Action::Back => return Ok(DocNav::Back(None)),
+            Action::Refresh => continue,
             Action::LanguageModels => return Ok(DocNav::OpenLanguageModels),
             Action::View => {
                 let text = session.boxes[idx].edited.clone();
                 let _ = ui::pager(title, &text);
             }
             Action::Write => {
+                if write_step.is_some() {
+                    continue;
+                }
                 if has_text {
                     match ui::confirm(
                         "Replace the current text with a freshly written version?",
@@ -1368,30 +1867,15 @@ async fn single_document_menu(
                         Err(Abort::Error(err)) => return Err(err),
                     }
                 }
-                let say = |_: &str| {};
-                let res = ui::spin(
-                    &format!("Writing {title}…"),
-                    Box::pin(context.running.within(match_service::write_document(
-                        Arc::clone(context),
-                        id,
-                        notes,
-                        kind,
-                        None,
-                        &say,
-                    ))),
-                )
-                .await;
-                match res {
-                    Ok(answer) => {
-                        session.apply_write(&answer, None);
-                        let msg = match &answer.problem {
-                            Some(p) => format!("{}. {p}", answer.done),
-                            None => format!("{}.", answer.done),
-                        };
-                        notice = Some((Tone::Ok, msg));
-                    }
-                    Err(err) => notice = Some((Tone::Err, err.message)),
-                }
+                notice = Some(start_background_write(
+                    context,
+                    id,
+                    heading,
+                    notes,
+                    kind,
+                    None,
+                    None,
+                ));
             }
             Action::EditExternal => {
                 let current = session.boxes[idx].edited.clone();
@@ -1431,37 +1915,26 @@ async fn single_document_menu(
                 }
             }
             Action::ReviewThreads => {
-                Box::pin(threads_menu(context, id, notes, &mut session.boxes[idx])).await?;
+                Box::pin(threads_menu(context, id, heading, notes, &mut session.boxes[idx])).await?;
             }
             Action::Revise => {
+                if write_step.is_some() {
+                    continue;
+                }
                 let before = session.boxes[idx].edited.clone();
                 let revision = Revision {
                     previous: before.clone(),
                     comments: session.boxes[idx].threads.clone(),
                 };
-                let say = |_: &str| {};
-                let res = ui::spin(
-                    &format!("Revising {title} on your comments…"),
-                    Box::pin(context.running.within(match_service::write_document(
-                        Arc::clone(context),
-                        id,
-                        notes,
-                        kind,
-                        Some(revision),
-                        &say,
-                    ))),
-                )
-                .await;
-                match res {
-                    Ok(answer) => {
-                        session.apply_write(&answer, Some((kind, before)));
-                        notice = Some((
-                            Tone::Ok,
-                            format!("{}. View changes to inspect the diff.", answer.done),
-                        ));
-                    }
-                    Err(err) => notice = Some((Tone::Err, err.message)),
-                }
+                notice = Some(start_background_write(
+                    context,
+                    id,
+                    heading,
+                    notes,
+                    kind,
+                    Some(revision),
+                    Some(before),
+                ));
             }
             Action::ViewDiff => {
                 if let Some(changes) = &session.boxes[idx].last_changes {
@@ -1476,18 +1949,50 @@ async fn single_document_menu(
     }
 }
 
+fn drain_writer_replies(context: &Context, id: i64, entry: &mut DocEntry) -> Option<(Tone, String)> {
+    let key = JobKey::AskWriter {
+        match_id: id,
+        kind: entry.doc.kind,
+    };
+    let done = context.llm_jobs.take_finished_for(&key)?;
+    let tone = finished_notice_tone(&done);
+    let msg = format!("{}: {}", done.title, done.message);
+    if let JobPayload::WriterReplied { passage, reply, .. } = done.payload
+        && let Some(thread) = entry.threads.iter_mut().rev().find(|t| t.passage == passage)
+    {
+        thread.said.push(Said {
+            by: By::Writer,
+            text: reply,
+        });
+    }
+    Some((tone, msg))
+}
+
 async fn threads_menu(
     context: &Arc<Context>,
     id: i64,
+    heading: &str,
     notes: &str,
     entry: &mut DocEntry,
 ) -> Result<(), String> {
     let mut notice: Option<(Tone, String)> = None;
 
     loop {
+        if let Some(done_notice) = drain_writer_replies(context, id, entry) {
+            notice = Some(done_notice);
+        }
+        let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
+            match_id: id,
+            kind: entry.doc.kind,
+        });
+
         ui::draw_banner(Some(&format!("Review threads · {}", entry.doc.title)));
         if let Some((tone, msg)) = notice.take() {
             ui::notice(tone, &msg);
+            println!();
+        }
+        if let Some(step) = &ask_step {
+            ui::notice(Tone::Accent, &format!("⟳ Asking writer in background ({step})."));
             println!();
         }
         if entry.threads.is_empty() {
@@ -1515,16 +2020,25 @@ async fn threads_menu(
 
         #[derive(Clone, Copy)]
         enum Pick {
+            Refresh,
             NewComment,
             NewAsk,
             Open(usize),
             Back,
         }
 
-        let mut options = vec![
-            Choice::new(Pick::NewComment, "Add a comment on a passage (for Revise)…"),
-            Choice::new(Pick::NewAsk, "Ask the writer about a passage (AI reply)…"),
-        ];
+        let mut options = Vec::new();
+        if ask_step.is_some() {
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh (waiting for writer reply)"));
+        }
+        options.push(Choice::new(
+            Pick::NewComment,
+            "Add a comment on a passage (for Revise)…",
+        ));
+        options.push(Choice::new(
+            Pick::NewAsk,
+            "Ask the writer about a passage (AI reply, in background)…",
+        ));
         for (idx, c) in entry.threads.iter().enumerate() {
             options.push(Choice::new(
                 Pick::Open(idx),
@@ -1540,6 +2054,7 @@ async fn threads_menu(
 
         match ui::choose("Comment threads", &options, Some(0)) {
             Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(()),
+            Ok(Pick::Refresh) => continue,
             Ok(Pick::NewComment) => {
                 if let Some(comment) = pick_passage_and_comment(&entry.edited)? {
                     entry.threads.push(comment);
@@ -1547,36 +2062,19 @@ async fn threads_menu(
                 }
             }
             Ok(Pick::NewAsk) => {
-                if let Some(mut comment) = pick_passage_and_comment(&entry.edited)? {
+                if let Some(comment) = pick_passage_and_comment(&entry.edited)? {
                     let q = Question {
                         kind: entry.doc.kind,
                         document: entry.edited.clone(),
                         comment: comment.clone(),
                         notes: notes.to_string(),
                     };
-                    let answer = ui::spin(
-                        "Asking the writer…",
-                        Box::pin(context.running.within(match_service::ask_about(context, id, &q))),
-                    )
-                    .await;
-                    match answer {
-                        Ok(ans) => {
-                            comment.said.push(Said {
-                                by: By::Writer,
-                                text: ans.said(),
-                            });
-                            entry.threads.push(comment);
-                            notice = Some((Tone::Ok, "Writer replied. Open the thread to read it.".into()));
-                        }
-                        Err(err) => {
-                            entry.threads.push(comment);
-                            notice = Some((Tone::Err, err.message));
-                        }
-                    }
+                    entry.threads.push(comment);
+                    notice = Some(start_background_ask_writer(context, id, heading, q));
                 }
             }
             Ok(Pick::Open(idx)) => {
-                if let Some(msg) = Box::pin(open_thread(context, id, notes, entry, idx)).await? {
+                if let Some(msg) = Box::pin(open_thread(context, id, heading, notes, entry, idx)).await? {
                     notice = Some((Tone::Ok, msg));
                 }
             }
@@ -1629,15 +2127,32 @@ fn pick_passage_and_comment(document: &str) -> Result<Option<Comment>, String> {
 async fn open_thread(
     context: &Arc<Context>,
     id: i64,
+    heading: &str,
     notes: &str,
     entry: &mut DocEntry,
     idx: usize,
 ) -> Result<Option<String>, String> {
+    let mut notice: Option<(Tone, String)> = None;
     loop {
+        if let Some(done_notice) = drain_writer_replies(context, id, entry) {
+            notice = Some(done_notice);
+        }
+        let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
+            match_id: id,
+            kind: entry.doc.kind,
+        });
         let Some(thread) = entry.threads.get(idx) else {
             return Ok(None);
         };
         ui::draw_banner(Some(&format!("Thread #{}", idx + 1)));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        if let Some(step) = &ask_step {
+            ui::notice(Tone::Accent, &format!("⟳ Asking writer in background ({step})."));
+            println!();
+        }
         ui::card(Some("Passage"), std::slice::from_ref(&thread.passage), Tone::Accent);
         println!();
         let lines: Vec<String> = thread
@@ -1656,21 +2171,28 @@ async fn open_thread(
 
         #[derive(Clone, Copy)]
         enum Pick {
+            Refresh,
             Reply,
             Ask,
             Remove,
             Back,
         }
 
-        let options = vec![
-            Choice::new(Pick::Reply, "Add follow-up comment…"),
-            Choice::new(Pick::Ask, "Ask the writer a follow-up question (AI)…"),
-            Choice::new(Pick::Remove, "Remove this thread"),
-            Choice::new(Pick::Back, "← Back to threads"),
-        ];
+        let mut options = Vec::new();
+        if ask_step.is_some() {
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh (waiting for writer reply)"));
+        }
+        options.push(Choice::new(Pick::Reply, "Add follow-up comment…"));
+        options.push(Choice::new(
+            Pick::Ask,
+            "Ask the writer a follow-up question (AI, in background)…",
+        ));
+        options.push(Choice::new(Pick::Remove, "Remove this thread"));
+        options.push(Choice::new(Pick::Back, "← Back to threads"));
 
         match ui::choose("Thread actions", &options, Some(0)) {
             Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Ok(Pick::Refresh) => continue,
             Ok(Pick::Remove) => {
                 entry.threads.remove(idx);
                 return Ok(Some("Removed comment thread.".into()));
@@ -1699,21 +2221,7 @@ async fn open_thread(
                         comment: entry.threads[idx].clone(),
                         notes: notes.to_string(),
                     };
-                    match ui::spin(
-                        "Asking the writer…",
-                        Box::pin(context.running.within(match_service::ask_about(context, id, &q))),
-                    )
-                    .await
-                    {
-                        Ok(ans) => entry.threads[idx].said.push(Said {
-                            by: By::Writer,
-                            text: ans.said(),
-                        }),
-                        Err(err) => {
-                            ui::notice(Tone::Err, &err.message);
-                            let _ = ui::pause("Press Enter to continue");
-                        }
-                    }
+                    notice = Some(start_background_ask_writer(context, id, heading, q));
                 }
             }
             Err(Abort::Error(err)) => return Err(err),
@@ -1818,9 +2326,7 @@ async fn save_pdf_flow(
     let made = match_service::pdf(context, id, kind, edited, document_id)
         .await
         .map_err(|e| e.message)?;
-    let default_dir = dirs::download_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let default_dir = jobfinder::preferences::pdf_save_dir(context.db()).await;
     let default_path = default_dir.join(&made.name);
     let chosen = match ui::input(
         "Save PDF to path",
@@ -1828,7 +2334,7 @@ async fn save_pdf_flow(
         &default_path.display().to_string(),
         false,
     ) {
-        Ok(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        Ok(p) if !p.trim().is_empty() => jobfinder::preferences::expand_tilde(&p),
         Ok(_) | Err(Abort::Back | Abort::Later) => return Ok(None),
         Err(Abort::Error(err)) => return Err(err),
     };
@@ -2643,6 +3149,16 @@ pub(super) async fn match_new(context: &Arc<Context>) -> Result<Outcome, String>
             ui::notice(tone, &msg);
             println!();
         }
+        let completed_matches = context
+            .llm_jobs
+            .take_finished_matching(|j| matches!(j.key, JobKey::MatchJobs { .. }));
+        if !completed_matches.is_empty() {
+            for done in completed_matches {
+                ui::notice(finished_notice_tone(&done), &format!("{}: {}", done.title, done.message));
+            }
+            println!();
+        }
+        ui::show_bg_jobs(context, None);
 
         let cv_label = if use_profile && saved_profile.is_some() {
             "Saved profile from setup".to_string()
@@ -2705,9 +3221,9 @@ pub(super) async fn match_new(context: &Arc<Context>) -> Result<Outcome, String>
         let mut options = Vec::new();
         if !jobs.is_empty() && !cv_text.trim().is_empty() {
             let label = if jobs.len() == 1 {
-                "Run match now →".into()
+                "Run match in background →".into()
             } else {
-                format!("Match {} jobs and rank →", jobs.len())
+                format!("Match {} jobs in background →", jobs.len())
             };
             options.push(Choice::new(Pick::RunMatch, label));
         }
@@ -2833,156 +3349,32 @@ pub(super) async fn match_new(context: &Arc<Context>) -> Result<Outcome, String>
                 }
             }
             Pick::RunMatch => {
-                let say = |_: &str| {};
                 if jobs.len() == 1 {
-                    let job = &jobs[0];
-                    let ask = MatchAsk {
-                        job_text: &job.job_text,
-                        job_url: &job.job_url,
-                        cv_text,
-                        read_cv: read_cv.as_ref(),
-                    };
-                    let answer = ui::spin(
-                        "Matching job post with your CV…",
-                        Box::pin(context.running.within(match_service::match_job(context, ask, &say))),
-                    )
-                    .await;
-                    match answer {
-                        Ok(ans) => {
-                            if let Some(rc) = ans.read_cv {
-                                read_cv = Some(rc);
-                            }
-                            if let Some(err) = ans.save_error {
-                                notice = Some((Tone::Warn, format!("Matched, but couldn't save: {err}")));
-                            }
-                            if let Outcome::OpenLanguageModels = Box::pin(view_result(context, ans.result)).await? {
-                                return Ok(Outcome::OpenLanguageModels);
-                            }
-                        }
-                        Err(err) => notice = Some((Tone::Err, err.message)),
-                    }
+                    let job = jobs.remove(0);
+                    notice = Some(start_background_match_single(
+                        context,
+                        job.label,
+                        job.job_text,
+                        job.job_url,
+                        cv_text.to_string(),
+                        read_cv.clone(),
+                    ));
                 } else {
                     let asks: Vec<JobAsk> = jobs
-                        .iter()
+                        .drain(..)
                         .map(|j| JobAsk {
-                            job_text: j.job_text.clone(),
-                            job_url: j.job_url.clone(),
+                            job_text: j.job_text,
+                            job_url: j.job_url,
                         })
                         .collect();
-                    let batch = ui::spin(
-                        &format!("Matching {} job posts…", asks.len()),
-                        Box::pin(context.running.within(match_service::match_jobs(
-                            context,
-                            &asks,
-                            cv_text,
-                            read_cv.clone(),
-                            &say,
-                        ))),
-                    )
-                    .await;
-                    match batch {
-                        Ok(answers) => {
-                            for ans in answers.iter().flatten() {
-                                if let Some(rc) = &ans.read_cv {
-                                    read_cv = Some(rc.clone());
-                                    break;
-                                }
-                            }
-                            if let Outcome::OpenLanguageModels =
-                                Box::pin(batch_results_menu(context, &asks, answers)).await?
-                            {
-                                return Ok(Outcome::OpenLanguageModels);
-                            }
-                        }
-                        Err(err) => notice = Some((Tone::Err, err.message)),
-                    }
+                    notice = Some(start_background_match_batch(
+                        context,
+                        asks,
+                        cv_text.to_string(),
+                        read_cv.clone(),
+                    ));
                 }
             }
-        }
-    }
-}
-
-async fn batch_results_menu(
-    context: &Arc<Context>,
-    asks: &[JobAsk],
-    answers: Vec<Result<MatchAnswer, jobfinder::service_error::ServiceError>>,
-) -> Result<Outcome, String> {
-    struct Ranked {
-        row: Option<BatchRow>,
-        result: Option<MatchResult>,
-        error: Option<String>,
-        percent: i64,
-    }
-
-    let mut ranked: Vec<Ranked> = answers
-        .into_iter()
-        .enumerate()
-        .map(|(i, ans)| match ans {
-            Ok(ans) => {
-                let url = asks.get(i).map(|a| a.job_url.as_str()).unwrap_or("");
-                let row = BatchRow::from(&ans.result, url);
-                let percent = row.percent;
-                Ranked {
-                    row: Some(row),
-                    result: Some(ans.result),
-                    error: None,
-                    percent,
-                }
-            }
-            Err(err) => Ranked {
-                row: None,
-                result: None,
-                error: Some(err.message),
-                percent: -1,
-            },
-        })
-        .collect();
-    ranked.sort_by_key(|a| std::cmp::Reverse(a.percent));
-
-    loop {
-        ui::draw_banner(Some("Jobs ranked by match"));
-        let table_rows: Vec<Vec<Cell>> = ranked
-            .iter()
-            .enumerate()
-            .map(|(i, item)| match &item.row {
-                Some(row) => vec![
-                    Cell::styled(format!("#{}", i + 1), Tone::Accent),
-                    Cell::styled(format!("{}%", row.percent), tag_tone(&row.tag, row.percent)),
-                    Cell::styled(row.heading.clone(), Tone::Bright),
-                    Cell::plain(row.line.clone()),
-                ],
-                None => vec![
-                    Cell::styled(format!("#{}", i + 1), Tone::Muted),
-                    Cell::styled("ERR", Tone::Err),
-                    Cell::styled("Failed", Tone::Err),
-                    Cell::styled(item.error.clone().unwrap_or_default(), Tone::Warn),
-                ],
-            })
-            .collect();
-        ui::table(&["Rank", "Score", "Job", "Details"], &table_rows);
-        println!();
-
-        let mut options: Vec<Choice<Option<usize>>> = ranked
-            .iter()
-            .enumerate()
-            .filter_map(|(i, item)| {
-                item.row.as_ref().map(|r| {
-                    Choice::new(Some(i), format!("#{} · {}% · {}", i + 1, r.percent, r.heading))
-                })
-            })
-            .collect();
-        options.push(Choice::new(None, "← Back"));
-
-        match ui::choose("Open a ranked result", &options, Some(0)) {
-            Ok(Some(i)) => {
-                if let Some(res) = ranked[i].result.clone()
-                    && let Outcome::OpenLanguageModels = Box::pin(view_result(context, res)).await?
-                {
-                    return Ok(Outcome::OpenLanguageModels);
-                }
-            }
-            Ok(None) | Err(Abort::Back | Abort::Later) => return Ok(Outcome::Back(None)),
-            Err(Abort::Error(err)) => return Err(err),
         }
     }
 }
@@ -3108,30 +3500,41 @@ mod tests {
     }
 
     #[test]
-    fn background_reeval_tracker_tracks_progress_deduplicates_and_drains_results() {
-        let mut state = ReevalState::default();
-        assert!(state.begin(42));
-        assert!(!state.begin(42), "duplicate re-eval for same match is ignored");
-        assert_eq!(state.step_of(42).as_deref(), Some("Starting…"));
-
-        state.update_step(42, "Reading the job post…");
-        assert_eq!(state.step_of(42).as_deref(), Some("Reading the job post…"));
-        assert_eq!(state.running_list(), vec![(42, "Reading the job post…".into())]);
-
-        state.finish(42, Tone::Ok, "Match #42: Re-evaluated: 100% → 42% (Poor match).".into());
-        assert!(state.step_of(42).is_none());
-        assert!(state.running_list().is_empty());
-
-        let (tone, msg) = state.take_for(42).expect("finished notice ready for match");
-        assert_eq!(tone, Tone::Ok);
-        assert!(msg.contains("100% → 42%"));
-        assert!(state.take_for(42).is_none());
-
-        assert!(state.begin(7));
-        state.finish(7, Tone::Err, "Match #7 re-evaluation failed: offline".into());
-        let drained = state.take_all();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].0, 7);
-        assert!(state.take_all().is_empty());
+    fn match_tag_for_jobs_lists_active_doc_writes_and_reevals() {
+        let jobs = vec![
+            llm_jobs::ActiveJob {
+                key: JobKey::DocumentWrite {
+                    match_id: 42,
+                    kind: RESUME,
+                },
+                label: "Tailored résumé (#42)".into(),
+                step: "Tailoring…".into(),
+                link: "match/42".into(),
+                started_at: 0,
+            },
+            llm_jobs::ActiveJob {
+                key: JobKey::DocumentWrite {
+                    match_id: 42,
+                    kind: APPLICATION,
+                },
+                label: "Job application (#42)".into(),
+                step: "Writing…".into(),
+                link: "match/42".into(),
+                started_at: 0,
+            },
+            llm_jobs::ActiveJob {
+                key: JobKey::ReevaluateMatch { match_id: 7 },
+                label: "Re-evaluating #7".into(),
+                step: "Matching…".into(),
+                link: "match/7".into(),
+                started_at: 0,
+            },
+        ];
+        assert_eq!(
+            match_tag_for_jobs(&jobs, 42),
+            vec!["writing résumé…".to_string(), "writing app…".to_string()]
+        );
+        assert_eq!(match_tag_for_jobs(&jobs, 7), vec!["re-evaluating…".to_string()]);
+        assert!(match_tag_for_jobs(&jobs, 99).is_empty());
     }
 }

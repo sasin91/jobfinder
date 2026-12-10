@@ -19,6 +19,7 @@ pub mod signed_in;
 pub mod workspace;
 
 use crate::matches::page_reader::{self, Page, ReadWith, Readers};
+use crate::matches::still_open::{self, Finding};
 use signed_in::{Seen, SignedInBrowser};
 
 /// A site the app searches itself.
@@ -129,6 +130,33 @@ pub fn is_signed_in_post(url: &str) -> bool {
     linkedin::post_link(url).is_some()
         || linkedin_company::update_link(url).is_some()
         || indeed::post_link(url).is_some()
+}
+
+/// Checks whether a signed-in post (LinkedIn or Indeed) is still open in JobFinder's signed-in
+/// browser, inspecting the full visible page and final URL rather than only the description box.
+pub async fn check_signed_in_open(url: &str, readers: Readers<'_>) -> Finding {
+    let Some(browser) = readers.signed_in else {
+        return Finding::Unknown("It is read in JobFinder's signed-in browser, which isn't set up.".to_string());
+    };
+    if let Some(link) = linkedin::post_link(url) {
+        return match linkedin::check_open(browser, &link).await {
+            Ok(finding) => finding,
+            Err(why) => Finding::Unknown(why),
+        };
+    }
+    if let Some(link) = indeed::post_link(url) {
+        return match indeed::check_open(browser, &link).await {
+            Ok(finding) => finding,
+            Err(why) => Finding::Unknown(why),
+        };
+    }
+    if let Some(link) = linkedin_company::update_link(url) {
+        return match linkedin_company::read_update(browser, &link).await {
+            Ok(page) => still_open::judge_page(url, &link, &page.text),
+            Err(why) => Finding::Unknown(why),
+        };
+    }
+    Finding::Unknown("JobFinder's signed-in browser couldn't read it.".to_string())
 }
 
 /// A post's link as its site always writes it (Jobindex's, LinkedIn's and Indeed's, however they

@@ -3,6 +3,7 @@
 use jobfinder::app_update::{self, Update};
 use jobfinder::context::Context;
 use jobfinder::job_scan::scan_service;
+use jobfinder::preferences;
 
 use super::ui::{self, Abort, Choice, Tone};
 
@@ -51,10 +52,13 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
         let auto_write_top = scan_service::auto_write_top(context.db())
             .await
             .unwrap_or(scan_service::DEFAULT_AUTO_WRITE_TOP);
+        let pdf_dir = preferences::pdf_save_dir(context.db()).await;
+        let pdf_dir_display = pdf_dir.display().to_string();
 
         ui::kv_table(&[
             ("Version", update_status, if available.is_some() { Tone::Ok } else { Tone::Bright }),
             ("Database", db_path, Tone::Normal),
+            ("PDF save folder", pdf_dir_display.clone(), Tone::Normal),
             (
                 "Auto-write top",
                 if auto_write_top == 0 {
@@ -94,6 +98,7 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
             Devices,
             DesktopIntegration,
             AutoWriteTop,
+            PdfSaveDir,
             ToggleGameMode,
             Back,
         }
@@ -127,6 +132,10 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
                     format!("top {auto_write_top}")
                 }
             ),
+        ));
+        options.push(Choice::new(
+            Pick::PdfSaveDir,
+            format!("PDF save folder ({})…", ui::fit_width(&pdf_dir_display, 36)),
         ));
         options.push(Choice::new(
             Pick::ToggleGameMode,
@@ -213,6 +222,79 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
                         },
                         Err(why) => notice = Some((Tone::Err, why)),
                     }
+                }
+            }
+            Ok(Pick::PdfSaveDir) => {
+                ui::draw_banner(Some("Default PDF save folder"));
+                let default_dir = preferences::default_pdf_save_dir();
+                ui::paragraph(
+                    "Default folder offered when saving applications, résumés, CVs, or job ads as PDFs.",
+                    Tone::Muted,
+                );
+                println!();
+                ui::kv_table(&[
+                    ("Current", pdf_dir_display.clone(), Tone::Bright),
+                    ("Default", default_dir.display().to_string(), Tone::Muted),
+                ]);
+                println!();
+                #[derive(Clone, Copy)]
+                enum PdfPick {
+                    Browse,
+                    EnterPath,
+                    Reset,
+                    Back,
+                }
+                let pdf_opts = vec![
+                    Choice::new(PdfPick::Browse, "Browse for folder…"),
+                    Choice::new(PdfPick::EnterPath, "Enter folder path…"),
+                    Choice::new(
+                        PdfPick::Reset,
+                        format!("Reset to default ({})", default_dir.display()),
+                    ),
+                    Choice::new(PdfPick::Back, "← Back"),
+                ];
+                match ui::choose("PDF save folder", &pdf_opts, Some(0)) {
+                    Ok(PdfPick::Browse) => {
+                        let start = if pdf_dir.is_dir() {
+                            pdf_dir.clone()
+                        } else {
+                            dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+                        };
+                        if let Ok(chosen) = ui::pick_file("Choose default PDF save folder", &start, true) {
+                            match preferences::save_pdf_save_dir_path(context.db(), &chosen).await {
+                                Ok(saved) => {
+                                    notice = Some((Tone::Ok, format!("PDF save folder set to {}.", saved.display())));
+                                }
+                                Err(err) => notice = Some((Tone::Err, err.message)),
+                            }
+                        }
+                    }
+                    Ok(PdfPick::EnterPath) => {
+                        if let Ok(typed) = ui::input(
+                            "PDF save folder",
+                            &default_dir.display().to_string(),
+                            &pdf_dir_display,
+                            true,
+                        ) {
+                            match preferences::save_pdf_save_dir(context.db(), &typed).await {
+                                Ok(saved) => {
+                                    notice = Some((Tone::Ok, format!("PDF save folder set to {}.", saved.display())));
+                                }
+                                Err(err) => notice = Some((Tone::Err, err.message)),
+                            }
+                        }
+                    }
+                    Ok(PdfPick::Reset) => match preferences::save_pdf_save_dir(context.db(), "").await {
+                        Ok(saved) => {
+                            notice = Some((
+                                Tone::Ok,
+                                format!("PDF save folder reset to default ({}).", saved.display()),
+                            ));
+                        }
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    },
+                    Ok(PdfPick::Back) | Err(Abort::Back | Abort::Later) => {}
+                    Err(Abort::Error(err)) => return Err(err),
                 }
             }
             Ok(Pick::ToggleGameMode) => {

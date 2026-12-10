@@ -6,6 +6,7 @@
 //! changes then marked against the version before. The writing itself is
 //! match_service::write_document; this is its state and its look.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -49,8 +50,8 @@ pub struct Docs {
     comparison: Option<Result<ResumeComparison, String>>,
     /// The kind whose Write waits for "Write it again" (it replaces a text, edits included).
     confirming: Option<&'static str>,
-    /// The kind being written or revised now.
-    writing: Option<&'static str>,
+    /// Each kind being written or revised now, mapped to its live status step.
+    writing: BTreeMap<&'static str, String>,
 }
 
 /// One document's box: what was written, and its text as edited here.
@@ -171,24 +172,43 @@ impl Docs {
             boxes: documents.boxes.iter().cloned().map(DocBox::new).collect(),
             comparison: None,
             confirming: None,
-            writing: None,
+            writing: BTreeMap::new(),
         }
     }
 
-    /// kind is being written now (None: nothing is).
-    pub fn set_writing(&mut self, kind: Option<&'static str>) {
-        self.writing = kind;
+    /// Marks `kind` as being written now with live status `step`.
+    pub fn set_writing(&mut self, kind: &'static str, step: impl Into<String>) {
+        self.writing.insert(kind, step.into());
+        if self.confirming == Some(kind) {
+            self.confirming = None;
+        }
     }
 
-    /// The box the window's work is for: the one being written, else one whose thread waits
-    /// for an answer.
-    fn working_on(&self) -> Option<&'static str> {
-        self.writing.or_else(|| {
-            self.boxes
-                .iter()
-                .find(|doc| doc.threads.iter().any(|thread| thread.asking))
-                .map(|doc| doc.doc.kind)
-        })
+    /// Updates the live status step for `kind` while it is writing.
+    pub fn set_writing_step(&mut self, kind: &'static str, step: impl Into<String>) {
+        if let Some(current) = self.writing.get_mut(kind) {
+            *current = step.into();
+        }
+    }
+
+    pub fn is_writing(&self, kind: &str) -> bool {
+        self.writing.contains_key(kind)
+    }
+
+    pub fn writing_step(&self, kind: &str) -> Option<&str> {
+        self.writing.get(kind).map(String::as_str)
+    }
+
+    pub fn any_writing(&self) -> bool {
+        !self.writing.is_empty()
+    }
+
+    /// Whether the box has background work running on it (writing or asking the writer).
+    fn box_working(&self, kind: &str) -> bool {
+        self.writing.contains_key(kind)
+            || self
+                .box_of(kind)
+                .is_some_and(|doc| doc.threads.iter().any(|thread| thread.asking))
     }
 
     fn box_of(&self, kind: &str) -> Option<&DocBox> {
@@ -261,9 +281,18 @@ impl Docs {
         })
     }
 
+    /// The writing failed for `kind`: no revision is under way for it any more, and the threads stay.
+    pub fn not_written_kind(&mut self, kind: &str) {
+        self.writing.remove(kind);
+        if let Some(doc) = self.box_of_mut(kind) {
+            doc.revising_from = None;
+        }
+    }
+
     /// The writing failed: no revision is under way any more, and the threads stay.
+    #[allow(dead_code)]
     pub fn not_written(&mut self) {
-        self.writing = None;
+        self.writing.clear();
         for doc in &mut self.boxes {
             doc.revising_from = None;
         }
@@ -303,8 +332,24 @@ impl Docs {
         self.confirming != Some(kind) && self.box_of(kind).is_some_and(|doc| !doc.edited().is_empty())
     }
 
+    /// What writing `kind` answered: updates boxes and clears only `kind` from active writing.
+    pub fn written_kind(&mut self, kind: &str, answer: &WriteAnswer) {
+        self.apply_written_boxes(answer);
+        if self.confirming == Some(kind) {
+            self.confirming = None;
+        }
+        self.writing.remove(kind);
+    }
+
     /// What writing answered: the boxes as they are now, and the résumé's comparison.
+    #[allow(dead_code)]
     pub fn written(&mut self, answer: &WriteAnswer) {
+        self.apply_written_boxes(answer);
+        self.confirming = None;
+        self.writing.clear();
+    }
+
+    fn apply_written_boxes(&mut self, answer: &WriteAnswer) {
         let mut before = std::mem::take(&mut self.boxes);
         self.boxes = answer
             .boxes
@@ -344,8 +389,6 @@ impl Docs {
         if let Some(comparison) = &answer.comparison {
             self.comparison = Some(comparison.clone());
         }
-        self.confirming = None;
-        self.writing = None;
     }
 
     pub fn update(&mut self, msg: DocMsg) {
@@ -442,13 +485,15 @@ pub async fn save_pdf(
     document_id: Option<i64>,
 ) -> Result<Option<PathBuf>, ServiceError> {
     let made = match_service::pdf(&context, id, kind, &edited, document_id).await?;
-    let Some(file) = rfd::AsyncFileDialog::new()
+    let default_dir = crate::preferences::pdf_save_dir(context.db()).await;
+    let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Save the PDF")
         .set_file_name(&made.name)
-        .add_filter("PDF", &["pdf"])
-        .save_file()
-        .await
-    else {
+        .add_filter("PDF", &["pdf"]);
+    if default_dir.is_dir() || std::fs::create_dir_all(&default_dir).is_ok() {
+        dialog = dialog.set_directory(&default_dir);
+    }
+    let Some(file) = dialog.save_file().await else {
         return Ok(None);
     };
     file.write(&made.bytes).await.map_err(|e| {
@@ -480,7 +525,7 @@ pub fn view<'a>(docs: &'a Docs, busy: bool, working: &'a Working) -> Element<'a,
             None,
         ));
     for doc in &docs.boxes {
-        let working = (docs.working_on() == Some(doc.doc.kind)).then_some(working);
+        let working = docs.box_working(doc.doc.kind).then_some(working);
         panel = panel.push(widgets::divider()).push(box_view(docs, doc, busy, working));
     }
     container(panel).padding(CARD_PADDING).width(Fill).into()
@@ -517,10 +562,12 @@ fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a
         );
     }
     let written = !d.text.is_empty();
+    let this_writing = docs.is_writing(kind);
+    let write_label = if this_writing { "Writing…" } else { d.write };
     let mut actions = row![
-        button(text(d.write).size(style::BODY_SIZE))
+        button(text(write_label).size(style::BODY_SIZE))
             .style(style::primary_button)
-            .on_press_maybe((!busy && !d.off).then_some(DocMsg::Write(kind)))
+            .on_press_maybe((!this_writing && !d.off).then_some(DocMsg::Write(kind)))
     ]
     .spacing(8)
     .align_y(Center);
@@ -538,11 +585,17 @@ fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a
             );
     }
     body = body.push(actions);
+    if let Some(step) = docs.writing_step(kind) {
+        body = body.push(widgets::message_bar(
+            Health::Neutral,
+            format!("Running in background: {step} You can keep browsing; you'll be notified when done."),
+        ));
+    }
     if let Some(working) = working {
         body = body.push(task_manager::working_view(working, DocMsg::Stop));
     }
     if docs.confirming == Some(kind) {
-        body = body.push(confirm_bar(kind, busy));
+        body = body.push(confirm_bar(kind, this_writing));
     }
     if let Some(keywords) = &d.keywords {
         body = body.push(text(keywords.summary.as_str()).size(style::CAPTION_SIZE));
@@ -593,7 +646,7 @@ fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a
                 "Your edits aren't in the PDF: it's laid out from the résumé as written. Copy has them. Add them to the notes and write it again to have them in the PDF.",
             ));
         }
-        body = body.push(review_view(doc, busy));
+        body = body.push(review_view(doc, this_writing));
     }
     if !d.earlier.is_empty() {
         body = body.push(

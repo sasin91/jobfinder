@@ -1,28 +1,31 @@
-//! Omarchy-native terminal UI primitives with Charmbracelet `gum` integration and a clean
-//! portable fallback when `gum` is not installed.
+//! Omarchy-native terminal UI primitives with native Vim-first interactive widgets,
+//! Charmbracelet `gum` text-input integration, and portable non-TTY fallbacks.
 //!
-//! When running on Omarchy, `gum` inherits the active theme via `GUM_*` environment variables and
-//! this module also reads `~/.local/state/omarchy/current/theme/colors.toml` so crossterm headers,
-//! tables, spinners, and the TUI dashboard match the exact active theme palette.
+//! Reads `~/.local/state/omarchy/current/theme/colors.toml` (and `GUM_*` environment variables)
+//! so headers, tables, spinners, menus, file browsers, pagers, and the dashboard match the active
+//! Omarchy theme palette.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use crossterm::{
-    cursor::MoveTo,
-    execute,
-    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
-    terminal::{self, Clear, ClearType},
+    cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute, queue,
+    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use jobfinder::dashboard::Health;
 use jobfinder::desktop::style as gui_style;
 use jobfinder::setup::setup_steps::Step;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::vim::{self, ListView, MotionOutcome, MotionState};
 
 /// Compact half-block wordmark split into `JOB` and `FINDER` halves so it renders in
 /// JobFinder's GUI palette (fjord blue + Nordic pine + warm spark `✦`).
@@ -341,6 +344,28 @@ pub(super) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     Err("No clipboard utility found (tried wl-copy, xclip, xsel). View the text to copy it manually.".into())
 }
 
+/// Render a compact status indicator for any background LLM generation jobs currently running.
+pub(super) fn show_bg_jobs(context: &jobfinder::context::Context, exclude_match: Option<i64>) {
+    let jobs: Vec<_> = context
+        .llm_jobs
+        .active()
+        .into_iter()
+        .filter(|job| exclude_match.is_none() || job.key.match_id() != exclude_match)
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let summary: Vec<String> = jobs
+        .iter()
+        .map(|job| format!("{} ({})", job.label, job.step))
+        .collect();
+    notice(
+        Tone::Accent,
+        &format!("⟳ Running in background: {}", summary.join(" · ")),
+    );
+    println!();
+}
+
 /// Render the top-of-screen JobFinder header (used for first-run database picker, integrations, etc.).
 pub(super) fn draw_banner(subtitle: Option<&str>) {
     let theme = Theme::load();
@@ -443,8 +468,8 @@ pub(super) fn draw_setup_header(current: Step) {
         );
     }
 
-    let hint = if has_gum() {
-        "↑/↓ move · Enter select · Esc back · Ctrl+C pause"
+    let hint = if is_interactive_tty() {
+        "j/k ↑/↓ move · l/Enter select · h/q/Esc back · / search · Ctrl+C pause"
     } else {
         "Enter :back to go back or :later to pause setup"
     };
@@ -669,41 +694,17 @@ where
     output
 }
 
-/// Present a single-select menu using `gum choose` (or numbered fallback).
+/// Present a single-select menu with full Vim navigation (or numbered fallback when non-interactive).
 pub(super) fn choose<T: Clone>(header: &str, items: &[Choice<T>], default_idx: Option<usize>) -> UiResult<T> {
     if items.is_empty() {
         return Err(Abort::Error("No options available.".into()));
     }
-    if has_gum() {
-        let layout = Layout::measure();
-        let height = items.len().clamp(3, 14);
-        let mut cmd = gum_command("choose");
-        cmd.arg("--no-show-help")
-            .arg(format!("--height={height}"))
-            .arg("--label-delimiter=\t")
-            .arg("--cursor=▸ ")
-            .arg(format!("--padding={}", layout.gum_padding()))
-            .arg(format!("--header={}", sanitize_inline(header)));
-        if let Some(idx) = default_idx.filter(|&i| i < items.len()) {
-            cmd.arg(format!("--selected={}", escape_selected_label(&items[idx].label)));
-        }
-
-        let mut input = String::new();
-        for (idx, item) in items.iter().enumerate() {
-            input.push_str(&item.label.replace('\t', " "));
-            input.push('\t');
-            input.push_str(&idx.to_string());
-            input.push('\n');
-        }
-        let picked = run_gum_with_stdin(cmd, &input)?;
-        let idx = picked
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| Abort::Back)?;
+    if is_interactive_tty() {
+        let idx = interactive_choose(header, items, default_idx)?;
         return items.get(idx).map(|c| c.value.clone()).ok_or(Abort::Back);
     }
 
-    // Portable fallback when `gum` is unavailable.
+    // Portable fallback when stdin/stdout is not a TTY.
     let layout = Layout::measure();
     let pad = layout.pad();
     println!("{pad}{}", sanitize_inline(header));
@@ -734,55 +735,17 @@ pub(super) fn choose<T: Clone>(header: &str, items: &[Choice<T>], default_idx: O
     }
 }
 
-/// Present a multi-select checkbox list using `gum choose --no-limit` (or y/n fallback).
+/// Present a multi-select checkbox list with full Vim navigation (or y/n fallback when non-interactive).
 pub(super) fn choose_many<T: Clone>(header: &str, items: &[Choice<T>], selected: &[usize]) -> UiResult<Vec<T>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    if has_gum() {
-        let layout = Layout::measure();
-        let height = items.len().clamp(3, 14);
-        let full_header = format!("{} (Space toggle · Enter confirm)", sanitize_inline(header));
-        let mut cmd = gum_command("choose");
-        cmd.arg("--no-limit")
-            .arg("--no-show-help")
-            .arg(format!("--height={height}"))
-            .arg("--label-delimiter=\t")
-            .arg("--cursor=▸ ")
-            .arg("--selected-prefix=✓ ")
-            .arg("--unselected-prefix=○ ")
-            .arg("--cursor-prefix=● ")
-            .arg(format!("--padding={}", layout.gum_padding()))
-            .arg(format!("--header={full_header}"));
-        if !selected.is_empty() {
-            let joined = selected
-                .iter()
-                .filter_map(|&idx| items.get(idx))
-                .map(|c| escape_selected_label(&c.label))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !joined.is_empty() {
-                cmd.arg(format!("--selected={joined}"));
-            }
-        }
-
-        let mut input = String::new();
-        for (idx, item) in items.iter().enumerate() {
-            input.push_str(&item.label.replace('\t', " "));
-            input.push('\t');
-            input.push_str(&idx.to_string());
-            input.push('\n');
-        }
-        let output = run_gum_with_stdin(cmd, &input)?;
-        let mut chosen = Vec::new();
-        for line in output.lines() {
-            if let Ok(idx) = line.trim().parse::<usize>()
-                && let Some(item) = items.get(idx)
-            {
-                chosen.push(item.value.clone());
-            }
-        }
-        return Ok(chosen);
+    if is_interactive_tty() {
+        let indices = interactive_choose_many(header, items, selected)?;
+        return Ok(indices
+            .into_iter()
+            .filter_map(|idx| items.get(idx).map(|item| item.value.clone()))
+            .collect());
     }
 
     // Portable fallback: sequential yes/no prompts.
@@ -851,30 +814,10 @@ pub(super) fn password(label: &str, placeholder: &str) -> UiResult<String> {
     rpassword::prompt_password(format!("{}{label} > ", layout.pad())).map_err(Abort::from)
 }
 
-/// Present a yes/no confirmation via `gum confirm` (or `[Y/n]` fallback).
+/// Present a yes/no confirmation with Vim bindings (`h`/`l`, `y`/`n`, `Enter`, `q`/`Esc`).
 pub(super) fn confirm(prompt: &str, default: bool, affirmative: &str, negative: &str) -> UiResult<bool> {
-    if has_gum() {
-        let layout = Layout::measure();
-        let mut cmd = gum_command("confirm");
-        cmd.arg("--no-show-help")
-            .arg(if default { "--default=true" } else { "--default=false" })
-            .arg(format!("--affirmative={}", sanitize_inline(affirmative)))
-            .arg(format!("--negative={}", sanitize_inline(negative)))
-            .arg(format!("--padding={}", layout.gum_padding()))
-            .arg("--")
-            .arg(sanitize_inline(prompt))
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        let status = cmd.status()?;
-        return match status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            Some(130) => Err(Abort::Later),
-            other => Err(Abort::Error(format!(
-                "Confirmation prompt exited unexpectedly ({other:?})."
-            ))),
-        };
+    if is_interactive_tty() {
+        return interactive_confirm(prompt, default, affirmative, negative);
     }
 
     let choices = if default { "Y/n" } else { "y/N" };
@@ -1004,7 +947,7 @@ pub(super) fn render_qr(content: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Present an interactive file or directory browser via `gum file` (or path input fallback).
+/// Present an interactive Vim-driven file or directory browser (or path input when non-interactive).
 pub(super) fn pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiResult<PathBuf> {
     let base = if start_dir.is_dir() {
         start_dir.to_path_buf()
@@ -1012,29 +955,8 @@ pub(super) fn pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiRe
         dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
     };
 
-    if has_gum() {
-        let layout = Layout::measure();
-        let full_header = if dirs_only {
-            format!("{} (←/→ browse · Enter select folder · Esc back)", sanitize_inline(header))
-        } else {
-            format!("{} (←/→ browse · Enter open/select · Esc back)", sanitize_inline(header))
-        };
-        let mut cmd = gum_command("file");
-        cmd.arg("--height=12")
-            .arg(format!("--padding={}", layout.gum_padding()))
-            .arg(format!("--header={full_header}"));
-        if dirs_only {
-            cmd.arg("--directory");
-        } else {
-            cmd.arg("--file");
-        }
-        cmd.arg(&base);
-        let picked = run_gum_interactive(cmd)?;
-        let trimmed = picked.trim();
-        if trimmed.is_empty() {
-            return Err(Abort::Back);
-        }
-        return Ok(PathBuf::from(trimmed));
+    if is_interactive_tty() {
+        return interactive_pick_file(header, &base, dirs_only);
     }
 
     let typed = input(header, &base.display().to_string(), "", false)?;
@@ -1044,27 +966,11 @@ pub(super) fn pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiRe
     Ok(PathBuf::from(typed))
 }
 
-/// Show longer text in `gum pager` when available and lengthy, otherwise in a styled card.
+/// Show text in a full-screen Vim/less pager when interactive, otherwise in a styled card.
 pub(super) fn pager(title: &str, content: &str) -> UiResult<()> {
     let cleaned = clean_multiline(content);
-    let line_count = cleaned.lines().count();
-    if has_gum() && line_count > 12 {
-        let mut cmd = gum_command("pager");
-        cmd.arg("--soft-wrap")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let body = format!("{}\n{}\n\n{cleaned}\n", sanitize_inline(title), "─".repeat(48));
-            let _ = stdin.write_all(body.as_bytes());
-        }
-        let status = child.wait()?;
-        return match status.code() {
-            Some(0 | 1) => Ok(()),
-            Some(130) => Err(Abort::Later),
-            _ => Ok(()),
-        };
+    if is_interactive_tty() {
+        return interactive_pager(title, &cleaned, content);
     }
 
     let lines: Vec<String> = cleaned.lines().map(ToOwned::to_owned).collect();
@@ -1073,21 +979,52 @@ pub(super) fn pager(title: &str, content: &str) -> UiResult<()> {
     Ok(())
 }
 
-/// Pause until the user presses Enter (after showing feedback or output).
+/// Pause until the user dismisses with Enter, Space, `q`, `Esc`, `h`, or `l`.
 pub(super) fn pause(message: &str) -> UiResult<()> {
     let layout = Layout::measure();
     let theme = Theme::load();
     let mut out = io::stdout();
+    let label = if is_interactive_tty() {
+        let base = sanitize_inline(message);
+        if base.contains("Esc") || base.contains('q') {
+            base
+        } else {
+            format!("{base} (Enter / Space / q / Esc)")
+        }
+    } else {
+        sanitize_inline(message)
+    };
     let _ = execute!(
         out,
         Print("\n"),
         Print(layout.pad()),
         SetForegroundColor(theme.muted),
-        Print(sanitize_inline(message)),
+        Print(fit_width(&label, layout.width)),
         ResetColor,
         Print(" ")
     );
     let _ = out.flush();
+
+    if is_interactive_tty() {
+        let _raw = RawGuard::enter()?;
+        loop {
+            let Some(key) = read_key_press()? else {
+                continue;
+            };
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Err(Abort::Later);
+            }
+            match key.code {
+                KeyCode::Enter
+                | KeyCode::Esc
+                | KeyCode::Char(' ' | 'q' | 'h' | 'l')
+                | KeyCode::Left
+                | KeyCode::Right => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+
     let _ = fallback_line()?;
     Ok(())
 }
@@ -1148,19 +1085,6 @@ fn gum_command(subcommand: &str) -> Command {
     cmd
 }
 
-fn run_gum_with_stdin(mut cmd: Command, stdin_data: &str) -> UiResult<String> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_data.as_bytes());
-    }
-    let output = child.wait_with_output()?;
-    decode_gum_output(output)
-}
-
 fn run_gum_interactive(mut cmd: Command) -> UiResult<String> {
     let output = cmd
         .stdin(Stdio::inherit())
@@ -1210,9 +1134,1483 @@ fn fallback_line() -> UiResult<String> {
     }
 }
 
-/// Escape commas for `gum choose --selected`, which splits multiple selected entries on `,`.
-fn escape_selected_label(label: &str) -> String {
-    label.replace(',', "\\,")
+fn is_interactive_tty() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+struct RawGuard;
+
+impl RawGuard {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut out = io::stdout();
+        execute!(out, Hide)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(out, Show);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+struct AltScreenGuard;
+
+impl AltScreenGuard {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut out = io::stdout();
+        execute!(out, EnterAlternateScreen, Hide)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(out, Show, LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Manages flicker-free inline redrawing below previously printed banners/tables without
+/// entering the alternate screen or breaking when output scrolls near the terminal bottom.
+struct InlineBlock {
+    lines_below_top: u16,
+    drawn: bool,
+}
+
+impl InlineBlock {
+    fn new() -> Self {
+        Self {
+            lines_below_top: 0,
+            drawn: false,
+        }
+    }
+
+    fn begin(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.drawn {
+            if self.lines_below_top > 0 {
+                queue!(out, MoveUp(self.lines_below_top))?;
+            }
+            queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut impl Write, line_count: usize) -> io::Result<()> {
+        out.flush()?;
+        self.lines_below_top = line_count.saturating_sub(1) as u16;
+        self.drawn = line_count > 0;
+        Ok(())
+    }
+
+    fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.drawn {
+            if self.lines_below_top > 0 {
+                queue!(out, MoveUp(self.lines_below_top))?;
+            }
+            queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            out.flush()?;
+            self.drawn = false;
+            self.lines_below_top = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Reads the next key press/repeat, or returns `Ok(None)` when the terminal was resized.
+fn read_key_press() -> io::Result<Option<KeyEvent>> {
+    loop {
+        match event::read()? {
+            Event::Key(ev) if matches!(ev.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                return Ok(Some(ev));
+            }
+            Event::Resize(_, _) => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct SearchBar {
+    editing: bool,
+    query: String,
+    saved_query: String,
+    saved_pos: usize,
+}
+
+enum SearchKey {
+    Updated,
+    Confirmed,
+    Cancelled(usize),
+    AbortLater,
+}
+
+impl SearchBar {
+    fn open(&mut self, current_pos: usize) {
+        self.saved_query = self.query.clone();
+        self.saved_pos = current_pos;
+        self.query.clear();
+        self.editing = true;
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> SearchKey {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return SearchKey::AbortLater;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.editing = false;
+                self.query = std::mem::take(&mut self.saved_query);
+                SearchKey::Cancelled(self.saved_pos)
+            }
+            KeyCode::Enter => {
+                self.editing = false;
+                SearchKey::Confirmed
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                SearchKey::Updated
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.query.clear();
+                SearchKey::Updated
+            }
+            KeyCode::Char('w') if ctrl => {
+                let trimmed = self.query.trim_end().len();
+                self.query.truncate(trimmed);
+                while self.query.chars().last().is_some_and(|ch| !ch.is_whitespace()) {
+                    self.query.pop();
+                }
+                SearchKey::Updated
+            }
+            KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.query.push(ch);
+                SearchKey::Updated
+            }
+            _ => SearchKey::Updated,
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        let needle = self.query.trim();
+        !needle.is_empty() && text.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+fn inline_content_width(layout: &Layout) -> usize {
+    let available = usize::from(layout.cols).saturating_sub(layout.indent + 1);
+    layout.width.min(available).max(16)
+}
+
+fn inline_list_height(layout: &Layout, total_items: usize) -> usize {
+    let max_rows = usize::from(layout.rows).saturating_sub(5).clamp(3, 14);
+    total_items.clamp(1, max_rows)
+}
+
+fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<usize>) -> UiResult<usize> {
+    let _raw = RawGuard::enter()?;
+    let mut out = io::stdout();
+    let mut block = InlineBlock::new();
+    let mut selected = default_idx.filter(|&i| i < items.len()).unwrap_or(0);
+    let mut offset = 0usize;
+    let mut motion = MotionState::default();
+    let mut search = SearchBar::default();
+    let mut status_msg = String::new();
+    let clean_header = sanitize_inline(header);
+
+    loop {
+        let theme = Theme::load();
+        let layout = Layout::measure();
+        let pad = layout.pad();
+        let width = inline_content_width(&layout);
+        let visible = inline_list_height(&layout, items.len());
+        vim::sync_viewport(&mut selected, &mut offset, items.len(), visible);
+
+        block.begin(&mut out)?;
+        let mut lines_drawn = 0usize;
+
+        // Header line
+        let mut header_text = clean_header.clone();
+        if items.len() > visible {
+            header_text.push_str(&format!(" ({}/{})", selected + 1, items.len()));
+        }
+        if !search.editing && !search.query.trim().is_empty() {
+            header_text.push_str(&format!("  /{}", search.query.trim()));
+        }
+        queue!(
+            out,
+            Print(&pad),
+            SetForegroundColor(theme.accent),
+            SetAttribute(Attribute::Bold),
+            Print(fit_width(&header_text, width)),
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+        lines_drawn += 1;
+
+        // List rows
+        let label_budget = width.saturating_sub(2).max(1);
+        for (idx, item) in items.iter().enumerate().skip(offset).take(visible) {
+            let is_selected = idx == selected;
+            let is_match = search.matches(&item.label);
+            let fitted = fit_width(&item.label, label_budget);
+            let trail = " ".repeat(label_budget.saturating_sub(fitted.width()));
+            queue!(out, Print("\r\n"), Print(&pad))?;
+            if is_selected {
+                queue!(
+                    out,
+                    SetBackgroundColor(theme.selection_bg),
+                    SetForegroundColor(theme.accent),
+                    Print("▸ "),
+                    SetForegroundColor(if is_match { theme.yellow } else { theme.bright }),
+                    SetAttribute(Attribute::Bold),
+                    Print(&fitted),
+                    Print(&trail),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            } else {
+                queue!(
+                    out,
+                    Print("  "),
+                    SetForegroundColor(if is_match { theme.yellow } else { theme.fg }),
+                    Print(&fitted),
+                    ResetColor
+                )?;
+            }
+            lines_drawn += 1;
+        }
+
+        // Footer line (search bar, status, or Vim hint)
+        queue!(out, Print("\r\n"), Print(&pad))?;
+        if search.editing {
+            let bar = format!("/{}▏  (Enter confirm · Esc cancel)", search.query);
+            queue!(
+                out,
+                SetForegroundColor(theme.accent),
+                Print(fit_width(&bar, width)),
+                ResetColor
+            )?;
+        } else if !status_msg.is_empty() {
+            queue!(
+                out,
+                SetForegroundColor(theme.yellow),
+                Print(fit_width(&status_msg, width)),
+                ResetColor
+            )?;
+        } else {
+            let cmd = motion.showcmd();
+            let hint = if cmd.is_empty() {
+                "j/k move · l/Enter select · h/q/Esc back · gg/G · / search".to_string()
+            } else {
+                format!("[{cmd}]  j/k move · gg/G · Esc cancel")
+            };
+            queue!(
+                out,
+                SetForegroundColor(theme.muted),
+                Print(fit_width(&hint, width)),
+                ResetColor
+            )?;
+        }
+        lines_drawn += 1;
+        block.finish(&mut out, lines_drawn)?;
+
+        let Some(key) = read_key_press()? else {
+            continue;
+        };
+        status_msg.clear();
+
+        if search.editing {
+            match search.handle_key(key) {
+                SearchKey::AbortLater => {
+                    block.clear(&mut out)?;
+                    return Err(Abort::Later);
+                }
+                SearchKey::Cancelled(pos) => {
+                    selected = pos.min(items.len().saturating_sub(1));
+                }
+                SearchKey::Confirmed => {
+                    if !search.query.trim().is_empty()
+                        && vim::find_match_index(
+                            |i| items[i].label.as_str(),
+                            items.len(),
+                            selected,
+                            &search.query,
+                            true,
+                            true,
+                        )
+                        .is_none()
+                    {
+                        status_msg = format!("Pattern not found: {}", search.query.trim());
+                    }
+                }
+                SearchKey::Updated => {
+                    if let Some(found) = vim::find_match_index(
+                        |i| items[i].label.as_str(),
+                        items.len(),
+                        search.saved_pos,
+                        &search.query,
+                        true,
+                        true,
+                    ) {
+                        selected = found;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            block.clear(&mut out)?;
+            return Err(Abort::Later);
+        }
+        if key.code == KeyCode::Esc && motion.is_pending() {
+            motion.clear();
+            continue;
+        }
+
+        match vim::apply_list_motion(
+            key.code,
+            key.modifiers,
+            ListView {
+                len: items.len(),
+                offset,
+                visible,
+                selected,
+            },
+            &mut motion,
+            true,
+        ) {
+            MotionOutcome::Moved(next) => {
+                selected = next;
+                continue;
+            }
+            MotionOutcome::Pending => continue,
+            MotionOutcome::Unhandled => {}
+        }
+
+        match key.code {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                block.clear(&mut out)?;
+                return Ok(selected);
+            }
+            KeyCode::Esc => {
+                if !search.query.is_empty() {
+                    search.query.clear();
+                } else {
+                    block.clear(&mut out)?;
+                    return Err(Abort::Back);
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'q') => {
+                block.clear(&mut out)?;
+                return Err(Abort::Back);
+            }
+            KeyCode::Char('/') => {
+                search.open(selected);
+            }
+            KeyCode::Char('n') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| items[i].label.as_str(),
+                    items.len(),
+                    selected,
+                    &search.query,
+                    true,
+                    false,
+                ) {
+                    selected = found;
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            KeyCode::Char('N') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| items[i].label.as_str(),
+                    items.len(),
+                    selected,
+                    &search.query,
+                    false,
+                    false,
+                ) {
+                    selected = found;
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn interactive_choose_many<T>(header: &str, items: &[Choice<T>], initial_selected: &[usize]) -> UiResult<Vec<usize>> {
+    let _raw = RawGuard::enter()?;
+    let mut out = io::stdout();
+    let mut block = InlineBlock::new();
+    let mut checked = vec![false; items.len()];
+    for &idx in initial_selected {
+        if let Some(slot) = checked.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    let mut selected = 0usize;
+    let mut offset = 0usize;
+    let mut motion = MotionState::default();
+    let mut search = SearchBar::default();
+    let mut status_msg = String::new();
+    let clean_header = sanitize_inline(header);
+
+    loop {
+        let theme = Theme::load();
+        let layout = Layout::measure();
+        let pad = layout.pad();
+        let width = inline_content_width(&layout);
+        let visible = inline_list_height(&layout, items.len());
+        vim::sync_viewport(&mut selected, &mut offset, items.len(), visible);
+
+        block.begin(&mut out)?;
+        let mut lines_drawn = 0usize;
+
+        let checked_count = checked.iter().filter(|&&on| on).count();
+        let mut header_text = format!("{clean_header} ({checked_count} selected)");
+        if items.len() > visible {
+            header_text.push_str(&format!(" · {}/{}", selected + 1, items.len()));
+        }
+        if !search.editing && !search.query.trim().is_empty() {
+            header_text.push_str(&format!("  /{}", search.query.trim()));
+        }
+        queue!(
+            out,
+            Print(&pad),
+            SetForegroundColor(theme.accent),
+            SetAttribute(Attribute::Bold),
+            Print(fit_width(&header_text, width)),
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+        lines_drawn += 1;
+
+        let label_budget = width.saturating_sub(4).max(1);
+        for (idx, item) in items.iter().enumerate().skip(offset).take(visible) {
+            let is_selected = idx == selected;
+            let is_checked = checked[idx];
+            let is_match = search.matches(&item.label);
+            let fitted = fit_width(&item.label, label_budget);
+            let trail = " ".repeat(label_budget.saturating_sub(fitted.width()));
+            let check_glyph = if is_checked { "✓ " } else { "○ " };
+            let check_color = if is_checked { theme.green } else { theme.muted };
+            queue!(out, Print("\r\n"), Print(&pad))?;
+            if is_selected {
+                queue!(
+                    out,
+                    SetBackgroundColor(theme.selection_bg),
+                    SetForegroundColor(theme.accent),
+                    Print("▸ "),
+                    SetForegroundColor(check_color),
+                    Print(check_glyph),
+                    SetForegroundColor(if is_match { theme.yellow } else { theme.bright }),
+                    SetAttribute(Attribute::Bold),
+                    Print(&fitted),
+                    Print(&trail),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            } else {
+                queue!(
+                    out,
+                    Print("  "),
+                    SetForegroundColor(check_color),
+                    Print(check_glyph),
+                    SetForegroundColor(if is_match {
+                        theme.yellow
+                    } else if is_checked {
+                        theme.bright
+                    } else {
+                        theme.fg
+                    }),
+                    Print(&fitted),
+                    ResetColor
+                )?;
+            }
+            lines_drawn += 1;
+        }
+
+        queue!(out, Print("\r\n"), Print(&pad))?;
+        if search.editing {
+            let bar = format!("/{}▏  (Enter confirm · Esc cancel)", search.query);
+            queue!(
+                out,
+                SetForegroundColor(theme.accent),
+                Print(fit_width(&bar, width)),
+                ResetColor
+            )?;
+        } else if !status_msg.is_empty() {
+            queue!(
+                out,
+                SetForegroundColor(theme.yellow),
+                Print(fit_width(&status_msg, width)),
+                ResetColor
+            )?;
+        } else {
+            let cmd = motion.showcmd();
+            let hint = if cmd.is_empty() {
+                "j/k move · Space/x/l toggle · a all · Enter confirm · h/q/Esc back".to_string()
+            } else {
+                format!("[{cmd}]  j/k move · gg/G · Esc cancel")
+            };
+            queue!(
+                out,
+                SetForegroundColor(theme.muted),
+                Print(fit_width(&hint, width)),
+                ResetColor
+            )?;
+        }
+        lines_drawn += 1;
+        block.finish(&mut out, lines_drawn)?;
+
+        let Some(key) = read_key_press()? else {
+            continue;
+        };
+        status_msg.clear();
+
+        if search.editing {
+            match search.handle_key(key) {
+                SearchKey::AbortLater => {
+                    block.clear(&mut out)?;
+                    return Err(Abort::Later);
+                }
+                SearchKey::Cancelled(pos) => {
+                    selected = pos.min(items.len().saturating_sub(1));
+                }
+                SearchKey::Confirmed => {
+                    if !search.query.trim().is_empty()
+                        && vim::find_match_index(
+                            |i| items[i].label.as_str(),
+                            items.len(),
+                            selected,
+                            &search.query,
+                            true,
+                            true,
+                        )
+                        .is_none()
+                    {
+                        status_msg = format!("Pattern not found: {}", search.query.trim());
+                    }
+                }
+                SearchKey::Updated => {
+                    if let Some(found) = vim::find_match_index(
+                        |i| items[i].label.as_str(),
+                        items.len(),
+                        search.saved_pos,
+                        &search.query,
+                        true,
+                        true,
+                    ) {
+                        selected = found;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            block.clear(&mut out)?;
+            return Err(Abort::Later);
+        }
+        if key.code == KeyCode::Esc && motion.is_pending() {
+            motion.clear();
+            continue;
+        }
+
+        match vim::apply_list_motion(
+            key.code,
+            key.modifiers,
+            ListView {
+                len: items.len(),
+                offset,
+                visible,
+                selected,
+            },
+            &mut motion,
+            true,
+        ) {
+            MotionOutcome::Moved(next) => {
+                selected = next;
+                continue;
+            }
+            MotionOutcome::Pending => continue,
+            MotionOutcome::Unhandled => {}
+        }
+
+        match key.code {
+            KeyCode::Char(' ' | 'x' | 'l') | KeyCode::Tab | KeyCode::Right => {
+                if let Some(slot) = checked.get_mut(selected) {
+                    *slot = !*slot;
+                }
+            }
+            KeyCode::Char('a') => {
+                let target = checked.iter().any(|&on| !on);
+                checked.fill(target);
+            }
+            KeyCode::Enter => {
+                block.clear(&mut out)?;
+                return Ok(checked
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, on)| on.then_some(idx))
+                    .collect());
+            }
+            KeyCode::Esc => {
+                if !search.query.is_empty() {
+                    search.query.clear();
+                } else {
+                    block.clear(&mut out)?;
+                    return Err(Abort::Back);
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'q') => {
+                block.clear(&mut out)?;
+                return Err(Abort::Back);
+            }
+            KeyCode::Char('/') => {
+                search.open(selected);
+            }
+            KeyCode::Char('n') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| items[i].label.as_str(),
+                    items.len(),
+                    selected,
+                    &search.query,
+                    true,
+                    false,
+                ) {
+                    selected = found;
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            KeyCode::Char('N') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| items[i].label.as_str(),
+                    items.len(),
+                    selected,
+                    &search.query,
+                    false,
+                    false,
+                ) {
+                    selected = found;
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn interactive_confirm(prompt: &str, default: bool, affirmative: &str, negative: &str) -> UiResult<bool> {
+    let _raw = RawGuard::enter()?;
+    let mut out = io::stdout();
+    let mut block = InlineBlock::new();
+    let mut focused = default;
+    let clean_prompt = sanitize_inline(prompt);
+    let yes_label = sanitize_inline(affirmative);
+    let no_label = sanitize_inline(negative);
+
+    loop {
+        let theme = Theme::load();
+        let layout = Layout::measure();
+        let pad = layout.pad();
+        let width = inline_content_width(&layout);
+
+        block.begin(&mut out)?;
+        queue!(
+            out,
+            Print(&pad),
+            SetForegroundColor(theme.accent),
+            SetAttribute(Attribute::Bold),
+            Print(fit_width(&clean_prompt, width)),
+            SetAttribute(Attribute::Reset),
+            ResetColor,
+            Print("\r\n"),
+            Print(&pad)
+        )?;
+
+        let btn_budget = width.saturating_sub(10) / 2;
+        let yes_text = fit_width(&yes_label, btn_budget.max(4));
+        let no_text = fit_width(&no_label, btn_budget.max(4));
+
+        if focused {
+            queue!(
+                out,
+                SetBackgroundColor(theme.selection_bg),
+                SetForegroundColor(theme.accent),
+                Print(" ▸ "),
+                SetForegroundColor(theme.bright),
+                SetAttribute(Attribute::Bold),
+                Print(&yes_text),
+                Print(" "),
+                SetAttribute(Attribute::Reset),
+                ResetColor,
+                Print("   "),
+                SetForegroundColor(theme.muted),
+                Print(format!("   {no_text} ")),
+                ResetColor
+            )?;
+        } else {
+            queue!(
+                out,
+                SetForegroundColor(theme.muted),
+                Print(format!("   {yes_text} ")),
+                ResetColor,
+                Print("   "),
+                SetBackgroundColor(theme.selection_bg),
+                SetForegroundColor(theme.accent),
+                Print(" ▸ "),
+                SetForegroundColor(theme.bright),
+                SetAttribute(Attribute::Bold),
+                Print(&no_text),
+                Print(" "),
+                SetAttribute(Attribute::Reset),
+                ResetColor
+            )?;
+        }
+
+        queue!(
+            out,
+            Print("\r\n"),
+            Print(&pad),
+            SetForegroundColor(theme.muted),
+            Print(fit_width("h/l switch · y/n choose · Enter confirm · q/Esc cancel", width)),
+            ResetColor
+        )?;
+        block.finish(&mut out, 3)?;
+
+        let Some(key) = read_key_press()? else {
+            continue;
+        };
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            block.clear(&mut out)?;
+            return Err(Abort::Later);
+        }
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => focused = true,
+            KeyCode::Right | KeyCode::Char('l') => focused = false,
+            KeyCode::Tab | KeyCode::Char(' ' | 'j' | 'k') | KeyCode::Up | KeyCode::Down => {
+                focused = !focused;
+            }
+            KeyCode::Char('y' | 'Y') => {
+                block.clear(&mut out)?;
+                return Ok(true);
+            }
+            KeyCode::Char('n' | 'N') => {
+                block.clear(&mut out)?;
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                block.clear(&mut out)?;
+                return Ok(focused);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                block.clear(&mut out)?;
+                return Err(Abort::Back);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DirEntryRow {
+    label: String,
+    path: PathBuf,
+    is_dir: bool,
+    is_select_current: bool,
+}
+
+fn read_dir_entries(dir: &Path, dirs_only: bool, show_hidden: bool) -> Vec<DirEntryRow> {
+    let mut dirs_list = Vec::new();
+    let mut files_list = Vec::new();
+
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or_else(|_| path.is_dir());
+            if dirs_only && !is_dir {
+                continue;
+            }
+            let row = DirEntryRow {
+                label: if is_dir { format!("{name}/") } else { name },
+                path,
+                is_dir,
+                is_select_current: false,
+            };
+            if is_dir {
+                dirs_list.push(row);
+            } else {
+                files_list.push(row);
+            }
+        }
+    }
+
+    dirs_list.sort_by_key(|row| row.label.to_lowercase());
+    files_list.sort_by_key(|row| row.label.to_lowercase());
+
+    let mut rows = Vec::new();
+    if dirs_only {
+        rows.push(DirEntryRow {
+            label: ".  (select this folder)".into(),
+            path: dir.to_path_buf(),
+            is_dir: true,
+            is_select_current: true,
+        });
+    }
+    rows.extend(dirs_list);
+    rows.extend(files_list);
+    rows
+}
+
+fn shorten_home(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return if rel.as_os_str().is_empty() {
+            "~".into()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+    path.display().to_string()
+}
+
+fn interactive_pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiResult<PathBuf> {
+    let _raw = RawGuard::enter()?;
+    let mut out = io::stdout();
+    let mut block = InlineBlock::new();
+    let mut current_dir = start_dir.to_path_buf();
+    let mut show_hidden = false;
+    let mut entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
+    let mut selected = 0usize;
+    let mut offset = 0usize;
+    let mut motion = MotionState::default();
+    let mut search = SearchBar::default();
+    let mut status_msg = String::new();
+    let clean_header = sanitize_inline(header);
+
+    loop {
+        let theme = Theme::load();
+        let layout = Layout::measure();
+        let pad = layout.pad();
+        let width = inline_content_width(&layout);
+        let visible = inline_list_height(&layout, entries.len().max(1));
+        vim::sync_viewport(&mut selected, &mut offset, entries.len(), visible);
+
+        block.begin(&mut out)?;
+        let mut lines_drawn = 0usize;
+
+        let hidden_tag = if show_hidden { " [hidden]" } else { "" };
+        let header_line = format!("{clean_header} · {}{hidden_tag}", shorten_home(&current_dir));
+        queue!(
+            out,
+            Print(&pad),
+            SetForegroundColor(theme.accent),
+            SetAttribute(Attribute::Bold),
+            Print(fit_width(&header_line, width)),
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+        lines_drawn += 1;
+
+        let label_budget = width.saturating_sub(2).max(1);
+        if entries.is_empty() {
+            queue!(
+                out,
+                Print("\r\n"),
+                Print(&pad),
+                SetForegroundColor(theme.muted),
+                Print(fit_width("  (empty directory — press h for parent or . for hidden)", width)),
+                ResetColor
+            )?;
+            lines_drawn += 1;
+        } else {
+            for (idx, row) in entries.iter().enumerate().skip(offset).take(visible) {
+                let is_selected = idx == selected;
+                let is_match = search.matches(&row.label);
+                let fitted = fit_width(&row.label, label_budget);
+                let trail = " ".repeat(label_budget.saturating_sub(fitted.width()));
+                let row_color = if is_match {
+                    theme.yellow
+                } else if row.is_select_current {
+                    theme.green
+                } else if row.is_dir {
+                    theme.accent
+                } else {
+                    theme.fg
+                };
+                queue!(out, Print("\r\n"), Print(&pad))?;
+                if is_selected {
+                    queue!(
+                        out,
+                        SetBackgroundColor(theme.selection_bg),
+                        SetForegroundColor(theme.accent),
+                        Print("▸ "),
+                        SetForegroundColor(if is_match || row.is_select_current {
+                            row_color
+                        } else {
+                            theme.bright
+                        }),
+                        SetAttribute(Attribute::Bold),
+                        Print(&fitted),
+                        Print(&trail),
+                        SetAttribute(Attribute::Reset),
+                        ResetColor
+                    )?;
+                } else {
+                    queue!(
+                        out,
+                        Print("  "),
+                        SetForegroundColor(row_color),
+                        Print(&fitted),
+                        ResetColor
+                    )?;
+                }
+                lines_drawn += 1;
+            }
+        }
+
+        queue!(out, Print("\r\n"), Print(&pad))?;
+        if search.editing {
+            let bar = format!("/{}▏  (Enter confirm · Esc cancel)", search.query);
+            queue!(
+                out,
+                SetForegroundColor(theme.accent),
+                Print(fit_width(&bar, width)),
+                ResetColor
+            )?;
+        } else if !status_msg.is_empty() {
+            queue!(
+                out,
+                SetForegroundColor(theme.yellow),
+                Print(fit_width(&status_msg, width)),
+                ResetColor
+            )?;
+        } else {
+            let cmd = motion.showcmd();
+            let hint = if !cmd.is_empty() {
+                format!("[{cmd}]  j/k move · gg/G · Esc cancel")
+            } else if dirs_only {
+                "j/k move · h parent · l open · Enter select · . hidden · ~ home · q/Esc back".into()
+            } else {
+                "j/k move · h parent · l/Enter open/select · . hidden · ~ home · / search · q/Esc back".into()
+            };
+            queue!(
+                out,
+                SetForegroundColor(theme.muted),
+                Print(fit_width(&hint, width)),
+                ResetColor
+            )?;
+        }
+        lines_drawn += 1;
+        block.finish(&mut out, lines_drawn)?;
+
+        let Some(key) = read_key_press()? else {
+            continue;
+        };
+        status_msg.clear();
+
+        if search.editing {
+            match search.handle_key(key) {
+                SearchKey::AbortLater => {
+                    block.clear(&mut out)?;
+                    return Err(Abort::Later);
+                }
+                SearchKey::Cancelled(pos) => {
+                    selected = pos.min(entries.len().saturating_sub(1));
+                }
+                SearchKey::Confirmed => {
+                    if !search.query.trim().is_empty()
+                        && vim::find_match_index(
+                            |i| entries[i].label.as_str(),
+                            entries.len(),
+                            selected,
+                            &search.query,
+                            true,
+                            true,
+                        )
+                        .is_none()
+                    {
+                        status_msg = format!("Pattern not found: {}", search.query.trim());
+                    }
+                }
+                SearchKey::Updated => {
+                    if let Some(found) = vim::find_match_index(
+                        |i| entries[i].label.as_str(),
+                        entries.len(),
+                        search.saved_pos,
+                        &search.query,
+                        true,
+                        true,
+                    ) {
+                        selected = found;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            block.clear(&mut out)?;
+            return Err(Abort::Later);
+        }
+        if key.code == KeyCode::Esc && motion.is_pending() {
+            motion.clear();
+            continue;
+        }
+
+        match vim::apply_list_motion(
+            key.code,
+            key.modifiers,
+            ListView {
+                len: entries.len(),
+                offset,
+                visible,
+                selected,
+            },
+            &mut motion,
+            true,
+        ) {
+            MotionOutcome::Moved(next) => {
+                selected = next;
+                continue;
+            }
+            MotionOutcome::Pending => continue,
+            MotionOutcome::Unhandled => {}
+        }
+
+        match key.code {
+            KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h' | '-') => {
+                if let Some(parent) = current_dir.parent().map(Path::to_path_buf) {
+                    let prev_dir = current_dir;
+                    current_dir = parent;
+                    entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
+                    selected = entries.iter().position(|e| e.path == prev_dir).unwrap_or(0);
+                    offset = 0;
+                    search.query.clear();
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(row) = entries.get(selected).cloned() {
+                    if row.is_select_current {
+                        block.clear(&mut out)?;
+                        return Ok(row.path);
+                    } else if row.is_dir {
+                        current_dir = row.path;
+                        entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
+                        selected = 0;
+                        offset = 0;
+                        search.query.clear();
+                    } else if !dirs_only {
+                        block.clear(&mut out)?;
+                        return Ok(row.path);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(row) = entries.get(selected).cloned() {
+                    if dirs_only || !row.is_dir {
+                        block.clear(&mut out)?;
+                        return Ok(row.path);
+                    }
+                    current_dir = row.path;
+                    entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
+                    selected = 0;
+                    offset = 0;
+                    search.query.clear();
+                } else if dirs_only {
+                    block.clear(&mut out)?;
+                    return Ok(current_dir);
+                }
+            }
+            KeyCode::Char('.') => {
+                let prev_path = entries.get(selected).map(|e| e.path.clone());
+                show_hidden = !show_hidden;
+                entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
+                selected = prev_path
+                    .and_then(|p| entries.iter().position(|e| e.path == p))
+                    .unwrap_or(0);
+                offset = 0;
+            }
+            KeyCode::Char('~') => {
+                if let Some(home) = dirs::home_dir() {
+                    current_dir = home;
+                    entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
+                    selected = 0;
+                    offset = 0;
+                    search.query.clear();
+                }
+            }
+            KeyCode::Char('/') => {
+                search.open(selected);
+            }
+            KeyCode::Char('n') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| entries[i].label.as_str(),
+                    entries.len(),
+                    selected,
+                    &search.query,
+                    true,
+                    false,
+                ) {
+                    selected = found;
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            KeyCode::Char('N') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| entries[i].label.as_str(),
+                    entries.len(),
+                    selected,
+                    &search.query,
+                    false,
+                    false,
+                ) {
+                    selected = found;
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            KeyCode::Esc => {
+                if !search.query.is_empty() {
+                    search.query.clear();
+                } else {
+                    block.clear(&mut out)?;
+                    return Err(Abort::Back);
+                }
+            }
+            KeyCode::Char('q') => {
+                block.clear(&mut out)?;
+                return Err(Abort::Back);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Soft-wrap text for the full-screen pager while preserving leading indentation and blank lines.
+fn wrap_pager_lines(text: &str, max_width: usize) -> Vec<String> {
+    let max_width = max_width.max(16);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        let expanded = raw_line.replace('\t', "    ");
+        if expanded.width() <= max_width {
+            out.push(expanded);
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0usize;
+        for ch in expanded.chars() {
+            let w = ch.width().unwrap_or(0);
+            if current_w + w > max_width && !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+                current_w = 0;
+            }
+            current.push(ch);
+            current_w += w;
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn interactive_pager(title: &str, cleaned: &str, raw_for_copy: &str) -> UiResult<()> {
+    let _alt = AltScreenGuard::enter()?;
+    let mut out = io::stdout();
+    let clean_title = sanitize_inline(title);
+    let mut offset = 0usize;
+    let mut motion = MotionState::default();
+    let mut search = SearchBar::default();
+    let mut status_msg = String::new();
+
+    loop {
+        let theme = Theme::load();
+        let (cols, rows) = terminal::size().unwrap_or((80, 24));
+        let cols_usize = usize::from(cols.max(24));
+        let body_width = cols_usize.saturating_sub(2).max(16);
+        let body_height = usize::from(rows.saturating_sub(4)).max(1);
+        let wrapped = wrap_pager_lines(cleaned, body_width);
+        let max_offset = wrapped.len().saturating_sub(body_height);
+        offset = offset.min(max_offset);
+
+        let end_line = (offset + body_height).min(wrapped.len());
+        let pct = if wrapped.is_empty() {
+            100
+        } else {
+            (end_line * 100) / wrapped.len()
+        };
+        let pos_label = format!("lines {}–{}/{} ({pct}%)", offset + 1, end_line, wrapped.len());
+        let title_budget = cols_usize.saturating_sub(pos_label.width() + 4).max(8);
+        let fitted_title = fit_width(&clean_title, title_budget);
+        let gap = " ".repeat(
+            cols_usize
+                .saturating_sub(2 + fitted_title.width() + pos_label.width())
+                .max(1),
+        );
+
+        queue!(
+            out,
+            MoveTo(0, 0),
+            Clear(ClearType::All),
+            Print(" "),
+            SetForegroundColor(theme.bright),
+            SetAttribute(Attribute::Bold),
+            Print(&fitted_title),
+            SetAttribute(Attribute::Reset),
+            Print(&gap),
+            SetForegroundColor(theme.muted),
+            Print(&pos_label),
+            ResetColor
+        )?;
+
+        if rows > 1 {
+            queue!(
+                out,
+                MoveTo(0, 1),
+                SetForegroundColor(theme.muted),
+                Print("─".repeat(cols_usize.saturating_sub(1))),
+                ResetColor
+            )?;
+        }
+
+        let needle_lower = search.query.trim().to_lowercase();
+        for (i, line) in wrapped.iter().skip(offset).take(body_height).enumerate() {
+            let row_y = (i + 2) as u16;
+            queue!(out, MoveTo(1, row_y))?;
+            if !needle_lower.is_empty() && line.to_lowercase().contains(&needle_lower) {
+                // Highlight the matching line cleanly using Unicode-safe byte spans where possible.
+                let lower = line.to_lowercase();
+                if lower.len() == line.len() {
+                    let mut pos = 0usize;
+                    while let Some(rel) = lower[pos..].find(&needle_lower) {
+                        let start = pos + rel;
+                        let end = start + needle_lower.len();
+                        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+                            break;
+                        }
+                        if start > pos {
+                            queue!(out, SetForegroundColor(theme.fg), Print(&line[pos..start]))?;
+                        }
+                        queue!(
+                            out,
+                            SetBackgroundColor(theme.selection_bg),
+                            SetForegroundColor(theme.yellow),
+                            SetAttribute(Attribute::Bold),
+                            Print(&line[start..end]),
+                            SetAttribute(Attribute::Reset),
+                            ResetColor
+                        )?;
+                        pos = end;
+                    }
+                    if pos < line.len() {
+                        queue!(out, SetForegroundColor(theme.fg), Print(&line[pos..]), ResetColor)?;
+                    }
+                } else {
+                    queue!(out, SetForegroundColor(theme.yellow), Print(line), ResetColor)?;
+                }
+            } else {
+                queue!(out, SetForegroundColor(theme.fg), Print(line), ResetColor)?;
+            }
+        }
+
+        if rows > 2 {
+            queue!(
+                out,
+                MoveTo(0, rows - 2),
+                SetForegroundColor(theme.muted),
+                Print("─".repeat(cols_usize.saturating_sub(1))),
+                ResetColor
+            )?;
+        }
+        if rows > 0 {
+            queue!(out, MoveTo(1, rows - 1))?;
+            let footer_budget = cols_usize.saturating_sub(2);
+            if search.editing {
+                let bar = format!("/{}▏  (Enter confirm · Esc cancel)", search.query);
+                queue!(
+                    out,
+                    SetForegroundColor(theme.accent),
+                    Print(fit_width(&bar, footer_budget)),
+                    ResetColor
+                )?;
+            } else if !status_msg.is_empty() {
+                queue!(
+                    out,
+                    SetForegroundColor(theme.accent),
+                    Print(fit_width(&status_msg, footer_budget)),
+                    ResetColor
+                )?;
+            } else {
+                let cmd = motion.showcmd();
+                let hint = if cmd.is_empty() {
+                    "j/k scroll · d/u half · gg/G top/end · / search · n/N next · y copy · q/h/Esc close"
+                        .to_string()
+                } else {
+                    format!("[{cmd}]  j/k scroll · gg/G · Esc cancel")
+                };
+                queue!(
+                    out,
+                    SetForegroundColor(theme.muted),
+                    Print(fit_width(&hint, footer_budget)),
+                    ResetColor
+                )?;
+            }
+        }
+        out.flush()?;
+
+        let Some(key) = read_key_press()? else {
+            continue;
+        };
+        status_msg.clear();
+
+        if search.editing {
+            match search.handle_key(key) {
+                SearchKey::AbortLater => return Err(Abort::Later),
+                SearchKey::Cancelled(pos) => offset = pos.min(max_offset),
+                SearchKey::Confirmed => {
+                    if !search.query.trim().is_empty()
+                        && vim::find_match_index(
+                            |i| wrapped[i].as_str(),
+                            wrapped.len(),
+                            offset,
+                            &search.query,
+                            true,
+                            true,
+                        )
+                        .is_none()
+                    {
+                        status_msg = format!("Pattern not found: {}", search.query.trim());
+                    }
+                }
+                SearchKey::Updated => {
+                    if let Some(found) = vim::find_match_index(
+                        |i| wrapped[i].as_str(),
+                        wrapped.len(),
+                        search.saved_pos,
+                        &search.query,
+                        true,
+                        true,
+                    ) {
+                        offset = found.min(max_offset);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Err(Abort::Later);
+        }
+        if key.code == KeyCode::Esc && motion.is_pending() {
+            motion.clear();
+            continue;
+        }
+
+        // Extra less/Vim pager shortcuts mapped onto standard motion steps.
+        let pager_code = match (ctrl, key.code) {
+            (true, KeyCode::Char('e')) | (false, KeyCode::Enter) => (KeyCode::Char('j'), KeyModifiers::NONE),
+            (true, KeyCode::Char('y')) => (KeyCode::Char('k'), KeyModifiers::NONE),
+            (false, KeyCode::Char('d')) => (KeyCode::Char('d'), KeyModifiers::CONTROL),
+            (false, KeyCode::Char('u')) => (KeyCode::Char('u'), KeyModifiers::CONTROL),
+            (false, KeyCode::Char('f' | ' ')) => (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (false, KeyCode::Char('b')) => (KeyCode::Char('b'), KeyModifiers::CONTROL),
+            _ => (key.code, key.modifiers),
+        };
+
+        // Ignore H/M/L inside pager (scroll offset is already the viewport top).
+        if !matches!(pager_code.0, KeyCode::Char('H' | 'M' | 'L')) {
+            match vim::apply_list_motion(
+                pager_code.0,
+                pager_code.1,
+                ListView {
+                    len: max_offset + 1,
+                    offset,
+                    visible: body_height,
+                    selected: offset,
+                },
+                &mut motion,
+                true,
+            ) {
+                MotionOutcome::Moved(next) => {
+                    offset = next.min(max_offset);
+                    continue;
+                }
+                MotionOutcome::Pending => continue,
+                MotionOutcome::Unhandled => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Char('q' | 'h') | KeyCode::Left => return Ok(()),
+            KeyCode::Esc => {
+                if !search.query.is_empty() {
+                    search.query.clear();
+                } else {
+                    return Ok(());
+                }
+            }
+            KeyCode::Char('/') => {
+                search.open(offset);
+            }
+            KeyCode::Char('n') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| wrapped[i].as_str(),
+                    wrapped.len(),
+                    offset,
+                    &search.query,
+                    true,
+                    false,
+                ) {
+                    offset = found.min(max_offset);
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            KeyCode::Char('N') if !search.query.trim().is_empty() => {
+                if let Some(found) = vim::find_match_index(
+                    |i| wrapped[i].as_str(),
+                    wrapped.len(),
+                    offset,
+                    &search.query,
+                    false,
+                    false,
+                ) {
+                    offset = found.min(max_offset);
+                } else {
+                    status_msg = format!("Pattern not found: {}", search.query.trim());
+                }
+            }
+            KeyCode::Char('y') => match copy_to_clipboard(raw_for_copy) {
+                Ok(_) => status_msg = "Copied full text to clipboard.".into(),
+                Err(err) => status_msg = err,
+            },
+            _ => {}
+        }
+    }
 }
 
 struct OmarchyPalette {
@@ -1515,11 +2913,57 @@ invalid = "not-a-color"
     }
 
     #[test]
-    fn escapes_commas_for_gum_selected() {
-        assert_eq!(
-            escape_selected_label("Qwen3 4B, compact baseline"),
-            "Qwen3 4B\\, compact baseline"
-        );
+    fn wrap_pager_lines_preserves_indentation_and_wraps_long_lines() {
+        let sample = "  indented line\n\nabcdefghijklmnopqrstuvwxyz";
+        let lines = wrap_pager_lines(sample, 16);
+        assert_eq!(lines[0], "  indented line");
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "abcdefghijklmnop");
+        assert_eq!(lines[3], "qrstuvwxyz");
+    }
+
+    #[test]
+    fn search_bar_handles_vim_editing_and_cancel() {
+        let mut bar = SearchBar::default();
+        bar.open(4);
+        assert!(bar.editing);
+        for ch in "rust dev".chars() {
+            bar.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(bar.query, "rust dev");
+        assert!(bar.matches("Senior Rust Dev"));
+        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(bar.query, "rust ");
+        bar.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(bar.query, "");
+        bar.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        match bar.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)) {
+            SearchKey::Cancelled(pos) => assert_eq!(pos, 4),
+            _ => panic!("expected Esc to cancel search and restore cursor"),
+        }
+        assert!(!bar.editing);
+        assert_eq!(bar.query, "");
+    }
+
+    #[test]
+    fn read_dir_entries_sorts_dirs_before_files_and_filters_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("beta_dir")).unwrap();
+        std::fs::create_dir(tmp.path().join(".hidden_dir")).unwrap();
+        std::fs::write(tmp.path().join("alpha.txt"), b"hi").unwrap();
+        std::fs::write(tmp.path().join(".secret"), b"shh").unwrap();
+
+        let visible = read_dir_entries(tmp.path(), false, false);
+        let labels: Vec<&str> = visible.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["beta_dir/", "alpha.txt"]);
+
+        let with_hidden = read_dir_entries(tmp.path(), false, true);
+        let labels: Vec<&str> = with_hidden.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec![".hidden_dir/", "beta_dir/", ".secret", "alpha.txt"]);
+
+        let dirs_only = read_dir_entries(tmp.path(), true, false);
+        let labels: Vec<&str> = dirs_only.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec![".  (select this folder)", "beta_dir/"]);
     }
 
     #[test]

@@ -51,8 +51,8 @@ impl NotificationRow {
 
 fn health_of(kind: Option<Kind>) -> Health {
     match kind {
-        Some(Kind::ScanFailed) => Health::Attention,
-        Some(Kind::GoodMatch | Kind::ScanFinished) => Health::Ready,
+        Some(Kind::ScanFailed | Kind::GenerationFailed) => Health::Attention,
+        Some(Kind::GoodMatch | Kind::ScanFinished | Kind::GenerationDone) => Health::Ready,
         Some(Kind::FollowUp | Kind::CompanyChanged | Kind::ApplicationReply) => Health::Ready,
         Some(Kind::JobsClosed) | None => Health::Neutral,
     }

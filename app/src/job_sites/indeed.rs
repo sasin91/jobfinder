@@ -15,9 +15,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use scraper::{Html, Selector};
 
-use super::ListedPost;
+use super::{DECODED_HTML, ListedPost};
 use super::signed_in::{Seen, Showing, SignedInBrowser};
 use crate::matches::page_reader::{self, PageText};
+use crate::matches::still_open::{self, Closed, Finding};
 
 /// How Indeed is read: in a window, since its Cloudflare blocks a headless browser outright.
 const SHOWING: Showing = Showing::Window;
@@ -114,6 +115,63 @@ pub async fn search(browser: &SignedInBrowser, term: &str, place: &str) -> Resul
 /// The post at url (post_link's), read in browser.
 pub async fn read_post(browser: &SignedInBrowser, url: &str) -> Result<PageText, String> {
     browser.read(DOMAIN, url, SHOWING, post_page).await
+}
+
+/// Checks whether the Indeed post at url is still open in browser, reading the whole visible
+/// page (including Indeed's expired-job banner) and checking for redirects away from the job.
+pub async fn check_open(browser: &SignedInBrowser, url: &str) -> Result<Finding, String> {
+    browser
+        .read(DOMAIN, url, SHOWING, |location, html| {
+            check_open_page(url, location, html)
+        })
+        .await
+}
+
+/// What an Indeed job page says about whether the asked post is still open.
+pub fn check_open_page(asked: &str, location: &str, html: &str) -> Seen<Finding> {
+    if let Some(instead) = asks(location, html) {
+        return instead;
+    }
+    if location.is_empty() || location == "about:blank" {
+        return Seen::NotYet;
+    }
+    if let Some(closed) = closed_location(asked, location) {
+        return Seen::Shown(Finding::Closed(closed));
+    }
+    let visible = page_reader::whole_text(html.as_bytes(), DECODED_HTML);
+    if still_open::says_closed(&visible) {
+        return Seen::Shown(Finding::Closed(Closed::SaysClosed));
+    }
+    let page = Html::parse_document(html);
+    if page_reader::element_text(&page, &POST_TEXT).is_some_and(|text| text.chars().count() >= MIN_POST_TEXT) {
+        return Seen::Shown(Finding::Open);
+    }
+    Seen::NotYet
+}
+
+/// Whether Indeed sent a post's link to a 404 page, its front page, or search results without
+/// the same job id.
+fn closed_location(asked: &str, location: &str) -> Option<Closed> {
+    if let Some(asked_link) = post_link(asked)
+        && post_link(location).as_deref() == Some(asked_link.as_str())
+    {
+        return None;
+    }
+    let landed = url::Url::parse(location).ok()?;
+    let path = landed.path();
+    if path == "/404" || path.starts_with("/404/") {
+        return Some(Closed::Gone);
+    }
+    if still_open::has_moved(asked, location) {
+        return Some(Closed::Moved);
+    }
+    let on_indeed = landed
+        .host_str()
+        .is_some_and(|host| host == SHORT_DOMAIN || host.ends_with(".indeed.com"));
+    if on_indeed && path.trim_end_matches('/') == "/jobs" {
+        return Some(Closed::Moved);
+    }
+    None
 }
 
 /// The search page for term near place, newest first, of the last MAX_AGE_DAYS.
@@ -341,5 +399,38 @@ mod tests {
         };
         assert_eq!(post.title, "PHP-udvikler");
         assert!(post.text.starts_with("Acme A/S\n\nVi søger"));
+    }
+
+    #[test]
+    fn check_open_sees_expired_banner_and_redirects_on_indeed() {
+        let asked = "https://dk.indeed.com/viewjob?jk=0123456789abcdef";
+        let description = "Vi søger en erfaren PHP-udvikler til vores team i Odense. ".repeat(5);
+        let expired_da = format!(
+            r#"<html><body>
+              <div class="jobsearch-JobInfoHeader-expired">Dette job er udløbet på Indeed</div>
+              <div id="jobDescriptionText"><p>{description}</p></div>
+            </body></html>"#
+        );
+        assert_eq!(
+            check_open_page(asked, asked, &expired_da),
+            Seen::Shown(Finding::Closed(Closed::SaysClosed))
+        );
+        let open_html = format!(
+            r#"<html><body><div id="jobDescriptionText"><p>{description}</p></div></body></html>"#
+        );
+        assert_eq!(check_open_page(asked, asked, &open_html), Seen::Shown(Finding::Open));
+        assert_eq!(
+            check_open_page(asked, "https://dk.indeed.com/jobs?q=php", "<html></html>"),
+            Seen::Shown(Finding::Closed(Closed::Moved))
+        );
+        // Same job shown in the search split pane is still the same job.
+        assert_eq!(
+            check_open_page(
+                asked,
+                "https://dk.indeed.com/jobs?q=php&vjk=0123456789abcdef",
+                &open_html,
+            ),
+            Seen::Shown(Finding::Open)
+        );
     }
 }

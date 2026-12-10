@@ -22,6 +22,7 @@ use super::widgets::{self, CARD_PADDING, ROW_PADDING};
 use super::{GAP, Runner, Step};
 use crate::context::Context;
 use crate::dashboard::Health;
+use crate::llm_jobs::{self, ActiveGuard, JobKey, JobPayload, StartOutcome};
 use crate::matches::document_box::{APPLICATION, RESUME};
 use crate::matches::document_question::Answer as QuestionAnswer;
 use crate::matches::document_writer::Revision;
@@ -303,6 +304,12 @@ pub enum Msg {
         id: i64,
         outcome: Result<(), String>,
     },
+    /// "Mark as unavailable" on an open saved match's page.
+    MarkUnavailable,
+    MarkedUnavailable {
+        id: i64,
+        outcome: Result<(), String>,
+    },
     Rejected {
         /// The saved match rejected or brought back.
         id: i64,
@@ -324,9 +331,16 @@ pub enum Msg {
     WorkRead(Vec<TaskRow>),
     /// What stopping it from its working list came to.
     WorkStopped(Result<String, String>),
+    /// Live status step for a document being written in the background.
+    DocStep {
+        id: i64,
+        kind: &'static str,
+        step: String,
+    },
     /// What writing a document of saved match id came to.
     Wrote {
         id: i64,
+        kind: &'static str,
         answer: Arc<Result<WriteAnswer, String>>,
     },
     /// The just matched job's documents read again: whether each can be written now.
@@ -493,7 +507,27 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             }
         }
         Msg::SavedLoaded { result, .. } => {
-            state.saved = Some(result.map(|result| Shown::new(Arc::unwrap_or_clone(result))));
+            let loaded = result.map(|result| {
+                let mut shown = Shown::new(Arc::unwrap_or_clone(result));
+                if let (Some(id), Some(docs)) = (shown.result.saved_id, shown.docs.as_mut()) {
+                    for kind in [APPLICATION, RESUME] {
+                        let key = JobKey::DocumentWrite { match_id: id, kind };
+                        if let Some(step) = runner.context.llm_jobs.step_of(&key) {
+                            docs.set_writing(kind, step);
+                        }
+                    }
+                }
+                shown
+            });
+            let any_writing = loaded
+                .as_ref()
+                .ok()
+                .and_then(|s| s.docs.as_ref())
+                .is_some_and(Docs::any_writing);
+            state.saved = Some(loaded);
+            if any_writing {
+                return watch_work(state);
+            }
         }
         Msg::Availability { id, result } => match result {
             Ok(read) => {
@@ -666,6 +700,41 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 Err(why) => state.said = Some((Health::Attention, why)),
             }
         }
+        Msg::MarkUnavailable => {
+            let Some(id) = shown_mut(state).and_then(|shown| shown.result.saved_id) else {
+                return Task::none();
+            };
+            state.busy = true;
+            return runner.run(
+                move |context| async move { still_open::mark_unavailable(&context, id).await },
+                move |outcome| Msg::MarkedUnavailable {
+                    id,
+                    outcome: outcome.and_then(|outcome| outcome.map_err(|e| e.message)),
+                },
+            );
+        }
+        Msg::MarkedUnavailable { id, outcome } => {
+            state.busy = false;
+            match outcome {
+                Ok(()) => {
+                    let closed_opening = OpeningLine::of(&crate::matches::match_model::Opening {
+                        deadline: None,
+                        closed_at: Some(chrono::Utc::now().timestamp()),
+                        closed_why: still_open::Closed::ByHand.as_str().to_string(),
+                    });
+                    for shown in results_of(state, id) {
+                        shown.result.opening = closed_opening.clone();
+                    }
+                    state.said = Some((
+                        Health::Ready,
+                        "Marked as unavailable: moved to No longer open.".to_string(),
+                    ));
+                    state.list.read = None;
+                    return Task::done(Msg::Changed);
+                }
+                Err(why) => state.said = Some((Health::Attention, why)),
+            }
+        }
         Msg::Rejected {
             id,
             undo,
@@ -703,14 +772,20 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::Doc(id, msg) => return document(state, id, msg, runner),
         Msg::Apply(id, view, msg) => return applying(state, id, view, msg, runner),
         Msg::Recordings(msg) => return state.recordings.update(msg, runner).map(Msg::Recordings),
-        Msg::Wrote { id, answer } => {
-            state.busy = false;
+        Msg::DocStep { id, kind, step } => {
+            for shown in results_of(state, id) {
+                if let Some(docs) = shown.docs.as_mut() {
+                    docs.set_writing_step(kind, step.as_str());
+                }
+            }
+        }
+        Msg::Wrote { id, kind, answer } => {
             match answer.as_ref() {
                 Ok(answer) => {
                     let mut read_again = Vec::new();
                     for shown in results_of(state, id) {
                         if let Some(docs) = shown.docs.as_mut() {
-                            docs.written(answer);
+                            docs.written_kind(kind, answer);
                         }
                         if let Some(applying) = shown.applying.as_mut() {
                             let view = applying.view();
@@ -727,10 +802,11 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 Err(why) => {
                     for shown in results_of(state, id) {
                         if let Some(docs) = shown.docs.as_mut() {
-                            docs.not_written();
+                            docs.not_written_kind(kind);
                         }
                     }
                     state.said = Some((Health::Attention, why.clone()));
+                    return Task::done(Msg::Changed);
                 }
             }
         }
@@ -747,8 +823,12 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 rows,
                 read_at: chrono::Utc::now().timestamp(),
             };
+            let any_writing = shown_mut(state)
+                .and_then(|s| s.docs.as_ref())
+                .is_some_and(Docs::any_writing)
+                || runner.context.llm_jobs.active_count() > 0;
             // The work's row may not be listed yet when it has just started.
-            if state.busy || state.questions > 0 || !state.working.rows.is_empty() {
+            if state.busy || state.questions > 0 || any_writing || !state.working.rows.is_empty() {
                 return runner.run(|_| tokio::time::sleep(WORK_READ_EVERY), |_| Msg::ReadWork);
             }
             state.watching = false;
@@ -799,9 +879,10 @@ fn starts_work(msg: &Msg) -> bool {
             | Msg::BringBack
             | Msg::CheckOpen
             | Msg::KeepOpen
+            | Msg::MarkUnavailable
             | Msg::MarkApplied
             | Msg::CopyPrompt
-            | Msg::Doc(_, DocMsg::Write(_) | DocMsg::Revise(_) | DocMsg::SavePdf(..))
+            | Msg::Doc(_, DocMsg::SavePdf(..))
             | Msg::Apply(_, _, ApplyMsg::SavePdf(_))
     )
 }
@@ -913,15 +994,64 @@ fn start_match(state: &mut State, runner: &Runner) -> Task<Msg> {
     let job_url = state.job_url.clone();
     let cv_text = state.cv.text();
     let read_cv = state.cv.read.clone();
+    let key = JobKey::MatchJobs {
+        id: runner.context.llm_jobs.next_job_id(),
+    };
+    runner
+        .context
+        .llm_jobs
+        .begin(key.clone(), "Matching job post", "Matching…", "match/shortlist");
     runner.run_saying(
         move |context, say| async move {
+            let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), key.clone());
+            let jobs_step = Arc::clone(&context.llm_jobs);
+            let step_key = key.clone();
+            let combined_say = move |line: &str| {
+                jobs_step.update_step(&step_key, line);
+                say(line);
+            };
             let ask = MatchAsk {
                 job_text: &job_text,
                 job_url: &job_url,
                 cv_text: &cv_text,
                 read_cv: read_cv.as_ref(),
             };
-            match_service::match_job(&context, ask, &*say).await
+            let res = match_service::match_job(&context, ask, &combined_say).await;
+            guard.disarm();
+            match &res {
+                Ok(answer) => {
+                    let link = answer
+                        .result
+                        .saved_id
+                        .map(|id| format!("match/{id}"))
+                        .unwrap_or_else(|| "match/shortlist".into());
+                    let summary = format!(
+                        "{} — {}% ({})",
+                        answer.result.heading, answer.result.score.percent, answer.result.score.tag_name
+                    );
+                    context.llm_jobs.finish(
+                        &key,
+                        true,
+                        "Match ready".into(),
+                        summary.clone(),
+                        link.clone(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, true, "Match ready", summary, link).await;
+                }
+                Err(err) => {
+                    context.llm_jobs.finish(
+                        &key,
+                        false,
+                        "Job match failed".into(),
+                        err.message.clone(),
+                        "match/shortlist".into(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, false, "Job match failed", &err.message, "match/shortlist").await;
+                }
+            }
+            res
         },
         |step| match step {
             Step::Said(line) => Msg::Matching(line),
@@ -947,10 +1077,57 @@ fn start_batch(state: &mut State, runner: &Runner) -> Task<Msg> {
     state.busy = true;
     state.said = Some((Health::Neutral, "Matching…".to_string()));
     let jobs = jobs_typed(state);
+    let count = jobs.len();
     let cv_text = state.cv.text();
     let read_cv = state.cv.read.clone();
+    let key = JobKey::MatchJobs {
+        id: runner.context.llm_jobs.next_job_id(),
+    };
+    runner.context.llm_jobs.begin(
+        key.clone(),
+        format!("Matching {count} job posts"),
+        "Matching…",
+        "match/shortlist",
+    );
     runner.run_saying(
-        move |context, say| async move { match_service::match_jobs(&context, &jobs, &cv_text, read_cv, &*say).await },
+        move |context, say| async move {
+            let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), key.clone());
+            let jobs_step = Arc::clone(&context.llm_jobs);
+            let step_key = key.clone();
+            let combined_say = move |line: &str| {
+                jobs_step.update_step(&step_key, line);
+                say(line);
+            };
+            let res = match_service::match_jobs(&context, &jobs, &cv_text, read_cv, &combined_say).await;
+            guard.disarm();
+            match &res {
+                Ok(answers) => {
+                    let ok_count = answers.iter().filter(|a| a.is_ok()).count();
+                    let summary = format!("Matched {ok_count} of {count} job posts.");
+                    context.llm_jobs.finish(
+                        &key,
+                        true,
+                        "Batch match finished".into(),
+                        summary.clone(),
+                        "match/shortlist".into(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, true, "Batch match finished", summary, "match/shortlist").await;
+                }
+                Err(err) => {
+                    context.llm_jobs.finish(
+                        &key,
+                        false,
+                        "Batch match failed".into(),
+                        err.message.clone(),
+                        "match/shortlist".into(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, false, "Batch match failed", &err.message, "match/shortlist").await;
+                }
+            }
+            res
+        },
         |step| match step {
             Step::Said(line) => Msg::Matching(line),
             Step::Done(answers) => Msg::BatchMatched(Arc::new(answers.and_then(|answers| {
@@ -1068,9 +1245,51 @@ fn start_reevaluate(state: &mut State, id: i64, runner: &Runner) -> Task<Msg> {
     state.busy = true;
     state.said = Some((Health::Neutral, "Re-evaluating…".to_string()));
     let cv_override = (state.page == Page::New && state.cv.own).then(|| state.cv.text());
+    let key = JobKey::ReevaluateMatch { match_id: id };
+    let link = format!("match/{id}");
+    runner.context.llm_jobs.begin(
+        key.clone(),
+        format!("Re-evaluating #{id}"),
+        "Re-evaluating…",
+        link.clone(),
+    );
     runner.run_saying(
         move |context, say| async move {
-            match_service::reevaluate_with_cv(&context, id, cv_override.as_deref(), &*say).await
+            let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), key.clone());
+            let jobs_step = Arc::clone(&context.llm_jobs);
+            let step_key = key.clone();
+            let combined_say = move |line: &str| {
+                jobs_step.update_step(&step_key, line);
+                say(line);
+            };
+            let res = match_service::reevaluate_with_cv(&context, id, cv_override.as_deref(), &combined_say).await;
+            guard.disarm();
+            match &res {
+                Ok(answer) => {
+                    let summary = format!("{} — {}", answer.result.heading, answer.summary());
+                    context.llm_jobs.finish(
+                        &key,
+                        true,
+                        "Match re-evaluated".into(),
+                        summary.clone(),
+                        link.clone(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, true, "Match re-evaluated", summary, link).await;
+                }
+                Err(err) => {
+                    context.llm_jobs.finish(
+                        &key,
+                        false,
+                        "Re-evaluation failed".into(),
+                        err.message.clone(),
+                        link.clone(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, false, "Re-evaluation failed", &err.message, link).await;
+                }
+            }
+            res
         },
         move |step| match step {
             Step::Said(line) => Msg::Matching(line),
@@ -1159,8 +1378,47 @@ fn document(state: &mut State, id: i64, msg: DocMsg, runner: &Runner) -> Task<Ms
             Some(question) => {
                 let passage = question.comment.passage.clone();
                 state.questions += 1;
+                let key = JobKey::AskWriter { match_id: id, kind };
+                let link = format!("match/{id}");
+                let doc_name = if kind == RESUME { "Tailored résumé" } else { "Job application" };
+                runner.context.llm_jobs.begin(
+                    key.clone(),
+                    format!("Asking writer · {doc_name} (#{id})"),
+                    "Waiting for writer's reply…",
+                    link.clone(),
+                );
                 let asking = runner.run(
-                    move |context| async move { match_service::ask_about(&context, id, &question).await },
+                    move |context| async move {
+                        let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), key.clone());
+                        let res = match_service::ask_about(&context, id, &question).await;
+                        guard.disarm();
+                        match &res {
+                            Ok(_) => {
+                                let msg = format!("{doc_name} (#{id}): writer replied to your comment.");
+                                context.llm_jobs.finish(
+                                    &key,
+                                    true,
+                                    "Writer replied".into(),
+                                    msg.clone(),
+                                    link.clone(),
+                                    JobPayload::None,
+                                );
+                                llm_jobs::notify(&context, true, "Writer replied", msg, link).await;
+                            }
+                            Err(err) => {
+                                context.llm_jobs.finish(
+                                    &key,
+                                    false,
+                                    "Writer question failed".into(),
+                                    err.message.clone(),
+                                    link.clone(),
+                                    JobPayload::None,
+                                );
+                                llm_jobs::notify(&context, false, "Writer question failed", &err.message, link).await;
+                            }
+                        }
+                        res
+                    },
                     move |answer| Msg::Answered {
                         id,
                         kind,
@@ -1192,7 +1450,8 @@ fn document(state: &mut State, id: i64, msg: DocMsg, runner: &Runner) -> Task<Ms
     }
 }
 
-/// Writes saved match id's kind with notes, or revises it on revision's threads.
+/// Writes saved match id's kind with notes, or revises it on revision's threads, in the
+/// background with per-document status tracking and a notification when done.
 fn write_document(
     state: &mut State,
     id: i64,
@@ -1201,24 +1460,103 @@ fn write_document(
     revision: Option<Revision>,
     runner: &Runner,
 ) -> Task<Msg> {
-    if let Some(docs) = shown_mut(state).and_then(|shown| shown.docs.as_mut()) {
-        docs.set_writing(Some(kind));
+    let title = if kind == RESUME {
+        "Tailored résumé"
+    } else {
+        "Job application"
+    };
+    let initial_step = match (kind == RESUME, revision.is_some()) {
+        (true, false) => "Tailoring the résumé…",
+        (true, true) => "Revising the résumé…",
+        (false, false) => "Writing the application…",
+        (false, true) => "Revising the application…",
+    };
+    let key = JobKey::DocumentWrite { match_id: id, kind };
+    let link = format!("match/{id}");
+    if let StartOutcome::AlreadyRunning(step) = runner.context.llm_jobs.begin(
+        key.clone(),
+        format!("{title} (#{id})"),
+        initial_step,
+        link.clone(),
+    ) {
+        state.said = Some((Health::Neutral, format!("{title} is already running ({step}).")));
+        return Task::none();
     }
-    state.busy = true;
-    state.said = Some((Health::Neutral, "Writing…".to_string()));
-    let writing =
-        runner.run_saying(
-            move |context, say| async move {
-                match_service::write_document(context, id, &notes, kind, revision, &*say).await
+    let heading = shown_mut(state)
+        .map(|s| s.result.heading.clone())
+        .unwrap_or_default();
+    if let Some(docs) = shown_mut(state).and_then(|shown| shown.docs.as_mut()) {
+        docs.set_writing(kind, initial_step);
+    }
+    state.said = Some((
+        Health::Neutral,
+        format!("{title} started in background. You'll be notified when done."),
+    ));
+    let writing = runner.run_saying(
+        move |context, say| async move {
+            let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), key.clone());
+            let jobs_step = Arc::clone(&context.llm_jobs);
+            let step_key = key.clone();
+            let combined_say = move |line: &str| {
+                jobs_step.update_step(&step_key, line);
+                say(line);
+            };
+            let res = match_service::write_document(
+                Arc::clone(&context),
+                id,
+                &notes,
+                kind,
+                revision,
+                &combined_say,
+            )
+            .await;
+            guard.disarm();
+            match &res {
+                Ok(answer) => {
+                    let status = match &answer.problem {
+                        Some(p) => format!("{}. {p}", answer.done),
+                        None => format!("{}.", answer.done),
+                    };
+                    let detail = if heading.is_empty() {
+                        status
+                    } else {
+                        format!("{heading} — {status}")
+                    };
+                    let done_title = format!("{title} ready");
+                    context.llm_jobs.finish(
+                        &key,
+                        true,
+                        done_title.clone(),
+                        detail.clone(),
+                        link.clone(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, true, done_title, detail, link).await;
+                }
+                Err(err) => {
+                    let fail_title = format!("{title} failed");
+                    context.llm_jobs.finish(
+                        &key,
+                        false,
+                        fail_title.clone(),
+                        err.message.clone(),
+                        link.clone(),
+                        JobPayload::None,
+                    );
+                    llm_jobs::notify(&context, false, fail_title, &err.message, link).await;
+                }
+            }
+            res
+        },
+        move |step| match step {
+            Step::Said(line) => Msg::DocStep { id, kind, step: line },
+            Step::Done(answer) => Msg::Wrote {
+                id,
+                kind,
+                answer: Arc::new(answer.and_then(|answer| answer.map_err(|e| e.message))),
             },
-            move |step| match step {
-                Step::Said(line) => Msg::Matching(line),
-                Step::Done(answer) => Msg::Wrote {
-                    id,
-                    answer: Arc::new(answer.and_then(|answer| answer.map_err(|e| e.message))),
-                },
-            },
-        );
+        },
+    );
     Task::batch([writing, watch_work(state)])
 }
 
@@ -2076,12 +2414,20 @@ fn reject_card<'a>(shown: &'a Shown, reject: &'a RejectButton, busy: bool) -> El
         );
     }
     if !shown.rejecting {
-        return row![
+        let mut actions = row![
             button(text(reject.open).size(style::BODY_SIZE))
                 .style(style::standard_button)
                 .on_press_maybe((!busy).then_some(Msg::OpenReject(true)))
         ]
-        .into();
+        .spacing(8);
+        if !shown.result.opening.as_ref().is_some_and(|opening| opening.closed) {
+            actions = actions.push(
+                button(text("Mark as unavailable").size(style::BODY_SIZE))
+                    .style(style::standard_button)
+                    .on_press_maybe((!busy).then_some(Msg::MarkUnavailable)),
+            );
+        }
+        return actions.into();
     }
     let mut form = column![
         text("Why not? Tick all that apply")
@@ -2260,6 +2606,7 @@ mod tests {
         assert!(starts_work(&Msg::Fetch));
         assert!(starts_work(&Msg::Match));
         assert!(starts_work(&Msg::Reevaluate(1)));
+        assert!(starts_work(&Msg::MarkUnavailable));
         assert!(!starts_work(&Msg::JobUrl(String::new())));
         assert!(!starts_work(&Msg::Matching(String::new())));
     }

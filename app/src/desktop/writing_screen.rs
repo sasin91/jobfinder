@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use iced::widget::{Column, button, column, row, text, text_editor};
 use iced::{Element, Task};
 
 use super::{GAP, Runner, style};
 use crate::account::task_model;
+use crate::llm_jobs::{self, ActiveGuard, JobKey, JobPayload};
 use crate::matches::document_box::APPLICATION;
 use crate::matches::document_writer::{WritingPreference, WritingPreferences};
 use crate::matches::llm_key;
@@ -224,21 +227,58 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
             }
             state.busy = true;
             state.status = "Learning your writing style…".into();
+            runner.context.llm_jobs.begin(
+                JobKey::LearnWritingStyle,
+                "Learning writing style",
+                "Analyzing your writing samples…",
+                "writing",
+            );
             return runner.run(
                 move |context| async move {
-                    let model = llm_key::llm(&context, task_model::writing(APPLICATION))
-                        .await
-                        .map_err(|e| (e.to_string(), None))?;
-                    if model.written_by != reviewed {
-                        return Err((
-                            format!(
-                                "The writing model is now {}. Review it before learning.",
-                                model.written_by
-                            ),
-                            Some(model.written_by),
-                        ));
+                    let mut guard = ActiveGuard::new(Arc::clone(&context.llm_jobs), JobKey::LearnWritingStyle);
+                    let res = async {
+                        let model = llm_key::llm(&context, task_model::writing(APPLICATION))
+                            .await
+                            .map_err(|e| (e.to_string(), None))?;
+                        if model.written_by != reviewed {
+                            return Err((
+                                format!(
+                                    "The writing model is now {}. Review it before learning.",
+                                    model.written_by
+                                ),
+                                Some(model.written_by),
+                            ));
+                        }
+                        learn_writing_style(&model, samples).await.map_err(|why| (why, None))
                     }
-                    learn_writing_style(&model, samples).await.map_err(|why| (why, None))
+                    .await;
+                    guard.disarm();
+                    match &res {
+                        Ok(_) => {
+                            let msg = "Your learned writing style is ready to review.";
+                            context.llm_jobs.finish(
+                                &JobKey::LearnWritingStyle,
+                                true,
+                                "Writing style learned".into(),
+                                msg.into(),
+                                "writing".into(),
+                                JobPayload::None,
+                            );
+                            llm_jobs::notify(&context, true, "Writing style learned", msg, "writing").await;
+                        }
+                        Err((why, _)) => {
+                            context.llm_jobs.finish(
+                                &JobKey::LearnWritingStyle,
+                                false,
+                                "Writing style learning failed".into(),
+                                why.clone(),
+                                "writing".into(),
+                                JobPayload::None,
+                            );
+                            llm_jobs::notify(&context, false, "Writing style learning failed", why, "writing").await;
+                        }
+                    }
+                    res
                 },
                 move |answer| Msg::Learned(session, answer.map_err(|why| (why, None)).and_then(|result| result)),
             );

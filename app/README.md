@@ -37,13 +37,15 @@ fonts); the Jobnet extension lives in `../extension/jobnet-joblog`.
 
     cargo run --release
 
-opens the terminal dashboard from an interactive terminal. Use it to view scan
-status, start a manual scan, snooze scheduled scans, or open the desktop app.
-Press `z` to snooze scheduled scans for one hour.
-First launch opens Setup. Press `s` to return to Setup and `j` to see saved
+opens the terminal dashboard from an interactive terminal. Navigate everywhere
+with Vim bindings (`j`/`k`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `l`/`Enter` to open,
+`h`/`q`/`Esc` to go back, `/` to search, `?` for keybindings help). Use it to
+view scan status, start a manual scan, snooze scheduled scans, or open the
+desktop app. Press `z` to snooze scheduled scans for one hour.
+First launch opens Setup. Press `s` to return to Setup and `b` to browse saved
 matches in Best match order. Setup progress and ranking priorities are shared
 with the desktop app.
-Press `t` for the live Task Manager and `g` there to open its full desktop view.
+Press `t` for the live Task Manager and `d` there to open its full desktop view.
 The terminal also shows an active scan when the desktop is closed. For a desktop
 on a custom port, start the terminal with `jobfinder tui --port <port>`.
 On Omarchy, the dashboard offers to install the scan widget.
