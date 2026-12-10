@@ -16,6 +16,7 @@ pub mod jobnet;
 pub mod linkedin;
 pub mod linkedin_company;
 pub mod signed_in;
+pub mod workspace;
 
 use crate::matches::page_reader::{self, Page, ReadWith, Readers};
 use signed_in::{Seen, SignedInBrowser};

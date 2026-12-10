@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::browser;
 use super::cdp::{self, DevTools};
+use super::workspace::{self, ScanWorkspace};
 use crate::task_manager::running_work::{self, Stopped, WorkKind};
 
 /// The folder under the data folder that holds the browser's profile and the paused sites.
@@ -219,6 +220,13 @@ impl SignedInBrowser {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        if showing == Showing::Window && workspace::hyprland_available() {
+            let target = workspace::effective();
+            if let Err(why) = workspace::apply_hyprland_rule(&target) {
+                crate::log_line!("signed_in: {why}");
+            }
+            tag_window_for_workspace(&mut command, &target);
+        }
         crate::no_window::in_background(&mut command);
         let mut child = command
             .spawn()
@@ -303,6 +311,16 @@ fn reading_arguments(profile: &Path, showing: Showing) -> Vec<String> {
     shown.into_iter().chain(common).collect()
 }
 
+/// Tag a visible scan browser window with JobFinder's dedicated Wayland/Hyprland class so
+/// Hyprland routes only this window silently to the configured workspace.
+fn tag_window_for_workspace(command: &mut tokio::process::Command, target: &ScanWorkspace) {
+    if matches!(target, ScanWorkspace::Workspace(_)) {
+        command
+            .arg(format!("--class={}", workspace::SCAN_WINDOW_CLASS))
+            .env("CHROME_DESKTOP", workspace::SCAN_DESKTOP_ID);
+    }
+}
+
 /// The arguments that open the browser as a window on profile, showing pages.
 fn window_arguments(profile: &Path, pages: &[&str]) -> Vec<String> {
     let mut arguments = vec![
@@ -348,10 +366,28 @@ mod tests {
     fn the_sign_in_window_is_not_headless() {
         let arguments = window_arguments(Path::new("profile"), &["https://www.linkedin.com/login"]);
         assert!(!arguments.iter().any(|argument| argument.starts_with("--headless")));
+        assert!(!arguments.iter().any(|argument| argument.starts_with("--class=")));
         assert_eq!(
             arguments.last().map(String::as_str),
             Some("https://www.linkedin.com/login")
         );
+    }
+
+    #[test]
+    fn scan_window_gets_dedicated_class_only_when_routed_to_a_workspace() {
+        let mut isolated = tokio::process::Command::new("chrome");
+        tag_window_for_workspace(&mut isolated, &ScanWorkspace::Workspace("9".into()));
+        let args: Vec<_> = isolated.as_std().get_args().collect();
+        assert!(args.iter().any(|a| *a == "--class=jobfinder-scan"));
+        let envs: Vec<_> = isolated.as_std().get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "CHROME_DESKTOP" && *v == Some("jobfinder-scan.desktop".as_ref()))
+        );
+
+        let mut current = tokio::process::Command::new("chrome");
+        tag_window_for_workspace(&mut current, &ScanWorkspace::Current);
+        assert_eq!(current.as_std().get_args().count(), 0);
     }
 
     #[test]
