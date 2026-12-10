@@ -170,6 +170,10 @@ Chrome (extensions page, Developer mode, "Load unpacked"); Settings, Jobnet exte
 folder and the steps. After an update, press
 Reload on the extension. Its manifest `key` fixes its ID, the one `src/extension.rs` lets in.
 
+The email reply check also imports Danish and English application confirmations from the Inbox of your
+configured mail adapter. With TideMail, this reads messages already synced to its local
+cache. New applications appear under **Applied, not on Jobnet yet** for review in **Opret joblog**.
+
 ## Database
 
 The app keeps its data in one SQLite file, `%APPDATA%\JobFinder\jobfinder.sqlite` on Windows.

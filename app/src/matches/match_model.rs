@@ -39,6 +39,8 @@ impl std::fmt::Display for SortOrder {
 
 /// The integration a match's Jobnet joblog status is kept under.
 pub const JOBNET_JOBLOG: &str = "jobnet_joblog";
+/// A joblog entry made from an Inbox receipt has no CV match score.
+pub const INBOX_APPLICATION: &str = "inbox_application";
 
 /// How much of a résumé's links its head keeps, in characters (the web app's
 /// match_resumes.links was a varchar(1000)).

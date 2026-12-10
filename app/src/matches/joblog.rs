@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 
 use super::apply_instructions::ApplyInstructions;
-use super::match_model::{APPLIED_STATUSES, Integration, SavedMatch};
+use super::match_model::{APPLIED_STATUSES, INBOX_APPLICATION, Integration, SavedMatch};
 use super::{dates, match_score};
 
 /// Jobnet's choices, by the value its form posts.
@@ -447,7 +447,11 @@ pub fn read(saved: &SavedMatch) -> Entry {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\u{a0}', " ");
-    let (job_type, hours) = working_hours(&text);
+    let (job_type, hours) = if saved.tag == INBOX_APPLICATION {
+        ("", String::new())
+    } else {
+        working_hours(&text)
+    };
     let (address, postal) = place(&text);
     let contact = contact(&text, &saved.company, saved.apply_instructions.as_ref());
     let written = !saved.application_text.as_deref().unwrap_or("").trim().is_empty();
@@ -937,6 +941,9 @@ fn person(line: &str, company: &str, email: &str) -> String {
 /// Notes for the job centre: the match score, what the CV meets and misses, and how the post
 /// asks to be applied to, within Jobnet's limit.
 pub fn notes(saved: &SavedMatch) -> String {
+    if saved.tag == INBOX_APPLICATION {
+        return String::new();
+    }
     let (mut met, mut missing) = (Vec::new(), Vec::new());
     for item in saved.items.iter().filter(|item| item.criterion != "title") {
         if item.verdict == "missing" {

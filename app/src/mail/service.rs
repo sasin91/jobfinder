@@ -819,6 +819,7 @@ mod tests {
             Box::pin(async move {
                 Ok(vec![MailMessageSummary {
                     id: format!("msg:{q}"),
+                    message_id: String::new(),
                     account_id: "1".to_string(),
                     account_name: "Main".to_string(),
                     mailbox: "Inbox".to_string(),

@@ -455,6 +455,12 @@ impl MailDriver for TideMailDriver {
                 args.push("--account".to_string());
                 args.push(account.to_string());
             }
+            if let Some(mailbox) = query.mailbox {
+                args.extend(["--mailbox".to_string(), mailbox]);
+            }
+            if query.offset > 0 {
+                args.extend(["--offset".to_string(), query.offset.to_string()]);
+            }
             if let Some(since) = query.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 args.push("--since".to_string());
                 args.push(since.to_string());
@@ -490,6 +496,7 @@ impl MailDriver for TideMailDriver {
 
             let summary = MailMessageSummary {
                 id: parsed.id.unwrap_or(id),
+                message_id: parsed.message_id.unwrap_or_default(),
                 account_id: parsed.account_id.unwrap_or_default(),
                 account_name: parsed.account_name.unwrap_or_default(),
                 mailbox: parsed
@@ -517,6 +524,7 @@ impl MailDriver for TideMailDriver {
                 summary,
                 text_body,
                 text_source,
+                html_body: parsed.body_html.unwrap_or_default(),
             })
         })
     }
@@ -667,6 +675,8 @@ struct MessageItem {
     #[serde(default)]
     id: String,
     #[serde(default)]
+    message_id: String,
+    #[serde(default)]
     account_id: String,
     #[serde(default)]
     account_name: String,
@@ -694,6 +704,7 @@ impl From<MessageItem> for MailMessageSummary {
     fn from(item: MessageItem) -> Self {
         Self {
             id: item.id,
+            message_id: item.message_id,
             account_id: item.account_id,
             account_name: item.account_name,
             mailbox: if item.mailbox_display.is_empty() {
@@ -717,6 +728,8 @@ impl From<MessageItem> for MailMessageSummary {
 struct MessageReadData {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
@@ -747,6 +760,8 @@ struct MessageReadData {
     body: Option<String>,
     #[serde(default)]
     text_source: Option<String>,
+    #[serde(default)]
+    body_html: Option<String>,
 }
 
 #[cfg(all(test, unix))]

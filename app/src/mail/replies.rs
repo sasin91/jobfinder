@@ -1,4 +1,6 @@
-//! Automatic reply outcome detection and status syncing:
+//! Syncs application confirmations and employer replies with JobFinder's Jobnet status.
+//!
+//! Imports application confirmations before looking up replies to the saved jobs.
 //!
 //! 1. Finds active saved matches (applied or open) with a company name.
 //! 2. Searches the active mail driver's inbox for replies mentioning those companies (skipping
@@ -10,16 +12,19 @@
 //!    update) and reports each change through JobFinder's notification system.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use super::config;
-use super::{InboxQuery, MailDriver, MailError, MailManager, MailMessageSummary};
+use super::{InboxQuery, MailDriver, MailError, MailManager};
 use crate::context::Context;
 use crate::matches::{joblog, match_service};
 use crate::notifications::{self, Kind, Notice};
 use crate::service_error::ServiceError;
+
+mod confirmations;
 
 const MAX_COMPANIES_PER_SYNC: usize = 20;
 const MESSAGES_PER_COMPANY: usize = 8;
@@ -77,12 +82,14 @@ pub struct ReplyUpdate {
 pub struct ReplySyncReport {
     pub checked_companies: usize,
     pub checked_messages: usize,
+    #[serde(default)]
+    pub imported_applications: usize,
     pub updates: Vec<ReplyUpdate>,
 }
 
 impl ReplySyncReport {
     pub fn summary(&self) -> String {
-        if self.updates.is_empty() {
+        let mut summary = if self.updates.is_empty() {
             format!(
                 "Checked {} compan{} ({} new message{}): no new application outcomes to mark.",
                 self.checked_companies,
@@ -102,7 +109,15 @@ impl ReplySyncReport {
                 if self.updates.len() == 1 { "" } else { "es" },
                 parts.join("; ")
             )
+        };
+        if self.imported_applications > 0 {
+            summary.push_str(&format!(
+                " Imported {} application{} from the Inbox.",
+                self.imported_applications,
+                if self.imported_applications == 1 { "" } else { "s" },
+            ));
         }
+        summary
     }
 }
 
@@ -128,7 +143,7 @@ pub async fn sync_replies(context: &Context) -> Result<ReplySyncReport, ServiceE
 /// Best-effort variant for background scans: logs errors and never fails the scan.
 pub async fn sync_replies_quietly(context: &Context) {
     match sync_replies(context).await {
-        Ok(report) if !report.updates.is_empty() => {
+        Ok(report) if !report.updates.is_empty() || report.imported_applications > 0 => {
             crate::log_line!("mail/replies: {}", report.summary());
         }
         Ok(_) => {}
@@ -154,9 +169,39 @@ pub async fn sync_replies_with_manager(
     }
 
     let own_emails = own_account_emails(driver.as_ref()).await;
+    let mut report = ReplySyncReport::default();
+    match Box::pin(tokio::time::timeout(
+        Duration::from_secs(60),
+        confirmations::import(
+            context.db(),
+            driver.as_ref(),
+            &own_emails,
+            &mut report.imported_applications,
+        ),
+    ))
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => crate::log_line!("mail/confirmations: {}", err.message),
+        Err(_) => crate::log_line!("mail/confirmations: Checking for application confirmations timed out."),
+    }
+    if report.imported_applications > 0 {
+        notifications::tell(
+            context,
+            Notice {
+                kind: Kind::ApplicationReply,
+                title: "Applications imported from the Inbox".into(),
+                text: format!("{} added to Applied, not on Jobnet yet.", report.imported_applications),
+                link: "match".into(),
+                pops_up: true,
+            },
+        )
+        .await;
+    }
+
     let candidates = load_candidate_matches(context.db()).await?;
     if candidates.is_empty() {
-        return Ok(ReplySyncReport::default());
+        return Ok(report);
     }
 
     // Group candidate matches by normalized company core name, preserving priority order.
@@ -174,10 +219,7 @@ pub async fn sync_replies_with_manager(
         }
     }
 
-    let mut report = ReplySyncReport {
-        checked_companies: company_queries.len(),
-        ..Default::default()
-    };
+    report.checked_companies = company_queries.len();
     let mut seen_messages = HashSet::new();
     let mut latest_status_by_match: HashMap<i64, String> =
         candidates.iter().map(|m| (m.id, m.current_status.clone())).collect();
@@ -223,7 +265,12 @@ pub async fn sync_replies_with_manager(
                 continue;
             }
 
-            let Some(outcome) = classify_reply(&msg.subject, &reply_text) else {
+            let outcome = if confirmations::is_confirmation(&msg.subject, &reply_text) {
+                None
+            } else {
+                classify_reply(&msg.subject, &reply_text)
+            };
+            let Some(outcome) = outcome else {
                 // Record neutral/receipt emails so we don't re-read them on every scan.
                 record_processed(context.db(), &dedupe_key, None, "", "", &msg.from, &msg.subject).await?;
                 continue;
@@ -683,241 +730,5 @@ async fn record_processed(
     Ok(())
 }
 
-/// Ensures `MailMessageSummary` stays used when tests construct fixtures.
-#[allow(dead_code)]
-fn _summary_check(_: &MailMessageSummary) {}
-
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::account::key_vault::KeyVault;
-    use crate::mail::{
-        BoxFuture, DriverCapabilities, DriverDescriptor, DriverStatus, MailAccount, MailConfig, MailMessageDetail,
-    };
-    use crate::notifications::notification_model;
-    use crate::taxonomy::Taxonomy;
-
-    #[test]
-    fn classifies_danish_and_english_rejections_interviews_and_offers() {
-        assert_eq!(
-            classify_reply(
-                "Re: Solution Architect",
-                "Hej Jonas, tak for din ansøgning. Vi har desværre valgt at gå videre med andre kandidater. Held og lykke fremover."
-            ),
-            Some(ReplyOutcome::Rejected)
-        );
-        // Rejection mentioning "samtale" must still classify as Rejected, never Interview.
-        assert_eq!(
-            classify_reply(
-                "Vedr. din ansøgning",
-                "Vi kan desværre ikke indkalde dig til samtale denne gang."
-            ),
-            Some(ReplyOutcome::Rejected)
-        );
-        assert_eq!(
-            classify_reply(
-                "Invitation til samtale",
-                "Hej Jonas, vi vil meget gerne invitere dig til en samtale på tirsdag."
-            ),
-            Some(ReplyOutcome::Interview)
-        );
-        assert_eq!(
-            classify_reply(
-                "Application update",
-                "Unfortunately we will not be moving forward with your application at this time."
-            ),
-            Some(ReplyOutcome::Rejected)
-        );
-        assert_eq!(
-            classify_reply("Jobtilbud", "Vi vil meget gerne tilbyde dig stillingen som udvikler."),
-            Some(ReplyOutcome::Offer)
-        );
-        // Plain receipt confirmation should not trigger any status change.
-        assert_eq!(
-            classify_reply(
-                "Tak for din ansøgning",
-                "Vi har modtaget din ansøgning og vender tilbage hurtigst muligt."
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn strips_quoted_reply_before_classification() {
-        let body = "Tak for din mail, vi kigger på den.\n\nDen 7. dec. 2026 skrev Jonas:\n> Jeg har desværre ikke erfaring med SAP.";
-        assert_eq!(classify_reply("Re: Ansøgning", &strip_quoted_reply(body)), None);
-    }
-
-    #[test]
-    fn normalizes_company_core_names() {
-        assert_eq!(company_core("Mobilplan ApS"), "mobilplan");
-        assert_eq!(company_core("Visma e-conomic A/S"), "visma e-conomic");
-    }
-
-    struct FakeInboxDriver;
-
-    impl MailDriver for FakeInboxDriver {
-        fn id(&self) -> &str {
-            "fake"
-        }
-        fn label(&self) -> &str {
-            "Fake"
-        }
-        fn capabilities(&self) -> DriverCapabilities {
-            DriverCapabilities {
-                create_draft: true,
-                attachments: true,
-                send: true,
-                read_inbox: true,
-                accounts: true,
-            }
-        }
-        fn health_check(&self) -> BoxFuture<'_, Result<DriverStatus, MailError>> {
-            Box::pin(async {
-                Ok(DriverStatus {
-                    driver_id: "fake".to_string(),
-                    driver_label: "Fake".to_string(),
-                    available: true,
-                    summary: "ok".to_string(),
-                    capabilities: self.capabilities(),
-                    accounts: Vec::new(),
-                })
-            })
-        }
-        fn accounts(&self) -> BoxFuture<'_, Result<Vec<MailAccount>, MailError>> {
-            Box::pin(async {
-                Ok(vec![MailAccount {
-                    id: "1".to_string(),
-                    name: "Main".to_string(),
-                    email: "jonas@example.com".to_string(),
-                    is_default: true,
-                }])
-            })
-        }
-        fn search_inbox(&self, query: &InboxQuery) -> BoxFuture<'_, Result<Vec<MailMessageSummary>, MailError>> {
-            let q = query.query.clone().unwrap_or_default().to_lowercase();
-            Box::pin(async move {
-                if q.contains("mobilplan") {
-                    Ok(vec![MailMessageSummary {
-                        id: "cache:79".to_string(),
-                        account_id: "1".to_string(),
-                        account_name: "Main".to_string(),
-                        mailbox: "Inbox".to_string(),
-                        from: "Torben Lajer <tla@mobilplan.nu>".to_string(),
-                        to: "jonas@example.com".to_string(),
-                        subject: "Re: Solution Architect".to_string(),
-                        date: "2026-12-07T14:00:00Z".to_string(),
-                        read: false,
-                        starred: false,
-                        has_attachment: false,
-                        matched_tag: None,
-                    }])
-                } else {
-                    Ok(Vec::new())
-                }
-            })
-        }
-        fn read_message(&self, id: &str) -> BoxFuture<'_, Result<MailMessageDetail, MailError>> {
-            let id = id.to_string();
-            Box::pin(async move {
-                Ok(MailMessageDetail {
-                    summary: MailMessageSummary {
-                        id,
-                        account_id: "1".to_string(),
-                        account_name: "Main".to_string(),
-                        mailbox: "Inbox".to_string(),
-                        from: "Torben Lajer <tla@mobilplan.nu>".to_string(),
-                        to: "jonas@example.com".to_string(),
-                        subject: "Re: Solution Architect".to_string(),
-                        date: "2026-12-07T14:00:00Z".to_string(),
-                        read: true,
-                        starred: false,
-                        has_attachment: false,
-                        matched_tag: None,
-                    },
-                    text_body: "Hej Jonas, tak for din ansøgning. Vi må desværre meddele, at vi har valgt at gå videre med andre kandidater.".to_string(),
-                    text_source: "plain".to_string(),
-                })
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn sync_replies_marks_rejection_notifies_and_is_idempotent() {
-        let pool = crate::db::open_in_memory().await.unwrap();
-        let context = Context::new(pool, Arc::new(Taxonomy::load()), KeyVault::with_key_in_memory());
-
-        let match_id: i64 = sqlx::query_scalar(
-            "INSERT INTO matches (job_title, company, job_url, job_text, score, points, max_points, tag, created_at)
-             VALUES ('Solution Architect', 'Mobilplan ApS', 'https://mobilplan.nu/jobs/1', 'Arch', 0.85, 85, 100, 'top', 1765100000)
-             RETURNING id",
-        )
-        .fetch_one(context.db())
-        .await
-        .unwrap();
-
-        // Mark as applied & logged in Jobnet first.
-        match_service::save_joblog_status_synced(&context, match_id, "Soegt", true, true, Some("ext-1"))
-            .await
-            .unwrap();
-
-        let mut manager = MailManager::with_defaults();
-        manager.extend(
-            DriverDescriptor {
-                id: "fake".to_string(),
-                label: "Fake".to_string(),
-                description: "Fake".to_string(),
-                capabilities: FakeInboxDriver.capabilities(),
-            },
-            |_| Ok(Box::new(FakeInboxDriver)),
-        );
-        config::save(
-            context.db(),
-            &MailConfig {
-                driver: "fake".to_string(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        let first = sync_replies_with_manager(&context, &manager).await.unwrap();
-        assert_eq!(first.updates.len(), 1);
-        assert_eq!(first.updates[0].match_id, match_id);
-        assert_eq!(first.updates[0].new_status, "Afslag");
-
-        // Verify joblog status updated to Afslag and marked unsynced so Jobnet extension picks it up.
-        let panel = match_service::joblog_panel(&context, match_id).await.unwrap();
-        assert!(panel.logged.checked);
-        let status: String = sqlx::query_scalar(
-            "SELECT status FROM match_integrations WHERE match_id = ?1 AND integration = 'jobnet_joblog'",
-        )
-        .bind(match_id)
-        .fetch_one(context.db())
-        .await
-        .unwrap();
-        let logged_status: Option<String> = sqlx::query_scalar(
-            "SELECT logged_status FROM match_integrations WHERE match_id = ?1 AND integration = 'jobnet_joblog'",
-        )
-        .bind(match_id)
-        .fetch_one(context.db())
-        .await
-        .unwrap();
-        assert_eq!(status, "Afslag");
-        assert_eq!(logged_status.as_deref(), Some("Soegt"));
-
-        // Verify notification was raised with ApplicationReply kind and deep link to match.
-        let notices = notification_model::newest(context.db()).await.unwrap();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].kind, Some(Kind::ApplicationReply));
-        assert_eq!(notices[0].link, format!("match/{match_id}"));
-        assert!(notices[0].title.contains("Afslag"));
-
-        // Running sync a second time must be idempotent (no duplicate updates or notifications).
-        let second = sync_replies_with_manager(&context, &manager).await.unwrap();
-        assert!(second.updates.is_empty());
-        assert_eq!(notification_model::newest(context.db()).await.unwrap().len(), 1);
-    }
-}
+mod tests;

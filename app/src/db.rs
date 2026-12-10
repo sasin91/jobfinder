@@ -101,6 +101,16 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+// The Inbox preview used IMAP as its initial source. Preserve the exact DDL recorded in
+// preview databases so they can open. These snapshots are only checked, never applied.
+const INBOX_PREVIEW_MIGRATIONS: &[(&str, &str)] = &[
+    ("0027_application_inbox", include_str!("db/preview_inbox.sql")),
+    (
+        "0028_application_inbox_source",
+        include_str!("db/preview_inbox_source.sql"),
+    ),
+];
+
 /// How long a write waits for another connection's write to finish, in milliseconds.
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -259,10 +269,8 @@ async fn apply(connection: &mut SqliteConnection, name: &str, sql: &'static str)
     tx.commit().await
 }
 
-/// Fails when a migration schema_migrations lists isn't one of MIGRATIONS with the same text: the
-/// database was made from another version of migrations/ (changed in place while the app is
-/// new), so its tables aren't the ones the queries expect. A schema_migrations without the text
-/// is from before it was kept, so from another version too.
+/// This database must have the recorded SQL for each migration. The current schema and
+/// recognized preview snapshots are both accepted when the SQL matches exactly.
 async fn refuse_another_schema(db: &SqlitePool) -> sqlx::Result<()> {
     let keeps_text: bool = sqlx::query_scalar(
         r#"SELECT EXISTS (SELECT 1 FROM pragma_table_info('schema_migrations') WHERE name = 'sql')"#,
@@ -275,7 +283,10 @@ async fn refuse_another_schema(db: &SqlitePool) -> sqlx::Result<()> {
             .await?;
         applied
             .into_iter()
-            .filter(|(name, sql)| !MIGRATIONS.contains(&(name.as_str(), sql.as_str())))
+            .filter(|(name, sql)| {
+                let migration = (name.as_str(), sql.as_str());
+                !MIGRATIONS.contains(&migration) && !INBOX_PREVIEW_MIGRATIONS.contains(&migration)
+            })
             .map(|(name, _)| name)
             .collect()
     } else {
