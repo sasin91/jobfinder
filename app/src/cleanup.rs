@@ -288,7 +288,6 @@ pub fn left_name(secret: &Secret<'_>, devices: &[Device]) -> String {
     match secret {
         Secret::LlmKey(provider) => format!("the {} key", crate::account::account_model::provider_label(provider)),
         Secret::KeyFromBeforeProviders => "the earlier key".to_string(),
-        Secret::ApplicationInboxPassword => "the Inbox app password".to_string(),
         Secret::DeviceTokenHash(id) => match devices.iter().find(|device| device.id == *id) {
             Some(device) => format!("the token of the paired device \"{}\"", device.name),
             None => format!("the token of paired device {id}"),

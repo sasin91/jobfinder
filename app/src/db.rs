@@ -91,13 +91,15 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0026_ranking_priorities",
         include_str!("../migrations/0026_ranking_priorities.sql"),
     ),
-    (
-        "0027_application_inbox",
-        include_str!("../migrations/0027_application_inbox.sql"),
-    ),
+];
+
+// Accept databases opened by earlier versions of this PR without creating their tables
+// on new installations.
+const INBOX_PREVIEW_MIGRATIONS: &[(&str, &str)] = &[
+    ("0027_application_inbox", include_str!("db/preview_inbox.sql")),
     (
         "0028_application_inbox_source",
-        include_str!("../migrations/0028_application_inbox_source.sql"),
+        include_str!("db/preview_inbox_source.sql"),
     ),
 ];
 
@@ -275,7 +277,10 @@ async fn refuse_another_schema(db: &SqlitePool) -> sqlx::Result<()> {
             .await?;
         applied
             .into_iter()
-            .filter(|(name, sql)| !MIGRATIONS.contains(&(name.as_str(), sql.as_str())))
+            .filter(|(name, sql)| {
+                let migration = (name.as_str(), sql.as_str());
+                !MIGRATIONS.contains(&migration) && !INBOX_PREVIEW_MIGRATIONS.contains(&migration)
+            })
             .map(|(name, _)| name)
             .collect()
     } else {

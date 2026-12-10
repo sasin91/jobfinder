@@ -8,7 +8,6 @@
 //! the Job searches screen calls.
 
 pub mod found_post_card;
-pub(crate) mod inbox;
 pub mod job_scan_model;
 pub mod job_search_card;
 pub mod job_search_rules;
@@ -19,3 +18,4 @@ pub mod scan_service;
 pub mod scan_status;
 pub mod scan_timeline;
 pub mod search_service;
+mod tidemail;

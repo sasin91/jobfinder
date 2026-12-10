@@ -26,7 +26,7 @@ Ui.BarWidget {
     readonly property bool stopping: !!(snapshot && snapshot.stopping)
     readonly property bool paused: !!(snapshot && snapshot.paused)
     readonly property bool waiting: !!(activity && activity.waiting_for_game)
-    readonly property var progress: !activity || ["checking_inbox", "checking_open"].includes(activity.phase) ? null
+    readonly property var progress: !activity || activity.phase === "checking_open" ? null
         : activity.posts && activity.posts.total > 0 ? activity.posts
         : activity.searches && activity.searches.total > 0 ? activity.searches : null
     readonly property string phaseText: stopping ? strings.t("stopping")

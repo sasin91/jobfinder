@@ -358,15 +358,6 @@ fn scan_row(interval_hours: Option<u32>, error: Option<&str>, scan: &ScanStatus)
             format!("Task Scheduler couldn't be read: {why}"),
             Some(SCHEDULE_FIX),
         )
-    } else if scan.active_searches == 0 && scan.inbox_connected {
-        (
-            Health::Ready,
-            format!("{schedule} Scans check the Inbox for application confirmations."),
-            Some(Fix {
-                href: "application_inbox",
-                label: "Application inbox",
-            }),
-        )
     } else if scan.active_searches == 0 {
         (
             if interval_hours.is_some() {
@@ -389,7 +380,7 @@ fn scan_row(interval_hours: Option<u32>, error: Option<&str>, scan: &ScanStatus)
     } else {
         (Health::Ready, format!("{schedule}{last}"), Some(SEARCHES_FIX))
     };
-    let can_scan = (scan.inbox_connected || (scan.active_searches > 0 && scan.problem.is_none())) && !scan.running;
+    let can_scan = scan.active_searches > 0 && scan.problem.is_none() && !scan.running;
     StatusRow {
         name: "Job scan",
         health,

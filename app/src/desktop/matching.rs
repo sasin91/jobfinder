@@ -27,7 +27,7 @@ use crate::matches::document_question::Answer as QuestionAnswer;
 use crate::matches::document_writer::Revision;
 use crate::matches::joblog;
 use crate::matches::joblog_panel::Logged;
-use crate::matches::match_model::{INBOX_APPLICATION, LISTS, SortOrder};
+use crate::matches::match_model::{LISTS, SortOrder};
 use crate::matches::match_result::{MatchResult, OpeningLine, Section};
 use crate::matches::match_service::{
     self, JobAsk, MAX_JOBS, MatchAnswer, MatchAsk, ReadCv, RejectOutcome, SavedMatchList, WriteAnswer,
@@ -1817,19 +1817,6 @@ fn result_view<'a>(
 /// The score, the job and how the score is made up.
 fn score_card(result: &MatchResult) -> Element<'_, Msg> {
     let score = &result.score;
-    if score.tag == INBOX_APPLICATION {
-        return widgets::card(
-            container(
-                column![
-                    widgets::section_title(result.heading.as_str()),
-                    widgets::caption(score.tag_name.as_str()),
-                ]
-                .spacing(4),
-            )
-            .padding(CARD_PADDING)
-            .into(),
-        );
-    }
     let mut under = row![
         container(text(score.tag_name.as_str()).size(style::CAPTION_SIZE))
             .padding([2.0, 10.0])

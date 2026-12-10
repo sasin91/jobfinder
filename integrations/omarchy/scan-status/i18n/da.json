@@ -34,7 +34,6 @@
   "phase.reading_post": "Udtrækker jobkrav",
   "phase.matching_post": "Sammenligner jobbet med din profil",
   "phase.saving_match": "Afslutter matchet",
-  "phase.checking_inbox": "Tjekker indbakken for ansøgningsbekræftelser",
   "phase.checking_open": "Tjekker om gemte job stadig er åbne",
   "pause": "Sæt scan på pause",
   "resume": "Fortsæt scan",
