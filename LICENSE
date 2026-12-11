@@ -22,3 +22,22 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+
+Additional Legal Notice (informational; not an additional licence condition)
+
+Jobfinder enables users to run local AI models or connect to third-party AI
+providers. Third-party models and services may be subject to separate licence
+terms and legal requirements.
+
+Users are responsible for ensuring that their download, distribution and use
+of Jobfinder and associated AI models comply with applicable laws and
+third-party licence terms in their jurisdiction.
+
+The availability of a model within Jobfinder does not constitute a
+representation or warranty that its download, distribution or use is lawful
+in every jurisdiction.
+
+This notice does not modify the BSD 2-Clause License above, impose additional
+licence conditions, or exclude liability that cannot lawfully be excluded.
