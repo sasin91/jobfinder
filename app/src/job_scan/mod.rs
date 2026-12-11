@@ -14,6 +14,7 @@ pub mod job_search_rules;
 pub mod job_search_summary;
 pub mod run_steps;
 pub mod scan_lock;
+pub mod scan_prompt;
 pub mod scan_service;
 pub mod scan_status;
 pub mod scan_timeline;

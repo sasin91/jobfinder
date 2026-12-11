@@ -9,9 +9,16 @@
 //!       another
 //!
 //!   jobfinder scan [--database path\to\jobfinder.sqlite]
-//!       the job scan, which the setup wizard's Task Scheduler task runs (scan_schedule): every
-//!       active job search is searched for new posts, which are matched with the profile
-//!       (job_scan::scan_service, the same scan as the dashboard's Scan now)
+//!       the job scan: every active job search is searched for new posts, which are matched with
+//!       the profile (job_scan::scan_service, the same scan as the dashboard's Scan now)
+//!
+//!   jobfinder prompt [--stale-hours 24] [--database path\to\jobfinder.sqlite]
+//!       the interactive scan prompt, which the scheduler runs (scan_schedule): exits silently if
+//!       manual-only, snoozed, or recently scanned; otherwise shows a native desktop notification
+//!       offering Scan now, Later, or I'll do it manually
+//!
+//!   jobfinder schedule --enable | --reset-prompt | status [--database path\to\jobfinder.sqlite]
+//!       re-enables scheduled scan prompts (clearing manual_only and snooze_until) or shows status
 //!
 //!   jobfinder tui [--database path\to\jobfinder.sqlite]
 //!       runs setup, reviews the shortlist, scans, and full desktop workflows in the terminal
@@ -63,6 +70,8 @@ const USAGE: &str = "usage: jobfinder [--database <file>]
        jobfinder tui [--database <file>] [--port <port>]
        jobfinder --desktop [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder scan [--database <file>]
+       jobfinder prompt [--stale-hours <hours>] [--snooze-hours <hours>] [--dismiss-minutes <minutes>] [--database <file>]
+       jobfinder schedule --enable | --reset-prompt | status [--database <file>]
        jobfinder check-open [--force] [--id <match-id>] [--database <file>]
        jobfinder mark-unavailable <match-id> [--undo] [--database <file>]
        jobfinder re-evaluate <match-id> [--database <file>] [--laya <folder>] [--llama <folder>]
@@ -93,6 +102,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("scan") => run_scan(&args[1..]),
+        Some("prompt") => run_prompt(&args[1..]),
+        Some("schedule") => run_schedule(&args[1..]),
+        Some("--reset-prompt") => run_schedule(&args),
         Some("check-open") => run_check_open(&args[1..]),
         Some("mark-unavailable") => run_mark_unavailable(&args[1..]),
         Some("re-evaluate" | "reevaluate") => run_reevaluate(&args[1..]),
@@ -1101,21 +1113,25 @@ fn run_scan(args: &[String]) -> ExitCode {
             }
         }
     }
-    let moved = from_recruiter::move_data_folder(&database);
+    execute_scan(&runtime, &database, scheduled)
+}
+
+fn execute_scan(runtime: &tokio::runtime::Runtime, database: &Path, scheduled: Option<bool>) -> ExitCode {
+    let moved = from_recruiter::move_data_folder(database);
     open_log(database.parent().unwrap_or(std::path::Path::new(".")));
     if let Err(why) = said_move(moved) {
         jobfinder::log_line!("{why}");
         return ExitCode::FAILURE;
     }
     // Held while it runs, so `jobfinder cleanup` won't remove the database under it.
-    let Ok(_held) = cleanup::hold(&database, cleanup::Hold::Running) else {
+    let Ok(_held) = cleanup::hold(database, cleanup::Hold::Running) else {
         jobfinder::log_line!(
             "JobFinder's cleanup is running on {}, so nothing was scanned.",
             database.display()
         );
         return ExitCode::FAILURE;
     };
-    let context = match app_context(runtime.handle(), &database, None, None) {
+    let context = match app_context(runtime.handle(), database, None, None) {
         Ok(context) => context,
         Err(why) => {
             jobfinder::log_line!("{why}");
@@ -1130,6 +1146,252 @@ fn run_scan(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             jobfinder::log_line!("The job scan couldn't run: {}", e.message);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `jobfinder prompt`: asks before running a scheduled/boot-time scan.
+fn run_prompt(args: &[String]) -> ExitCode {
+    use jobfinder::job_scan::scan_prompt::{
+        self, DEFAULT_DISMISS_MINUTES, DEFAULT_SNOOZE_HOURS, DEFAULT_STALE_HOURS, PromptAction, PromptDecision,
+        PromptOutcome, SECONDS_PER_HOUR, SECONDS_PER_MINUTE,
+    };
+
+    const PROMPT_USAGE: &str = "usage: jobfinder prompt [--stale-hours <hours>] [--snooze-hours <hours>] [--dismiss-minutes <minutes>] [--database <file>]";
+
+    let mut database: Option<PathBuf> = None;
+    let mut stale_hours = DEFAULT_STALE_HOURS;
+    let mut snooze_hours = DEFAULT_SNOOZE_HOURS;
+    let mut dismiss_minutes = DEFAULT_DISMISS_MINUTES;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{PROMPT_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--stale-hours" => {
+                let Some(Ok(value)) = args.get(i + 1).map(|v| v.parse::<u64>()) else {
+                    eprintln!("--stale-hours needs a non-negative whole number\n{PROMPT_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                stale_hours = value;
+                i += 2;
+            }
+            "--snooze-hours" => {
+                let Some(Ok(value)) = args.get(i + 1).map(|v| v.parse::<u64>()) else {
+                    eprintln!("--snooze-hours needs a non-negative whole number\n{PROMPT_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                snooze_hours = value;
+                i += 2;
+            }
+            "--dismiss-minutes" => {
+                let Some(Ok(value)) = args.get(i + 1).map(|v| v.parse::<u64>()) else {
+                    eprintln!("--dismiss-minutes needs a non-negative whole number\n{PROMPT_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                dismiss_minutes = value;
+                i += 2;
+            }
+            "-h" | "--help" | "help" => {
+                println!("{PROMPT_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            _ => {
+                eprintln!("{PROMPT_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let database = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+    if jobfinder::job_scan::scan_lock::held_file(&database).unwrap_or(false) {
+        return ExitCode::SUCCESS;
+    }
+    let Ok(held) = cleanup::hold(&database, cleanup::Hold::Running) else {
+        return ExitCode::SUCCESS;
+    };
+
+    let stale_seconds = i64::try_from(stale_hours)
+        .unwrap_or(i64::MAX / SECONDS_PER_HOUR)
+        .saturating_mul(SECONDS_PER_HOUR);
+    let snooze_seconds = i64::try_from(snooze_hours)
+        .unwrap_or(i64::MAX / SECONDS_PER_HOUR)
+        .saturating_mul(SECONDS_PER_HOUR);
+    let dismiss_seconds = i64::try_from(dismiss_minutes)
+        .unwrap_or(i64::MAX / SECONDS_PER_MINUTE)
+        .saturating_mul(SECONDS_PER_MINUTE);
+
+    let outcome: Result<Option<PromptOutcome>, String> = runtime.block_on(async {
+        let pool = db::open(&database).await.map_err(|e| e.to_string())?;
+        let state = scan_prompt::read_state(&pool).await.map_err(|e| e.to_string())?;
+        let now = chrono::Utc::now().timestamp();
+        if matches!(scan_prompt::decide(state, now, stale_seconds), PromptDecision::Skip(_)) {
+            pool.close().await;
+            return Ok(None);
+        }
+        let outcome = scan_prompt::show_prompt().await;
+        match outcome {
+            PromptOutcome::Action(PromptAction::ScanNow) => {
+                pool.close().await;
+                Ok(Some(PromptOutcome::Action(PromptAction::ScanNow)))
+            }
+            PromptOutcome::Action(action) => {
+                let decided_at = chrono::Utc::now().timestamp();
+                scan_prompt::apply_action(&pool, action, decided_at, snooze_seconds, dismiss_seconds)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                pool.close().await;
+                Ok(Some(PromptOutcome::Action(action)))
+            }
+            PromptOutcome::Unavailable(why) => {
+                pool.close().await;
+                Ok(Some(PromptOutcome::Unavailable(why)))
+            }
+        }
+    });
+    drop(held);
+
+    match outcome {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(PromptOutcome::Action(PromptAction::ScanNow))) => execute_scan(&runtime, &database, Some(false)),
+        Ok(Some(PromptOutcome::Action(_))) => ExitCode::SUCCESS,
+        Ok(Some(PromptOutcome::Unavailable(why))) => {
+            open_log(database.parent().unwrap_or(Path::new(".")));
+            jobfinder::log_line!("prompt: {why}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            open_log(database.parent().unwrap_or(Path::new(".")));
+            jobfinder::log_line!("prompt: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `jobfinder schedule`: resets prompt state (`--enable` / `--reset-prompt`) or prints status.
+fn run_schedule(args: &[String]) -> ExitCode {
+    use jobfinder::job_scan::scan_prompt;
+
+    const SCHEDULE_USAGE: &str = "usage: jobfinder schedule --enable [--database <file>]
+       jobfinder schedule --reset-prompt [--database <file>]
+       jobfinder schedule status [--database <file>]";
+
+    let mut database: Option<PathBuf> = None;
+    let mut reset_prompt = false;
+    let mut show_status = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--database" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{SCHEDULE_USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                database = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--enable" | "--reset-prompt" => {
+                reset_prompt = true;
+                i += 1;
+            }
+            "status" => {
+                show_status = true;
+                i += 1;
+            }
+            "-h" | "--help" | "help" => {
+                println!("{SCHEDULE_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            _ => {
+                eprintln!("{SCHEDULE_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if !reset_prompt && !show_status {
+        show_status = true;
+    }
+
+    let database = match database {
+        Some(path) => path,
+        None => match saved_database() {
+            Ok(saved) => saved.unwrap_or_else(db::default_path),
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::FAILURE;
+    };
+
+    let result: Result<(), String> = runtime.block_on(async {
+        let pool = db::open(&database).await.map_err(|e| e.to_string())?;
+        if reset_prompt {
+            scan_prompt::reset(&pool).await.map_err(|e| e.to_string())?;
+            println!("Scheduled scan prompts enabled (cleared manual-only and snooze state).");
+        }
+        if show_status {
+            let state = scan_prompt::read_state(&pool).await.map_err(|e| e.to_string())?;
+            let schedule = scan_schedule(&database);
+            let interval = schedule.interval_hours().await.ok().flatten();
+            let now = chrono::Utc::now().timestamp();
+            println!(
+                "System schedule: {}",
+                interval
+                    .map(|hours| format!("every {hours} hours"))
+                    .unwrap_or_else(|| "not registered".into())
+            );
+            println!("Manual only: {}", if state.manual_only { "yes" } else { "no" });
+            println!(
+                "Last scan: {}",
+                if state.last_scan > 0 {
+                    chrono::DateTime::from_timestamp(state.last_scan, 0)
+                        .map(|dt| dt.to_rfc3339())
+                        .unwrap_or_else(|| state.last_scan.to_string())
+                } else {
+                    "never".into()
+                }
+            );
+            println!(
+                "Snoozed until: {}",
+                if state.snooze_until > now {
+                    chrono::DateTime::from_timestamp(state.snooze_until, 0)
+                        .map(|dt| dt.to_rfc3339())
+                        .unwrap_or_else(|| state.snooze_until.to_string())
+                } else {
+                    "not snoozed".into()
+                }
+            );
+        }
+        pool.close().await;
+        Ok(())
+    });
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("Schedule update failed: {why}");
             ExitCode::FAILURE
         }
     }

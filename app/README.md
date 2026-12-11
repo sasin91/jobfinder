@@ -270,6 +270,12 @@ JobFinder is meant to sit in the background without getting in the way:
   time, and llama.cpp puts as many layers on the graphics card as fit in its free memory, so the
   model isn't spilled into shared memory. The headless browser of the job scan runs at
   below-normal priority too, and the scheduled scan runs below normal anyway.
+- Scheduled triggers (`JobFinder\Job scan` in Windows Task Scheduler and `jobfinder-scan.timer` on
+  Linux) invoke `jobfinder prompt` instead of scanning immediately at boot/login. If the last
+  completed scan is at least 24 hours old (and prompts are neither snoozed nor set to manual-only),
+  a native desktop notification offers **Scan now**, **Later** (+4h), or **I'll do it manually**.
+  Dismissing or timing out sets a 30-minute cooldown. Re-enable prompts anytime with
+  `jobfinder schedule --enable` (or `jobfinder schedule --reset-prompt`).
 - The job scan pauses ten seconds between posts, and waits while a game or presentation runs.
   After an hour of that it stops, and the next scan matches the posts left. A game counts when
   Windows is in its full-screen "do not disturb" state, the app in front is in the Xbox Game

@@ -205,12 +205,25 @@ database is `~/.local/share/JobFinder/jobfinder.sqlite`, and the API keys are se
 the key file beside it (`jobfinder.sqlite-key`, readable only by you), so no keyring is needed.
 
 The job scan's schedule is a systemd user timer, `jobfinder-scan.timer`, in
-`~/.config/systemd/user` (`systemctl --user list-timers` shows it), running the AppImage file
-itself. Move the AppImage and the next start points the timer at its new place. Without systemd
-(WSL with systemd off, say) the setup says it couldn't be scheduled; on WSL, turn systemd on in
-`/etc/wsl.conf` (`[boot]` `systemd=true`). Where FUSE is missing, run the AppImage with
-`--appimage-extract-and-run`. `cleanup` removes the timer, as it does the task on Windows. macOS
-isn't covered yet.
+`~/.config/systemd/user` (`systemctl --user list-timers` shows it), running `jobfinder prompt` on
+the AppImage file itself. Because `Persistent=true` fires after login/boot when a trigger was
+missed, `jobfinder prompt` checks whether the last completed scan is older than 24 hours (and not
+snoozed or set to manual-only) before showing a native desktop notification offering **Scan now**,
+**Later** (+4h snooze), or **I'll do it manually** (mutes future prompts until re-enabled with
+`jobfinder schedule --enable` or `jobfinder schedule --reset-prompt`). Move the AppImage and the
+next start points the timer at its new place. Without systemd (WSL with systemd off, say) the setup
+says it couldn't be scheduled; on WSL, turn systemd on in `/etc/wsl.conf` (`[boot]`
+`systemd=true`). Where FUSE is missing, run the AppImage with `--appimage-extract-and-run`.
+`cleanup` removes the timer, as it does the task on Windows. macOS isn't covered yet.
+
+On Omarchy/Hyprland (or any desktop using `mako`), you can add an optional rule to
+`~/.config/mako/config` so the interactive prompt stays on screen until you pick an action:
+
+```ini
+[app-name=Jobfinder]
+default-timeout=0
+ignore-timeout=1
+```
 
 ### Logs
 
@@ -222,9 +235,14 @@ again on the same database opens the one that runs.
 
 ### Starting it at login
 
-In Task Scheduler, create a task that runs at log on, with the action
-`<repo>\app\target\release\jobfinder.exe`, and arguments `--laya ...` or `--llama ...` if you
-use them. The window opens at login.
+In Task Scheduler, create a task that runs at log on:
+
+- To prompt before scanning (same as the built-in `JobFinder\Job scan` task), run
+  `<repo>\app\target\release\jobfinder.exe` with argument `prompt` (it exits silently if a scan
+  ran within 24 hours, is snoozed, or is set to manual-only; re-enable with
+  `jobfinder.exe schedule --enable`).
+- To open the desktop window at log on, run `<repo>\app\target\release\jobfinder.exe --desktop`
+  (with `--laya ...` or `--llama ...` if you use them).
 
 ## Developing
 

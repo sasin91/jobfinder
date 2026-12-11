@@ -1,4 +1,4 @@
-//! When the job scan runs by itself: `jobfinder scan --scheduled --database <this database>` every few hours
+//! When the job scan prompts by itself: `jobfinder prompt --database <this database>` every few hours
 //! while the user is logged in to the computer, from the system's own scheduler. The schedule is
 //! only kept there, so nothing about it is in the database; the setup wizard reads it back. Tests keep it in memory.
 //!
@@ -73,21 +73,21 @@ impl ScanCommand {
         }
     }
 
-    /// The task's command line (schtasks /TR): jobfinder.exe scan, with this database, through a
+    /// The task's command line (schtasks /TR): jobfinder.exe prompt, with this database, through a
     /// console without a window.
     pub fn windows_task_run(&self) -> String {
         format!(
-            r#"conhost.exe --headless "{}" scan --scheduled --database "{}""#,
+            r#"conhost.exe --headless "{}" prompt --database "{}""#,
             self.exe.display(),
             self.database.display()
         )
     }
 
-    /// The systemd service's ExecStart: the program, scan, and this database, each path quoted
+    /// The systemd service's ExecStart: the program, prompt, and this database, each path quoted
     /// for systemd.
     pub fn exec_start(&self) -> String {
         format!(
-            "{} scan --scheduled --database {}",
+            "{} prompt --database {}",
             systemd_quote(&self.exe.display().to_string(), false),
             systemd_quote(&self.database.display().to_string(), true)
         )
@@ -635,7 +635,7 @@ mod system {
     use super::*;
 
     const NOT_HERE: &str =
-        "The job scan can't be scheduled on this system yet. Run `jobfinder scan` from cron or launchd instead.";
+        "The job scan can't be scheduled on this system yet. Run `jobfinder prompt` from cron or launchd instead.";
 
     pub async fn interval_hours(_: &ScanCommand) -> Result<Option<u32>, String> {
         Ok(None)
@@ -720,7 +720,7 @@ mod tests {
         };
         assert_eq!(
             command.windows_task_run(),
-            r#"conhost.exe --headless "C:\Apps\jobfinder.exe" scan --scheduled --database "C:\Users\me\AppData\Roaming\JobFinder\jobfinder.sqlite""#
+            r#"conhost.exe --headless "C:\Apps\jobfinder.exe" prompt --database "C:\Users\me\AppData\Roaming\JobFinder\jobfinder.sqlite""#
         );
     }
 
@@ -748,7 +748,7 @@ mod tests {
         };
         assert!(
             command.systemd_service().contains(
-                r#"ExecStart="/home/me/.local/lib/jobfinder/jobfinder" scan --scheduled --database "/home/me/My data/jobfinder.sqlite""#
+                r#"ExecStart="/home/me/.local/lib/jobfinder/jobfinder" prompt --database "/home/me/My data/jobfinder.sqlite""#
             ),
             "{}",
             command.systemd_service()
@@ -790,7 +790,7 @@ mod tests {
         };
         assert_eq!(
             command.exec_start(),
-            r#""/tmp/100%%ready/$HOME/a\\b\"c/jobfinder" scan --scheduled --database "/home/me/50%% off/$$cash.sqlite""#
+            r#""/tmp/100%%ready/$HOME/a\\b\"c/jobfinder" prompt --database "/home/me/50%% off/$$cash.sqlite""#
         );
         assert_eq!(systemd_program_in(&command.systemd_service()), Some(command.exe));
     }

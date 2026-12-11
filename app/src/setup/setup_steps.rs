@@ -617,6 +617,7 @@ pub async fn schedule_scan(context: &Context, hours: u32) -> Result<String, Serv
             format!("The job scan couldn't be scheduled: {why}"),
         )
     })?;
+    let _ = crate::job_scan::scan_prompt::reset(context.db()).await;
     Ok(format!(
         "The job scan runs {} while you're logged in to this computer.",
         interval_label(hours).to_lowercase()

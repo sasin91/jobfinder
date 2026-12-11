@@ -288,3 +288,50 @@ async fn auto_write_top_matches_defaults_to_three_and_updates_from_settings_and_
     assert_eq!(scan_service::auto_write_top(context.db()).await.unwrap(), 0);
     assert!(scan_service::save_auto_write_top(context.db(), 101).await.is_err());
 }
+
+#[tokio::test]
+async fn finishing_a_scan_updates_last_scan_and_clears_snooze() {
+    use jobfinder::job_scan::scan_prompt;
+
+    let context = context().await;
+    let db = context.db();
+
+    // Provide the prerequisites (an evaluation key and profile) so scan() completes cleanly.
+    account_model::save(
+        db,
+        &context.key_vault,
+        "openai",
+        "gpt-5.4-mini",
+        "",
+        "sk-1234567890abcdef",
+    )
+    .await
+    .unwrap();
+    account_model::save_uses(
+        db,
+        &account_model::UseChoices {
+            job_evaluation: Some("openai".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO profile (id, name, title, location, about, created_at, updated_at) VALUES (1, 'Alex', 'Dev', 'Copenhagen', 'Rust dev', 1, 1)")
+        .execute(db)
+        .await
+        .unwrap();
+
+    let far_future = chrono::Utc::now().timestamp() + 14_400;
+    scan_prompt::set_snooze_until(db, far_future).await.unwrap();
+    assert_eq!(scan_prompt::read_state(db).await.unwrap().snooze_until, far_future);
+    assert_eq!(scan_prompt::read_state(db).await.unwrap().last_scan, 0);
+
+    let report = scan_service::scan(Arc::clone(&context), scan_service::Started::ByHand)
+        .await
+        .unwrap();
+    assert!(report.stopped.is_none());
+
+    let state = scan_prompt::read_state(db).await.unwrap();
+    assert!(state.last_scan > 0, "last_scan should be updated after scan finishes");
+    assert_eq!(state.snooze_until, 0, "snooze_until should be cleared after scan finishes");
+}

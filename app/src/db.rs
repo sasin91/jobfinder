@@ -107,6 +107,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0030_pdf_save_dir",
         include_str!("../migrations/0030_pdf_save_dir.sql"),
     ),
+    (
+        "0031_scan_prompt_state",
+        include_str!("../migrations/0031_scan_prompt_state.sql"),
+    ),
 ];
 
 // The Inbox preview used IMAP as its initial source. Preserve the exact DDL recorded in

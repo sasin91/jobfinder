@@ -474,9 +474,20 @@ async fn scan_holding_lock(context: Arc<Context>, started: Started) -> Result<Sc
             never = scan_lock::heed_requests(&context, scheduled) => match never {},
         }
     }).await;
-    sqlx::query("UPDATE scan_preferences SET origin=NULL, started_at=NULL, last_provider=NULL, activity=NULL WHERE id=1")
+    if matches!(&result, Ok(report) if report.stopped.is_none()) {
+        sqlx::query(
+            "UPDATE scan_preferences SET origin=NULL, started_at=NULL, last_provider=NULL, activity=NULL, \
+             last_scan=unixepoch(), snooze_until=0 WHERE id=1",
+        )
         .execute(context.db())
         .await?;
+    } else {
+        sqlx::query(
+            "UPDATE scan_preferences SET origin=NULL, started_at=NULL, last_provider=NULL, activity=NULL WHERE id=1",
+        )
+        .execute(context.db())
+        .await?;
+    }
     result
 }
 

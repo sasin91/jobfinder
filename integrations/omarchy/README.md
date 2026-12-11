@@ -40,8 +40,21 @@ Snooze lasts one hour across processes. It prevents scheduled admission and asks
 an active scheduled scan to stop through the existing cooperative stop path.
 Completed matches remain saved. A post interrupted mid-match can be retried.
 A manual scan can start or continue during the snooze. For command-line testing,
-use `jobfinder scan --manual` or `jobfinder scan --scheduled` with
+use `jobfinder scan --manual`, `jobfinder scan --scheduled`, or `jobfinder prompt` with
 `--database <file>`. The GUI's Scan now button starts a manual run.
+
+Scheduled systemd triggers run `jobfinder prompt` so boot/login timers ask before scanning.
+If you choose **I'll do it manually**, re-enable scheduled prompts with
+`jobfinder schedule --enable` (or `jobfinder schedule --reset-prompt`).
+
+To keep the interactive prompt visible in `mako` until you choose an action, add this optional
+section to `~/.config/mako/config`:
+
+```ini
+[app-name=Jobfinder]
+default-timeout=0
+ignore-timeout=1
+```
 
 In Language models → Under gaming, Wait quietly is the default. Selecting a
 saved cloud provider authorizes its use during gaming. If that key becomes
