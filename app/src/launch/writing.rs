@@ -315,7 +315,8 @@ async fn edit_preference(
     label: &str,
     current: &str,
 ) -> Result<Option<String>, String> {
-    let edited = match ui::edit_in_editor(current, ".txt") {
+    let editor = jobfinder::preferences::preferred_editor(context.db()).await;
+    let edited = match ui::edit_in_editor_with(current, ".txt", Some(&editor)) {
         Ok(v) => v,
         Err(Abort::Back | Abort::Later) => return Ok(None),
         Err(Abort::Error(_)) => match ui::write_text_initial(label, "", current) {
@@ -457,7 +458,8 @@ pub(super) async fn review_learned_style(context: &Context, mut learned: String)
                 return Ok(Some("Writing style saved.".into()));
             }
             Ok(1) => {
-                if let Ok(edited) = ui::edit_in_editor(&learned, ".txt") {
+                let editor = jobfinder::preferences::preferred_editor(context.db()).await;
+                if let Ok(edited) = ui::edit_in_editor_with(&learned, ".txt", Some(&editor)) {
                     learned = edited.trim().to_string();
                 }
             }

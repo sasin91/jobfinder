@@ -14,6 +14,7 @@ pub mod cvr;
 pub mod dates;
 pub mod disqualifier_notice;
 pub mod document_box;
+pub mod document_check;
 pub mod document_question;
 pub mod document_writer;
 pub mod free_reader;

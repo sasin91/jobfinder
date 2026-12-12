@@ -54,11 +54,13 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
             .unwrap_or(scan_service::DEFAULT_AUTO_WRITE_TOP);
         let pdf_dir = preferences::pdf_save_dir(context.db()).await;
         let pdf_dir_display = pdf_dir.display().to_string();
+        let editor_cmd = preferences::preferred_editor(context.db()).await;
 
         ui::kv_table(&[
             ("Version", update_status, if available.is_some() { Tone::Ok } else { Tone::Bright }),
             ("Database", db_path, Tone::Normal),
             ("PDF save folder", pdf_dir_display.clone(), Tone::Normal),
+            ("Preferred editor", editor_cmd.clone(), Tone::Normal),
             (
                 "Auto-write top",
                 if auto_write_top == 0 {
@@ -99,6 +101,7 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
             DesktopIntegration,
             AutoWriteTop,
             PdfSaveDir,
+            PreferredEditor,
             ToggleGameMode,
             Back,
         }
@@ -136,6 +139,10 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
         options.push(Choice::new(
             Pick::PdfSaveDir,
             format!("PDF save folder ({})…", ui::fit_width(&pdf_dir_display, 36)),
+        ));
+        options.push(Choice::new(
+            Pick::PreferredEditor,
+            format!("Preferred editor ({})…", ui::fit_width(&editor_cmd, 36)),
         ));
         options.push(Choice::new(
             Pick::ToggleGameMode,
@@ -294,6 +301,62 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
                         Err(err) => notice = Some((Tone::Err, err.message)),
                     },
                     Ok(PdfPick::Back) | Err(Abort::Back | Abort::Later) => {}
+                    Err(Abort::Error(err)) => return Err(err),
+                }
+            }
+            Ok(Pick::PreferredEditor) => {
+                ui::draw_banner(Some("Preferred external editor"));
+                let default_ed = preferences::default_preferred_editor();
+                ui::paragraph(
+                    "Editor used when reviewing or editing applications, résumés, and writing prompts.",
+                    Tone::Muted,
+                );
+                println!();
+                ui::kv_table(&[
+                    ("Current", editor_cmd.clone(), Tone::Bright),
+                    ("Default", default_ed.clone(), Tone::Muted),
+                ]);
+                println!();
+                #[derive(Clone, Copy)]
+                enum EditorPick {
+                    Preset(&'static str),
+                    Custom,
+                    Reset,
+                    Back,
+                }
+                let ed_opts = vec![
+                    Choice::new(EditorPick::Preset("nvim"), "Neovim (nvim)"),
+                    Choice::new(EditorPick::Preset("vim"), "Vim (vim)"),
+                    Choice::new(EditorPick::Preset("hx"), "Helix (hx)"),
+                    Choice::new(EditorPick::Preset("nano"), "Nano (nano)"),
+                    Choice::new(EditorPick::Preset("code --wait"), "VS Code (code --wait)"),
+                    Choice::new(EditorPick::Custom, "Enter custom command…"),
+                    Choice::new(EditorPick::Reset, format!("Reset to default ({default_ed})")),
+                    Choice::new(EditorPick::Back, "← Back"),
+                ];
+                match ui::choose("Preferred editor", &ed_opts, Some(0)) {
+                    Ok(EditorPick::Preset(cmd)) => match preferences::save_preferred_editor(context.db(), cmd).await {
+                        Ok(saved) => notice = Some((Tone::Ok, format!("Preferred editor set to {saved}."))),
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    },
+                    Ok(EditorPick::Custom) => {
+                        if let Ok(typed) = ui::input(
+                            "Editor command",
+                            "e.g. nvim, hx, zed --wait",
+                            &editor_cmd,
+                            true,
+                        ) {
+                            match preferences::save_preferred_editor(context.db(), &typed).await {
+                                Ok(saved) => notice = Some((Tone::Ok, format!("Preferred editor set to {saved}."))),
+                                Err(err) => notice = Some((Tone::Err, err.message)),
+                            }
+                        }
+                    }
+                    Ok(EditorPick::Reset) => match preferences::save_preferred_editor(context.db(), "").await {
+                        Ok(saved) => notice = Some((Tone::Ok, format!("Preferred editor reset to default ({saved})."))),
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    },
+                    Ok(EditorPick::Back) | Err(Abort::Back | Abort::Later) => {}
                     Err(Abort::Error(err)) => return Err(err),
                 }
             }

@@ -24,9 +24,11 @@ use crate::mail::DraftOutcome;
 use crate::mail::service::{self as mail_service, ApplicationDraftRequest, InboxSearchResult, MailOverview};
 use crate::matches::application_delivery::{self, ApplicationDelivery, EMAIL};
 use crate::matches::cvr::{self, CvrAddress};
-use crate::matches::document_box::APPLICATION;
+use crate::matches::document_box::{APPLICATION, RESUME};
+use crate::matches::document_check::{self, Severity};
 use crate::matches::joblog_panel::{self, CHARACTERS_LEFT, JoblogPanel, Logged, PanelField};
 use crate::matches::{joblog, match_service};
+use crate::profile::{self, Contact};
 
 /// A long value's text box's height.
 const AREA_HEIGHT: f32 = 160.0;
@@ -85,6 +87,8 @@ struct Delivery {
     drafting: bool,
     checking_replies: bool,
     replies: Option<Result<InboxSearchResult, String>>,
+    contact: Option<Contact>,
+    verified: bool,
 }
 
 struct Joblog {
@@ -126,8 +130,9 @@ pub enum ApplyMsg {
     ToggleApply,
     Delivered {
         read: u64,
-        answer: Arc<Result<(ApplicationDelivery, Option<MailOverview>), String>>,
+        answer: Arc<Result<(ApplicationDelivery, Option<MailOverview>, Option<Contact>), String>>,
     },
+    ToggleVerified,
     DeliveryLine(usize, String),
     DeliveryArea(usize, text_editor::Action),
     CopyDelivery(usize),
@@ -241,7 +246,8 @@ impl Applying {
             move |context| async move {
                 let delivery = match_service::application_delivery(&context, id).await?;
                 let mail = mail_service::overview(&context).await.ok();
-                Ok::<_, crate::service_error::ServiceError>((delivery, mail))
+                let contact = profile::contact(context.db()).await.ok().flatten();
+                Ok::<_, crate::service_error::ServiceError>((delivery, mail, contact))
             },
             move |answer| ApplyMsg::Delivered {
                 read,
@@ -289,13 +295,18 @@ impl Applying {
                 self.apply_reading = false;
                 let kept = std::mem::take(&mut self.apply_lines_kept);
                 self.apply = Some(match answer.as_ref() {
-                    Ok((delivery, mail)) => {
-                        let mut shown = Delivery::new(delivery.clone(), mail.as_ref(), application);
+                    Ok((delivery, mail, contact)) => {
+                        let mut shown = Delivery::new(delivery.clone(), mail.as_ref(), contact.clone(), application);
                         shown.with_lines(kept);
                         Ok(shown)
                     }
                     Err(why) => Err(why.clone()),
                 });
+            }
+            ApplyMsg::ToggleVerified => {
+                if let Some(delivery) = self.delivery_mut() {
+                    delivery.verified = !delivery.verified;
+                }
             }
             ApplyMsg::DeliveryLine(n, line) => {
                 if let Some(Value::Line(value)) = self.delivery_mut().and_then(|d| d.values.get_mut(n)) {
@@ -601,7 +612,12 @@ fn field_of<'a>(panel: &'a JoblogPanel, name: &str) -> Option<&'a PanelField> {
 }
 
 impl Delivery {
-    fn new(delivery: ApplicationDelivery, mail: Option<&MailOverview>, application: Option<String>) -> Self {
+    fn new(
+        delivery: ApplicationDelivery,
+        mail: Option<&MailOverview>,
+        contact: Option<Contact>,
+        application: Option<String>,
+    ) -> Self {
         let values = delivery
             .fields
             .iter()
@@ -624,6 +640,8 @@ impl Delivery {
             drafting: false,
             checking_replies: false,
             replies: None,
+            contact,
+            verified: false,
         };
         shown.with_application(application);
         shown
@@ -790,7 +808,12 @@ fn chosen(field: &PanelField) -> &'static str {
 }
 
 /// The Apply and Jobnet joblog sections, each opened by its heading's button.
-pub fn view(applying: &Applying, busy: bool) -> Element<'_, ApplyMsg> {
+pub fn view<'a>(
+    applying: &'a Applying,
+    busy: bool,
+    application: Option<String>,
+    resume: Option<String>,
+) -> Element<'a, ApplyMsg> {
     let apply_heading = match &applying.apply {
         Some(Ok(delivery)) => delivery.delivery.heading,
         _ => "Apply",
@@ -805,7 +828,7 @@ pub fn view(applying: &Applying, busy: bool) -> Element<'_, ApplyMsg> {
         view = view.push(match &applying.apply {
             None => widgets::caption("Reading…"),
             Some(Err(why)) => widgets::message_bar(Health::Attention, why.as_str()),
-            Some(Ok(delivery)) => delivery_view(delivery, busy),
+            Some(Ok(delivery)) => delivery_view(delivery, busy, application.as_deref(), resume.as_deref()),
         });
     }
     view = view.push(opener(
@@ -843,7 +866,12 @@ fn opener<'a>(title: &'a str, under: &'a str, open: bool, toggle: ApplyMsg) -> E
     )
 }
 
-fn delivery_view(delivery: &Delivery, busy: bool) -> Element<'_, ApplyMsg> {
+fn delivery_view<'a>(
+    delivery: &'a Delivery,
+    busy: bool,
+    application: Option<&str>,
+    resume: Option<&str>,
+) -> Element<'a, ApplyMsg> {
     let d = &delivery.delivery;
     let mut body = Column::new().spacing(GAP);
     if !d.intro.is_empty() {
@@ -901,6 +929,58 @@ fn delivery_view(delivery: &Delivery, busy: bool) -> Element<'_, ApplyMsg> {
     for missing in &d.missing {
         body = body.push(widgets::caption(missing.as_str()));
     }
+    let body_text = delivery.field_value(BODY);
+    let current_app = if !body_text.trim().is_empty() {
+        Some(body_text.as_str())
+    } else {
+        application
+    };
+    let to_email = delivery.field_value(TO);
+    let employer_email = (!to_email.trim().is_empty()).then_some(to_email.trim());
+    let reports = document_check::scan_both(current_app, resume, delivery.contact.as_ref(), employer_email);
+    let needs_verification = !reports.is_empty();
+    let can_send = !needs_verification || delivery.verified;
+    if needs_verification {
+        let mut check_col = Column::new().spacing(4);
+        let warnings: usize = reports.iter().map(|(_, r)| r.warnings()).sum();
+        let hints: usize = reports.iter().map(|(_, r)| r.hints()).sum();
+        let heading = if warnings == 0 && hints == 0 {
+            "Pre-send check: no automatic pitfalls found — review your résumé and application before sending.".to_string()
+        } else {
+            format!("Pre-send check: {warnings} warning(s), {hints} hint(s) across your drafts:")
+        };
+        let heading_health = if warnings > 0 { Health::Attention } else { Health::Neutral };
+        check_col = check_col.push(
+            text(heading)
+                .font(style::semibold())
+                .size(style::CAPTION_SIZE)
+                .style(style::health_text(heading_health)),
+        );
+        for (kind, report) in &reports {
+            let doc_name = if *kind == RESUME { "Tailored résumé" } else { "Job application" };
+            for finding in &report.findings {
+                let mark = if finding.severity == Severity::Warning { "!" } else { "•" };
+                let finding_health = if finding.severity == Severity::Warning {
+                    Health::Attention
+                } else {
+                    Health::Neutral
+                };
+                check_col = check_col.push(
+                    text(format!("[{mark}] {doc_name} · {}: {}", finding.category, finding.message))
+                        .size(style::CAPTION_SIZE)
+                        .style(style::health_text(finding_health)),
+                );
+            }
+        }
+        check_col = check_col.push(
+            checkbox(delivery.verified)
+                .label("I have reviewed the résumé and application before sending")
+                .on_toggle(|_| ApplyMsg::ToggleVerified)
+                .size(16)
+                .text_size(style::BODY_SIZE),
+        );
+        body = body.push(container(check_col).padding(10).width(Fill).style(style::card));
+    }
     if d.by == EMAIL {
         if delivery.supports_attachments {
             let draft_label = if delivery.drafting {
@@ -911,14 +991,14 @@ fn delivery_view(delivery: &Delivery, busy: bool) -> Element<'_, ApplyMsg> {
             let mut actions = row![
                 button(text(draft_label).size(style::BODY_SIZE))
                     .style(style::primary_button)
-                    .on_press_maybe((!busy && !delivery.drafting).then_some(ApplyMsg::CreateDraft)),
+                    .on_press_maybe((!busy && !delivery.drafting && can_send).then_some(ApplyMsg::CreateDraft)),
             ]
             .spacing(8);
             if let Some(open) = &d.open {
                 actions = actions.push(
                     button(text(open.label).size(style::BODY_SIZE))
                         .style(style::standard_button)
-                        .on_press(ApplyMsg::OpenEmail),
+                        .on_press_maybe(can_send.then_some(ApplyMsg::OpenEmail)),
                 );
             }
             body = body.push(actions).push(widgets::caption(format!(
@@ -930,7 +1010,7 @@ fn delivery_view(delivery: &Delivery, busy: bool) -> Element<'_, ApplyMsg> {
                 body = body.push(
                     button(text(open.label).size(style::BODY_SIZE))
                         .style(style::primary_button)
-                        .on_press(ApplyMsg::OpenEmail),
+                        .on_press_maybe(can_send.then_some(ApplyMsg::OpenEmail)),
                 );
             }
             body = body.push(widgets::caption(
@@ -941,7 +1021,7 @@ fn delivery_view(delivery: &Delivery, busy: bool) -> Element<'_, ApplyMsg> {
         body = body.push(
             button(text(open.label).size(style::BODY_SIZE))
                 .style(style::primary_button)
-                .on_press(ApplyMsg::OpenLink(open.href.clone())),
+                .on_press_maybe(can_send.then_some(ApplyMsg::OpenLink(open.href.clone()))),
         );
     }
     if delivery.supports_inbox {
@@ -1282,7 +1362,7 @@ mod tests {
             links: Vec::new(),
             links_hint: "",
         };
-        let mut shown = Delivery::new(delivery, None, Some("Edited".into()));
+        let mut shown = Delivery::new(delivery, None, None, Some("Edited".into()));
         assert_eq!(shown.values[0].text(), "Saved");
         assert_eq!(shown.values[1].text(), "Edited");
         shown.with_application(Some("Edited again".into()));
@@ -1293,7 +1373,7 @@ mod tests {
         assert_eq!(shown.mailto(), "mailto:?subject=Ny%20overskrift");
         // Read again after writing: the subject as edited stays.
         let kept = shown.lines();
-        let mut again = Delivery::new(shown.delivery.clone(), None, None);
+        let mut again = Delivery::new(shown.delivery.clone(), None, None, None);
         again.with_lines(kept);
         assert_eq!(again.values[0].text(), "Ny overskrift");
         assert_eq!(again.values[1].text(), "Saved");

@@ -39,7 +39,8 @@ use crate::matches::reject_reason::{self, Rejection};
 use crate::matches::saved_match_row::SavedMatchRow;
 use crate::matches::still_open;
 use crate::matches::verdict_row::VerdictRow;
-use crate::profile;
+use crate::preferences;
+use crate::profile::{self, Contact};
 use crate::service_error::{ErrorKind, ServiceError};
 use crate::task_manager::TaskRow;
 use crate::task_manager::running_work::WorkKind;
@@ -196,6 +197,8 @@ pub struct State {
     watching: bool,
     /// The calls and notes of the saved match open on its page.
     recordings: Recordings,
+    /// Candidate profile contact details used by the pre-send document scanner.
+    profile_contact: Option<Contact>,
 }
 
 impl Default for State {
@@ -220,6 +223,7 @@ impl Default for State {
             questions: 0,
             watching: false,
             recordings: Recordings::default(),
+            profile_contact: None,
         }
     }
 }
@@ -239,6 +243,12 @@ pub(super) type Picked = Option<(String, String)>;
 pub enum Msg {
     Go(Page),
     ProfileRead(Result<Option<String>, String>),
+    ProfileContactRead(Option<Contact>),
+    ExternalEdited {
+        id: i64,
+        kind: &'static str,
+        result: Result<String, String>,
+    },
     UseOwnCv(bool),
     CvEdit(text_editor::Action),
     JobEdit(text_editor::Action),
@@ -376,6 +386,21 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                 state.said = Some((Health::Attention, format!("Your profile couldn't be read: {why}")));
             }
         },
+        Msg::ProfileContactRead(contact) => state.profile_contact = contact,
+        Msg::ExternalEdited { id, kind, result } => {
+            state.busy = false;
+            match result {
+                Ok(updated) => {
+                    for shown in results_of(state, id) {
+                        if let Some(docs) = shown.docs.as_mut() {
+                            docs.replace_text(kind, &updated);
+                        }
+                    }
+                    state.said = Some((Health::Ready, "Updated draft from your external editor.".into()));
+                }
+                Err(why) => state.said = Some((Health::Attention, why)),
+            }
+        }
         Msg::UseOwnCv(own) => state.cv.own = own,
         Msg::CvEdit(action) => state.cv.text.perform(action),
         Msg::JobEdit(action) => state.job.perform(action),
@@ -952,6 +977,10 @@ fn go(state: &mut State, page: Page, runner: &Runner) -> Task<Msg> {
                         result: result.and_then(|result| result.map_err(|e| e.message)),
                     },
                 ),
+                runner.run(
+                    |context| async move { profile::contact(context.db()).await.ok().flatten() },
+                    |contact| Msg::ProfileContactRead(contact.ok().flatten()),
+                ),
                 state.recordings.open(id, runner).map(Msg::Recordings),
             ])
         }
@@ -1441,6 +1470,24 @@ fn document(state: &mut State, id: i64, msg: DocMsg, runner: &Runner) -> Task<Ms
             let edited = docs.text_of(kind, None).unwrap_or_default();
             save_pdf(state, id, kind, edited, version, runner)
         }
+        DocMsg::EditExternal(kind) => {
+            let current = docs.text_of(kind, None).unwrap_or_default();
+            state.busy = true;
+            state.said = Some((Health::Neutral, "Opened draft in your preferred editor…".into()));
+            runner.run(
+                move |context| async move {
+                    let editor = preferences::preferred_editor(context.db()).await;
+                    tokio::task::spawn_blocking(move || preferences::edit_text_from_gui(&current, ".txt", &editor))
+                        .await
+                        .map_err(|e| format!("Editor task failed: {e}"))?
+                },
+                move |res| Msg::ExternalEdited {
+                    id,
+                    kind,
+                    result: res.and_then(|res| res),
+                },
+            )
+        }
         DocMsg::Open(match_id) => go(state, Page::Saved(match_id), runner),
         DocMsg::OpenLanguageModels => Task::done(Msg::ShowLanguageModels),
         msg => {
@@ -1792,6 +1839,7 @@ fn new_view(state: &State) -> Element<'_, Msg> {
             shown,
             state.busy,
             &state.working,
+            state.profile_contact.as_ref(),
             job_post_button(&shown.result.job_url),
         ));
     }
@@ -2067,7 +2115,7 @@ fn saved_view(state: &State) -> Element<'_, Msg> {
         None => widgets::note("Reading the match…"),
         Some(Err(why)) => widgets::message_bar(Health::Attention, why.as_str()),
         Some(Ok(shown)) => column![
-            result_view(shown, state.busy, &state.working, None),
+            result_view(shown, state.busy, &state.working, state.profile_contact.as_ref(), None),
             recordings_card::view(&state.recordings).map(Msg::Recordings),
         ]
         .spacing(GAP * 1.5)
@@ -2083,6 +2131,7 @@ fn result_view<'a>(
     shown: &'a Shown,
     busy: bool,
     working: &'a Working,
+    contact: Option<&'a Contact>,
     job_post: Option<Element<'a, Msg>>,
 ) -> Element<'a, Msg> {
     let result = &shown.result;
@@ -2195,13 +2244,15 @@ fn result_view<'a>(
     if let (Some(docs), Some(id)) = (&shown.docs, result.saved_id) {
         view = view.push(widgets::section(
             "Application and résumé",
-            documents::view(docs, busy, working).map(move |msg| Msg::Doc(id, msg)),
+            documents::view(docs, busy, working, contact).map(move |msg| Msg::Doc(id, msg)),
         ));
     }
     if let Some(applying) = &shown.applying {
         let id = applying.id();
         let sections = applying.view();
-        view = view.push(apply::view(applying, busy).map(move |msg| Msg::Apply(id, sections, msg)));
+        let application = shown.docs.as_ref().and_then(|docs| docs.text_of(APPLICATION, None));
+        let resume = shown.docs.as_ref().and_then(|docs| docs.text_of(RESUME, None));
+        view = view.push(apply::view(applying, busy, application, resume).map(move |msg| Msg::Apply(id, sections, msg)));
     }
     view.into()
 }

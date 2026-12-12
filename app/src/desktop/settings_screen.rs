@@ -19,6 +19,8 @@ pub struct State {
     auto_write_top: String,
     pdf_save_dir: String,
     pdf_status: Option<(Health, String)>,
+    preferred_editor: String,
+    editor_status: Option<(Health, String)>,
     loaded: bool,
     busy: bool,
     status: Option<(Health, String)>,
@@ -27,7 +29,7 @@ pub struct State {
 #[derive(Clone)]
 pub enum Msg {
     Load,
-    Loaded(Result<(i64, String), String>),
+    Loaded(Result<(i64, String, String), String>),
     EditAutoWriteTop(String),
     SaveAutoWriteTop,
     SavedAutoWriteTop(Result<i64, String>),
@@ -37,6 +39,10 @@ pub enum Msg {
     SavePdfSaveDir,
     ResetPdfSaveDir,
     SavedPdfSaveDir(Result<String, String>),
+    EditPreferredEditor(String),
+    SavePreferredEditor,
+    ResetPreferredEditor,
+    SavedPreferredEditor(Result<String, String>),
 }
 
 pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
@@ -49,7 +55,8 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                         .await
                         .map_err(|e| e.to_string())?;
                     let pdf_dir = preferences::pdf_save_dir(context.db()).await.display().to_string();
-                    Ok((limit, pdf_dir))
+                    let editor = preferences::preferred_editor(context.db()).await;
+                    Ok((limit, pdf_dir, editor))
                 },
                 |answer| Msg::Loaded(answer.and_then(|r| r)),
             );
@@ -57,9 +64,10 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
         Msg::Loaded(result) => {
             state.busy = false;
             match result {
-                Ok((limit, pdf_dir)) => {
+                Ok((limit, pdf_dir, editor)) => {
                     state.auto_write_top = limit.to_string();
                     state.pdf_save_dir = pdf_dir;
+                    state.preferred_editor = editor;
                     state.loaded = true;
                 }
                 Err(why) => state.status = Some((Health::Attention, why)),
@@ -173,6 +181,50 @@ pub fn update(state: &mut State, msg: Msg, runner: &Runner) -> Task<Msg> {
                     state.pdf_status = Some((Health::Ready, format!("Saved. PDFs default to {path}.")));
                 }
                 Err(why) => state.pdf_status = Some((Health::Attention, why)),
+            }
+        }
+        Msg::EditPreferredEditor(value) => {
+            state.preferred_editor = value;
+            state.editor_status = None;
+        }
+        Msg::SavePreferredEditor if !state.busy => {
+            let typed = state.preferred_editor.clone();
+            if let Err(why) = preferences::parse_preferred_editor(&typed) {
+                state.editor_status = Some((Health::Attention, why));
+                return Task::none();
+            }
+            state.busy = true;
+            state.editor_status = None;
+            return runner.run(
+                move |context| async move {
+                    preferences::save_preferred_editor(context.db(), &typed)
+                        .await
+                        .map_err(|e| e.message)
+                },
+                |answer| Msg::SavedPreferredEditor(answer.and_then(|r| r)),
+            );
+        }
+        Msg::ResetPreferredEditor if !state.busy => {
+            state.busy = true;
+            state.editor_status = None;
+            return runner.run(
+                |context| async move {
+                    preferences::save_preferred_editor(context.db(), "")
+                        .await
+                        .map_err(|e| e.message)
+                },
+                |answer| Msg::SavedPreferredEditor(answer.and_then(|r| r)),
+            );
+        }
+        Msg::SavedPreferredEditor(result) => {
+            state.busy = false;
+            match result {
+                Ok(editor) => {
+                    state.preferred_editor = editor.clone();
+                    state.loaded = true;
+                    state.editor_status = Some((Health::Ready, format!("Saved. External editor set to {editor}.")));
+                }
+                Err(why) => state.editor_status = Some((Health::Attention, why)),
             }
         }
         _ => {}
@@ -294,6 +346,37 @@ pub fn view<'a>(context: &'a Context, state: &'a State, update: &'a updates::Sta
     if let Some((health, message)) = &state.pdf_status {
         pdf_export = pdf_export.push(widgets::message_bar(*health, message.as_str()));
     }
+    let default_editor_hint = preferences::default_preferred_editor();
+    let mut editor_card = column![
+        text("Preferred editor")
+            .font(style::semibold())
+            .size(style::BODY_SIZE),
+        row![
+            text_input(&default_editor_hint, &state.preferred_editor)
+                .on_input(|v| Message::Settings(Msg::EditPreferredEditor(v)))
+                .on_submit(Message::Settings(Msg::SavePreferredEditor))
+                .size(style::BODY_SIZE)
+                .padding(8)
+                .width(Fill)
+                .style(style::text_field),
+            button(text("Save").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && state.loaded).then_some(Message::Settings(Msg::SavePreferredEditor))),
+            button(text("Reset").size(style::BODY_SIZE))
+                .style(style::standard_button)
+                .on_press_maybe((!state.busy && state.loaded).then_some(Message::Settings(Msg::ResetPreferredEditor))),
+        ]
+        .spacing(8)
+        .align_y(Center),
+        text("Editor used when reviewing or polishing applications and résumés (e.g. nvim, hx, code --wait; defaults to $VISUAL / $EDITOR).")
+            .size(style::CAPTION_SIZE)
+            .style(style::secondary),
+    ]
+    .spacing(6)
+    .padding([12.0, CARD_PADDING]);
+    if let Some((health, message)) = &state.editor_status {
+        editor_card = editor_card.push(widgets::message_bar(*health, message.as_str()));
+    }
     let database = if context.database.path.is_empty() {
         "In memory".to_string()
     } else {
@@ -319,6 +402,8 @@ pub fn view<'a>(context: &'a Context, state: &'a State, update: &'a updates::Sta
         container(scan_writing).width(Fill).style(style::card),
         text("PDF exports").font(style::semibold()).size(style::SECTION_SIZE),
         container(pdf_export).width(Fill).style(style::card),
+        text("Document editor").font(style::semibold()).size(style::SECTION_SIZE),
+        container(editor_card).width(Fill).style(style::card),
         text("Your data").font(style::semibold()).size(style::SECTION_SIZE),
         container(data).width(Fill).style(style::card),
     ]

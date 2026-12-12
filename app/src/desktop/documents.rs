@@ -20,12 +20,14 @@ use super::widgets::{self, CARD_PADDING};
 use crate::context::Context;
 use crate::dashboard::Health;
 use crate::matches::document_box::{DocumentBox, RESUME};
+use crate::matches::document_check::{self, ReviewReport, Severity};
 use crate::matches::document_question::{Answer, Question};
 use crate::matches::document_writer::{By, Comment, Revision, Said};
 use crate::matches::match_documents::MatchDocuments;
 use crate::matches::match_service::{self, WriteAnswer};
 use crate::matches::resume_comparison::ResumeComparison;
 use crate::matches::text_changes::{self, Change};
+use crate::profile::Contact;
 use crate::service_error::{ErrorKind, ServiceError};
 
 /// The notes box's height.
@@ -72,6 +74,8 @@ struct DocBox {
     changes: Option<Vec<Change>>,
     /// The changes are shown.
     changes_open: bool,
+    /// Marked as reviewed by the user in this session.
+    verified: bool,
 }
 
 /// A comment thread on a passage, as shown.
@@ -97,6 +101,7 @@ impl DocBox {
             revising_from: None,
             changes: None,
             changes_open: false,
+            verified: false,
         }
     }
 
@@ -376,6 +381,7 @@ impl Docs {
                             revising_from: old.revising_from.take(),
                             changes: old.changes.take(),
                             changes_open: old.changes_open,
+                            verified: old.verified,
                             doc,
                         }
                     }
@@ -388,6 +394,14 @@ impl Docs {
             .collect();
         if let Some(comparison) = &answer.comparison {
             self.comparison = Some(comparison.clone());
+        }
+    }
+
+    /// Replaces kind's edited text (for example after editing in an external editor).
+    pub fn replace_text(&mut self, kind: &str, updated: &str) {
+        if let Some(doc) = self.box_of_mut(kind) {
+            doc.text = text_editor::Content::with_text(updated);
+            doc.highlighted.clear();
         }
     }
 
@@ -429,11 +443,17 @@ impl Docs {
                     doc.versions_open = !doc.versions_open;
                 }
             }
+            DocMsg::ToggleVerified(kind) => {
+                if let Some(doc) = self.box_of_mut(kind) {
+                    doc.verified = !doc.verified;
+                }
+            }
             DocMsg::Write(kind) => self.confirming = Some(kind),
             DocMsg::CancelWrite => self.confirming = None,
             // The screen's (matching): they run work or go somewhere.
             DocMsg::Copy(..)
             | DocMsg::SavePdf(..)
+            | DocMsg::EditExternal(_)
             | DocMsg::Open(_)
             | DocMsg::OpenLanguageModels
             | DocMsg::Ask(..)
@@ -468,6 +488,10 @@ pub enum DocMsg {
     Copy(&'static str, Option<i64>),
     /// Save kind's text, or its earlier version's, as a PDF.
     SavePdf(&'static str, Option<i64>),
+    /// Open kind's text in the user's preferred external editor.
+    EditExternal(&'static str),
+    /// Toggle whether the user marked kind as reviewed before sending.
+    ToggleVerified(&'static str),
     /// Open a saved match: the tailored résumé's.
     Open(i64),
     OpenLanguageModels,
@@ -505,7 +529,12 @@ pub async fn save_pdf(
 
 /// The panel; working: the window's writing and questions in the task manager, shown in the box
 /// they are for.
-pub fn view<'a>(docs: &'a Docs, busy: bool, working: &'a Working) -> Element<'a, DocMsg> {
+pub fn view<'a>(
+    docs: &'a Docs,
+    busy: bool,
+    working: &'a Working,
+    contact: Option<&'a Contact>,
+) -> Element<'a, DocMsg> {
     if !docs.error.is_empty() {
         return widgets::message_bar(Health::Attention, docs.error.as_str());
     }
@@ -526,12 +555,20 @@ pub fn view<'a>(docs: &'a Docs, busy: bool, working: &'a Working) -> Element<'a,
         ));
     for doc in &docs.boxes {
         let working = docs.box_working(doc.doc.kind).then_some(working);
-        panel = panel.push(widgets::divider()).push(box_view(docs, doc, busy, working));
+        panel = panel
+            .push(widgets::divider())
+            .push(box_view(docs, doc, busy, working, contact));
     }
     container(panel).padding(CARD_PADDING).width(Fill).into()
 }
 
-fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a Working>) -> Element<'a, DocMsg> {
+fn box_view<'a>(
+    docs: &'a Docs,
+    doc: &'a DocBox,
+    busy: bool,
+    working: Option<&'a Working>,
+    contact: Option<&'a Contact>,
+) -> Element<'a, DocMsg> {
     let d = &doc.doc;
     let kind = d.kind;
     let mut body = column![text(d.title).font(style::semibold()).size(style::SECTION_SIZE)].spacing(8);
@@ -574,6 +611,11 @@ fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a
     if written {
         actions = actions
             .push(
+                button(text("Edit in editor…").size(style::BODY_SIZE))
+                    .style(style::standard_button)
+                    .on_press_maybe((!busy).then_some(DocMsg::EditExternal(kind))),
+            )
+            .push(
                 button(text("Copy to clipboard").size(style::BODY_SIZE))
                     .style(style::standard_button)
                     .on_press(DocMsg::Copy(kind, None)),
@@ -585,6 +627,11 @@ fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a
             );
     }
     body = body.push(actions);
+    if written {
+        let employer_email = d.send_to.as_ref().map(|s| s.email.as_str());
+        let report = document_check::scan(kind, &doc.edited(), contact, employer_email);
+        body = body.push(pre_send_check_view(kind, &report, doc.verified));
+    }
     if let Some(step) = docs.writing_step(kind) {
         body = body.push(widgets::message_bar(
             Health::Neutral,
@@ -670,6 +717,54 @@ fn box_view<'a>(docs: &'a Docs, doc: &'a DocBox, busy: bool, working: Option<&'a
         }
     }
     body.into()
+}
+
+/// Live pre-send pitfall scanner & verification bar for a written application or tailored résumé.
+fn pre_send_check_view(kind: &'static str, report: &ReviewReport, verified: bool) -> Element<'static, DocMsg> {
+    let summary_text = if !report.is_clean() {
+        format!("Pre-send check: {}", report.summary())
+    } else if verified {
+        "Checked in this session.".to_string()
+    } else {
+        "Reminder: review skills, dates, and phrasing before sending.".to_string()
+    };
+    let summary_health = if report.warnings() > 0 {
+        Health::Attention
+    } else if verified && report.is_clean() {
+        Health::Ready
+    } else {
+        Health::Neutral
+    };
+    let mut col = Column::new().spacing(4).push(
+        row![
+            text(summary_text)
+                .font(style::semibold())
+                .size(style::CAPTION_SIZE)
+                .style(style::health_text(summary_health))
+                .width(Fill),
+            button(
+                text(if verified { "✓ Checked" } else { "Mark as checked" }).size(style::CAPTION_SIZE)
+            )
+            .style(style::standard_button)
+            .on_press(DocMsg::ToggleVerified(kind)),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    );
+    for finding in &report.findings {
+        let mark = if finding.severity == Severity::Warning { "!" } else { "•" };
+        let finding_health = if finding.severity == Severity::Warning {
+            Health::Attention
+        } else {
+            Health::Neutral
+        };
+        col = col.push(
+            text(format!("[{mark}] {}: {}", finding.category, finding.message))
+                .size(style::CAPTION_SIZE)
+                .style(style::health_text(finding_health)),
+        );
+    }
+    container(col).padding(10).width(Fill).style(style::card).into()
 }
 
 /// A written box's review: what the last revision changed, the highlighted text to comment on,

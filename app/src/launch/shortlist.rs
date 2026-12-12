@@ -10,6 +10,7 @@ use jobfinder::mail::service::{self as mail_service, ApplicationDraftRequest};
 use jobfinder::matches::application_delivery::{self, EMAIL};
 use jobfinder::matches::cvr::{self, CvrAddress};
 use jobfinder::matches::document_box::{APPLICATION, DocumentBox, RESUME};
+use jobfinder::matches::document_check::{self, ReviewReport, Severity};
 use jobfinder::matches::document_question::Question;
 use jobfinder::matches::document_writer::{By, Comment, Revision, Said};
 use jobfinder::matches::joblog;
@@ -24,7 +25,8 @@ use jobfinder::matches::resume_comparison::ResumeComparison;
 use jobfinder::matches::still_open;
 use jobfinder::matches::text_changes::{self, Change};
 use jobfinder::matches::verdict_row::VerdictRow;
-use jobfinder::profile;
+use jobfinder::preferences;
+use jobfinder::profile::{self, Contact};
 use jobfinder::recordings::recording_service;
 use jobfinder::task_manager::running_work::{Stopped, WorkKind};
 
@@ -1285,6 +1287,7 @@ struct DocEntry {
     edited: String,
     threads: Vec<Comment>,
     last_changes: Option<Vec<Change>>,
+    verified: bool,
 }
 
 impl DocSession {
@@ -1307,6 +1310,7 @@ impl DocSession {
                     doc,
                     threads: Vec::new(),
                     last_changes: None,
+                    verified: false,
                 })
                 .collect(),
             comparison: None,
@@ -1326,6 +1330,7 @@ impl DocSession {
                 if existing.doc.written_at != fresh.written_at {
                     existing.edited = fresh.text.clone();
                     existing.doc = fresh.clone();
+                    existing.verified = false;
                 }
             }
         }
@@ -1348,6 +1353,7 @@ impl DocSession {
                     }
                     existing.edited = fresh.text.clone();
                     existing.doc = fresh.clone();
+                    existing.verified = false;
                 } else {
                     existing.doc.off = fresh.off;
                     existing.doc.off_note = fresh.off_note.clone();
@@ -1698,8 +1704,10 @@ async fn single_document_menu(
     idx: usize,
 ) -> Result<DocNav, String> {
     let mut notice: Option<(Tone, String)> = None;
+    let contact = profile::contact(context.db()).await.ok().flatten();
 
     loop {
+        let editor = preferences::preferred_editor(context.db()).await;
         let completed = session.drain_finished_for_match(context, id, None, None);
         if !completed.is_empty()
             && let Ok(fresh) = match_service::saved_result(context, id).await
@@ -1767,6 +1775,16 @@ async fn single_document_menu(
             );
             println!();
         }
+        let employer_email: Option<String> = entry.doc.send_to.as_ref().map(|s| s.email.clone());
+        let review_report = if has_text {
+            document_check::scan(kind, &entry.edited, contact.as_ref(), employer_email.as_deref())
+        } else {
+            ReviewReport::default()
+        };
+        if has_text {
+            render_review_notice(title, &review_report, entry.verified);
+            println!();
+        }
 
         #[derive(Clone, Copy)]
         enum Action {
@@ -1775,6 +1793,7 @@ async fn single_document_menu(
             Write,
             EditGum,
             EditExternal,
+            ToggleVerified,
             Copy,
             SavePdf,
             ReviewThreads,
@@ -1808,8 +1827,19 @@ async fn single_document_menu(
             ));
         }
         if has_text {
-            options.push(Choice::new(Action::EditExternal, "Edit in $EDITOR…"));
+            options.push(Choice::new(
+                Action::EditExternal,
+                format!("Edit in {}…", ui::fit_width(&editor, 28)),
+            ));
             options.push(Choice::new(Action::EditGum, "Edit inline…"));
+            options.push(Choice::new(
+                Action::ToggleVerified,
+                if entry.verified {
+                    "✓ Marked as checked (uncheck)"
+                } else {
+                    "Mark as checked (reviewed before sending)"
+                },
+            ));
             options.push(Choice::new(Action::Copy, "Copy to clipboard"));
             options.push(Choice::new(Action::SavePdf, "Save as PDF…"));
             let thread_label = if entry.threads.is_empty() {
@@ -1879,10 +1909,10 @@ async fn single_document_menu(
             }
             Action::EditExternal => {
                 let current = session.boxes[idx].edited.clone();
-                match ui::edit_in_editor(&current, ".txt") {
+                match ui::edit_in_editor_with(&current, ".txt", Some(&editor)) {
                     Ok(updated) => {
                         session.boxes[idx].edited = updated;
-                        notice = Some((Tone::Ok, "Updated text in session.".into()));
+                        notice = Some((Tone::Ok, format!("Updated text from {editor}.")));
                     }
                     Err(Abort::Back) => {}
                     Err(Abort::Later) => return Ok(DocNav::Back(None)),
@@ -1901,7 +1931,25 @@ async fn single_document_menu(
                     Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
                 }
             }
+            Action::ToggleVerified => {
+                session.boxes[idx].verified = !session.boxes[idx].verified;
+                notice = Some(if session.boxes[idx].verified {
+                    (Tone::Ok, format!("{title} marked as checked."))
+                } else {
+                    (Tone::Muted, format!("{title} marked as unverified."))
+                });
+            }
             Action::Copy => {
+                if !confirm_single_doc_before_action(
+                    "copying",
+                    title,
+                    &mut session.boxes[idx],
+                    contact.as_ref(),
+                    employer_email.as_deref(),
+                    &editor,
+                )? {
+                    continue;
+                }
                 let text = session.boxes[idx].edited.clone();
                 match ui::copy_to_clipboard(&text) {
                     Ok(_) => notice = Some((Tone::Ok, "Copied to clipboard.".into())),
@@ -1909,6 +1957,16 @@ async fn single_document_menu(
                 }
             }
             Action::SavePdf => {
+                if !confirm_single_doc_before_action(
+                    "saving PDF",
+                    title,
+                    &mut session.boxes[idx],
+                    contact.as_ref(),
+                    employer_email.as_deref(),
+                    &editor,
+                )? {
+                    continue;
+                }
                 let edited = session.boxes[idx].edited.clone();
                 if let Some(msg) = save_pdf_flow(context, id, kind, &edited, None).await? {
                     notice = Some((Tone::Ok, msg));
@@ -2347,6 +2405,206 @@ async fn save_pdf_flow(
     Ok(Some(format!("Saved PDF to {}.", chosen.display())))
 }
 
+fn render_review_notice(title: &str, report: &ReviewReport, verified: bool) {
+    if !report.is_clean() {
+        let tone = if report.warnings() > 0 { Tone::Warn } else { Tone::Accent };
+        ui::notice(tone, &format!("Pre-send check ({title}): {}", report.summary()));
+        for finding in &report.findings {
+            let mark = if finding.severity == Severity::Warning { "!" } else { "•" };
+            ui::paragraph(
+                &format!("  [{mark}] {}: {}", finding.category, finding.message),
+                if finding.severity == Severity::Warning {
+                    Tone::Warn
+                } else {
+                    Tone::Normal
+                },
+            );
+        }
+    } else if verified {
+        ui::notice(Tone::Ok, &format!("✓ {title} checked in this session."));
+    } else {
+        ui::notice(
+            Tone::Muted,
+            &format!("Reminder: review {title} for skills, dates, and Danish/English phrasing before sending."),
+        );
+    }
+}
+
+fn render_apply_review_banner(reports: &[(&'static str, ReviewReport)], verified: bool) {
+    let total_warnings: usize = reports.iter().map(|(_, r)| r.warnings()).sum();
+    let total_hints: usize = reports.iter().map(|(_, r)| r.hints()).sum();
+    if total_warnings == 0 && total_hints == 0 {
+        if verified {
+            ui::notice(Tone::Ok, "✓ Application & résumé verified before sending.");
+        } else {
+            ui::notice(
+                Tone::Accent,
+                "Pre-send check: no automatic pitfalls found — remember to review both résumé and application before sending.",
+            );
+        }
+        return;
+    }
+    let tone = if total_warnings > 0 { Tone::Warn } else { Tone::Accent };
+    ui::notice(
+        tone,
+        &format!("Pre-send check: {total_warnings} warning(s), {total_hints} hint(s) across your drafts:"),
+    );
+    for (kind, report) in reports {
+        for finding in &report.findings {
+            let mark = if finding.severity == Severity::Warning { "!" } else { "•" };
+            ui::paragraph(
+                &format!(
+                    "  [{mark}] {} · {}: {}",
+                    doc_label(kind),
+                    finding.category,
+                    finding.message
+                ),
+                if finding.severity == Severity::Warning {
+                    Tone::Warn
+                } else {
+                    Tone::Normal
+                },
+            );
+        }
+    }
+}
+
+fn confirm_single_doc_before_action(
+    action_gerund: &str,
+    title: &str,
+    entry: &mut DocEntry,
+    contact: Option<&Contact>,
+    employer_email: Option<&str>,
+    editor: &str,
+) -> Result<bool, String> {
+    loop {
+        let report = document_check::scan(entry.doc.kind, &entry.edited, contact, employer_email);
+        if entry.verified && report.is_clean() {
+            return Ok(true);
+        }
+        ui::draw_banner(Some(&format!("Verify {title} before {action_gerund}")));
+        render_review_notice(title, &report, entry.verified);
+        println!();
+        #[derive(Clone, Copy)]
+        enum Gate {
+            Edit,
+            Proceed,
+            Cancel,
+        }
+        let opts = vec![
+            Choice::new(Gate::Edit, format!("Open in {} to review & edit…", ui::fit_width(editor, 28))),
+            Choice::new(Gate::Proceed, format!("I've checked {title} — continue {action_gerund}")),
+            Choice::new(Gate::Cancel, "← Cancel"),
+        ];
+        match ui::choose("Pre-send verification", &opts, Some(0)) {
+            Ok(Gate::Edit) => match ui::edit_in_editor_with(&entry.edited, ".txt", Some(editor)) {
+                Ok(updated) => entry.edited = updated,
+                Err(Abort::Back | Abort::Later) => {}
+                Err(Abort::Error(err)) => return Err(err),
+            },
+            Ok(Gate::Proceed) => {
+                entry.verified = true;
+                return Ok(true);
+            }
+            Ok(Gate::Cancel) | Err(Abort::Back | Abort::Later) => return Ok(false),
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_apply_before_send(
+    action_gerund: &str,
+    fields: &[application_delivery::Field],
+    values: &mut [String],
+    edited_application: &mut Option<String>,
+    edited_resume: &mut Option<String>,
+    contact: Option<&Contact>,
+    employer_email: Option<&str>,
+    editor: &str,
+    verified: &mut bool,
+) -> Result<bool, String> {
+    loop {
+        let current_app = fields
+            .iter()
+            .zip(values.iter())
+            .find(|(f, _)| f.multiline)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .or(edited_application.as_deref());
+        let reports = document_check::scan_both(current_app, edited_resume.as_deref(), contact, employer_email);
+        let has_findings = reports.iter().any(|(_, r)| !r.is_clean());
+        if *verified && !has_findings {
+            return Ok(true);
+        }
+        if reports.is_empty() {
+            return Ok(true);
+        }
+
+        ui::draw_banner(Some(&format!("Verify documents before {action_gerund}")));
+        render_apply_review_banner(&reports, *verified);
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Gate {
+            EditApp,
+            EditResume,
+            Proceed,
+            Cancel,
+        }
+        let mut opts = Vec::new();
+        if current_app.is_some() {
+            opts.push(Choice::new(
+                Gate::EditApp,
+                format!("Review & edit application in {}…", ui::fit_width(editor, 28)),
+            ));
+        }
+        if edited_resume.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            opts.push(Choice::new(
+                Gate::EditResume,
+                format!("Review & edit résumé in {}…", ui::fit_width(editor, 28)),
+            ));
+        }
+        opts.push(Choice::new(
+            Gate::Proceed,
+            format!("I've checked the résumé & application — continue {action_gerund}"),
+        ));
+        opts.push(Choice::new(Gate::Cancel, "← Cancel"));
+
+        match ui::choose("Pre-send verification", &opts, Some(0)) {
+            Ok(Gate::EditApp) => {
+                let initial = current_app.unwrap_or("").to_string();
+                match ui::edit_in_editor_with(&initial, ".txt", Some(editor)) {
+                    Ok(updated) => {
+                        for (f, v) in fields.iter().zip(values.iter_mut()) {
+                            if f.multiline {
+                                *v = updated.clone();
+                            }
+                        }
+                        *edited_application = Some(updated);
+                    }
+                    Err(Abort::Back | Abort::Later) => {}
+                    Err(Abort::Error(err)) => return Err(err),
+                }
+            }
+            Ok(Gate::EditResume) => {
+                let initial = edited_resume.clone().unwrap_or_default();
+                match ui::edit_in_editor_with(&initial, ".txt", Some(editor)) {
+                    Ok(updated) => *edited_resume = Some(updated),
+                    Err(Abort::Back | Abort::Later) => {}
+                    Err(Abort::Error(err)) => return Err(err),
+                }
+            }
+            Ok(Gate::Proceed) => {
+                *verified = true;
+                return Ok(true);
+            }
+            Ok(Gate::Cancel) | Err(Abort::Back | Abort::Later) => return Ok(false),
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Apply Delivery (email draft, mailto, employer site, PDFs, profile links, replies)
 // ---------------------------------------------------------------------------
@@ -2355,13 +2613,26 @@ async fn apply_menu(
     context: &Arc<Context>,
     id: i64,
     heading: &str,
-    edited_application: Option<String>,
-    edited_resume: Option<String>,
+    mut edited_application: Option<String>,
+    mut edited_resume: Option<String>,
 ) -> Result<Option<String>, String> {
     let delivery = match_service::application_delivery(context, id)
         .await
         .map_err(|e| e.message)?;
     let mail_ov = mail_service::overview(context).await.ok();
+    let contact = profile::contact(context.db()).await.ok().flatten();
+    if (edited_application.is_none() || edited_resume.is_none())
+        && let Ok(saved) = match_service::saved_result(context, id).await
+        && let Some(docs) = saved.documents
+    {
+        for b in docs.boxes {
+            if b.kind == APPLICATION && edited_application.is_none() && !b.text.trim().is_empty() {
+                edited_application = Some(b.text);
+            } else if b.kind == RESUME && edited_resume.is_none() && !b.text.trim().is_empty() {
+                edited_resume = Some(b.text);
+            }
+        }
+    }
     let mut values: Vec<String> = delivery
         .fields
         .iter()
@@ -2376,6 +2647,7 @@ async fn apply_menu(
         })
         .collect();
     let mut notice: Option<(Tone, String)> = None;
+    let mut pre_send_verified = false;
 
     let (driver_label, supports_draft, supports_inbox) = match &mail_ov {
         Some(ov) if ov.status.available => (
@@ -2387,10 +2659,36 @@ async fn apply_menu(
     };
 
     loop {
+        let editor = preferences::preferred_editor(context.db()).await;
         ui::draw_banner(Some(&format!("{} · #{id} · {heading}", delivery.heading)));
         ui::paragraph(&delivery.intro, Tone::Muted);
         if !delivery.asks.is_empty() {
             ui::notice(Tone::Accent, &delivery.asks);
+        }
+        let employer_email: Option<String> = delivery
+            .fields
+            .iter()
+            .zip(&values)
+            .find(|(f, _)| f.id == "delivery-to")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let current_app = delivery
+            .fields
+            .iter()
+            .zip(&values)
+            .find(|(f, _)| f.multiline)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .or(edited_application.as_deref());
+        let reports = document_check::scan_both(
+            current_app,
+            edited_resume.as_deref(),
+            contact.as_ref(),
+            employer_email.as_deref(),
+        );
+        if !reports.is_empty() {
+            println!();
+            render_apply_review_banner(&reports, pre_send_verified);
         }
         println!();
         if let Some((tone, msg)) = notice.take() {
@@ -2465,6 +2763,19 @@ async fn apply_menu(
         match ui::choose(delivery.heading, &options, Some(0)) {
             Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
             Ok(Pick::CreateDraft) => {
+                if !confirm_apply_before_send(
+                    "creating the email draft",
+                    &delivery.fields,
+                    &mut values,
+                    &mut edited_application,
+                    &mut edited_resume,
+                    contact.as_ref(),
+                    employer_email.as_deref(),
+                    &editor,
+                    &mut pre_send_verified,
+                )? {
+                    continue;
+                }
                 let find = |fid: &str| {
                     delivery
                         .fields
@@ -2494,6 +2805,19 @@ async fn apply_menu(
                 }
             }
             Ok(Pick::OpenPrimary) => {
+                if !confirm_apply_before_send(
+                    "opening the application link",
+                    &delivery.fields,
+                    &mut values,
+                    &mut edited_application,
+                    &mut edited_resume,
+                    contact.as_ref(),
+                    employer_email.as_deref(),
+                    &editor,
+                    &mut pre_send_verified,
+                )? {
+                    continue;
+                }
                 let href = if delivery.by == EMAIL {
                     let find = |fid: &str| {
                         delivery
@@ -2557,12 +2881,18 @@ async fn apply_menu(
             }
             Ok(Pick::Field(idx)) => {
                 let field = &delivery.fields[idx];
-                let sub = vec![
-                    Choice::new(0, "Copy value to clipboard"),
-                    Choice::new(1, "Edit value"),
-                    Choice::new(2, "View full value"),
-                    Choice::new(3, "← Back"),
+                let mut sub = vec![
+                    Choice::new(0, "Copy value to clipboard".to_string()),
+                    Choice::new(1, "Edit inline".to_string()),
                 ];
+                if field.multiline {
+                    sub.push(Choice::new(
+                        4,
+                        format!("Edit in {}…", ui::fit_width(&editor, 28)),
+                    ));
+                }
+                sub.push(Choice::new(2, "View full value".to_string()));
+                sub.push(Choice::new(3, "← Back".to_string()));
                 match ui::choose(&field.label, &sub, Some(0)) {
                     Ok(0) => match ui::copy_to_clipboard(&values[idx]) {
                         Ok(_) => notice = Some((Tone::Ok, format!("Copied {}.", field.label))),
@@ -2575,9 +2905,22 @@ async fn apply_menu(
                             ui::input(&field.label, "", &values[idx], true)
                         };
                         if let Ok(val) = edited {
-                            values[idx] = val;
+                            values[idx] = val.clone();
+                            if field.multiline {
+                                edited_application = Some(val);
+                            }
                         }
                     }
+                    Ok(4) => match ui::edit_in_editor_with(&values[idx], ".txt", Some(&editor)) {
+                        Ok(val) => {
+                            values[idx] = val.clone();
+                            edited_application = Some(val);
+                            notice = Some((Tone::Ok, format!("Updated {} from {editor}.", field.label)));
+                        }
+                        Err(Abort::Back) => {}
+                        Err(Abort::Later) => return Ok(None),
+                        Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
+                    },
                     Ok(2) => {
                         let _ = ui::pager(&field.label, &values[idx]);
                     }
@@ -2589,6 +2932,21 @@ async fn apply_menu(
                 if !file.ready {
                     notice = Some((Tone::Warn, file.missing.to_string()));
                 } else {
+                    if (file.kind == APPLICATION || file.kind == RESUME)
+                        && !confirm_apply_before_send(
+                            "saving the PDF",
+                            &delivery.fields,
+                            &mut values,
+                            &mut edited_application,
+                            &mut edited_resume,
+                            contact.as_ref(),
+                            employer_email.as_deref(),
+                            &editor,
+                            &mut pre_send_verified,
+                        )?
+                    {
+                        continue;
+                    }
                     let edited = if file.kind == APPLICATION {
                         edited_application.as_deref().unwrap_or("")
                     } else if file.kind == RESUME {

@@ -879,8 +879,14 @@ pub(super) fn write_text_initial(header: &str, placeholder: &str, initial: &str)
     }
 }
 
-/// Edit text in the user's preferred terminal editor (`$VISUAL`, `$EDITOR`, `nano`, or `vi`).
+/// Edit text in the user's preferred terminal editor (`preferred`, else `$VISUAL`, `$EDITOR`,
+/// `nvim`, `nano`, or `vi`).
 pub(super) fn edit_in_editor(initial: &str, suffix: &str) -> UiResult<String> {
+    edit_in_editor_with(initial, suffix, None)
+}
+
+/// Edit text in an explicit editor command when provided, falling back to `default_preferred_editor`.
+pub(super) fn edit_in_editor_with(initial: &str, suffix: &str, preferred: Option<&str>) -> UiResult<String> {
     let mut temp = tempfile::Builder::new()
         .prefix("jobfinder-")
         .suffix(suffix)
@@ -889,14 +895,12 @@ pub(super) fn edit_in_editor(initial: &str, suffix: &str) -> UiResult<String> {
     temp.flush()?;
     let path = temp.path().to_path_buf();
 
-    let editor = std::env::var("VISUAL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "nano".into() });
-    let mut parts = editor.split_whitespace();
-    let program = parts.next().unwrap_or("vi");
-    let args: Vec<&str> = parts.collect();
+    let editor = preferred
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+        .unwrap_or_else(jobfinder::preferences::default_preferred_editor);
+    let (program, args) = jobfinder::preferences::split_editor_command(&editor);
 
     let status = Command::new(program)
         .args(&args)
