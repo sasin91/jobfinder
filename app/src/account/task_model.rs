@@ -20,7 +20,7 @@
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::account_model::{APPLICATION, JOB_EVALUATION, RESUME};
-use crate::llama::catalog::{GEMMA_4_E4B, QWEN3_4B};
+use crate::llama::catalog::{GEMMA_4_E4B, GRANITE_4_1_3B, MINISTRAL_3_8B};
 use crate::llm::LLAMA_CPP;
 
 /// What a task saves to run on its key's own model even when it has a default: not a model name
@@ -53,14 +53,14 @@ pub const READ_CV: Task = Task {
     name: "read_cv",
     use_: JOB_EVALUATION,
     label: "Reading CVs for the match",
-    llama_default: Some(QWEN3_4B),
+    llama_default: Some(MINISTRAL_3_8B),
 };
 
 pub const JUDGE: Task = Task {
     name: "judge",
     use_: JOB_EVALUATION,
     label: "Judging the match",
-    llama_default: Some(QWEN3_4B),
+    llama_default: Some(MINISTRAL_3_8B),
 };
 
 pub const APPLICATION_TASK: Task = Task {
@@ -74,7 +74,7 @@ pub const APPLICATION_FORM: Task = Task {
     name: "application_form",
     use_: APPLICATION,
     label: "Answering application form questions",
-    llama_default: Some(QWEN3_4B),
+    llama_default: Some(GRANITE_4_1_3B),
 };
 
 pub const RESUME_TASK: Task = Task {
@@ -190,13 +190,13 @@ mod tests {
     }
 
     #[test]
-    fn this_apps_own_model_reads_job_posts_on_gemma_and_judges_on_qwen3_4b() {
+    fn this_apps_own_model_reads_job_posts_on_gemma_and_judges_on_ministral() {
         let key_model = "Qwen3-8B-Q4_K_M.gguf";
         assert_eq!(model_for(&READ_JOB, LLAMA_CPP, key_model, ""), GEMMA_4_E4B);
-        assert_eq!(model_for(&READ_CV, LLAMA_CPP, key_model, ""), QWEN3_4B);
-        assert_eq!(model_for(&JUDGE, LLAMA_CPP, key_model, ""), QWEN3_4B);
+        assert_eq!(model_for(&READ_CV, LLAMA_CPP, key_model, ""), MINISTRAL_3_8B);
+        assert_eq!(model_for(&JUDGE, LLAMA_CPP, key_model, ""), MINISTRAL_3_8B);
         assert_eq!(model_for(&APPLICATION_TASK, LLAMA_CPP, key_model, ""), key_model);
-        assert_eq!(model_for(&APPLICATION_FORM, LLAMA_CPP, key_model, ""), QWEN3_4B);
+        assert_eq!(model_for(&APPLICATION_FORM, LLAMA_CPP, key_model, ""), GRANITE_4_1_3B);
         assert_eq!(model_for(&RESUME_TASK, LLAMA_CPP, "", ""), "");
     }
 
@@ -238,7 +238,7 @@ mod tests {
             &db,
             &[
                 (&READ_JOB, GEMMA_4_E4B.to_string()),
-                (&JUDGE, QWEN3_4B.to_string()),
+                (&JUDGE, MINISTRAL_3_8B.to_string()),
                 (&RESUME_TASK, String::new()),
             ],
         )
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(
             listed,
             [
-                ("judge".to_string(), QWEN3_4B.to_string()),
+                ("judge".to_string(), MINISTRAL_3_8B.to_string()),
                 ("read_job".to_string(), GEMMA_4_E4B.to_string())
             ],
             "a task saved with \"\" isn't listed"

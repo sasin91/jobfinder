@@ -82,9 +82,14 @@ impl ModelRuntime for LlamaCpp {
             catalog::find(file)
                 .map(|m| model_choice::fit(&m.as_gguf(&server.models_folder()), &inventory, inventory.gpu.is_some()))
         };
-        let base = fit(catalog::QWEN3_4B)
+        let base = fit(catalog::MINISTRAL_3_8B)
             .filter(|f| *f != Fit::TooBig)
-            .map(|_| catalog::QWEN3_4B);
+            .map(|_| catalog::MINISTRAL_3_8B)
+            .or_else(|| {
+                fit(catalog::QWEN3_4B)
+                    .filter(|f| *f != Fit::TooBig)
+                    .map(|_| catalog::QWEN3_4B)
+            });
         let (model, why) = match task.name {
             "application_form" if fit(catalog::GRANITE_4_1_3B).is_some_and(|f| f != Fit::TooBig) => (
                 Some(catalog::GRANITE_4_1_3B),
@@ -94,9 +99,17 @@ impl ModelRuntime for LlamaCpp {
                 Some(catalog::GEMMA_4_E4B),
                 "Strong results reading Danish job posts in our comparisons, and it fits fully on your graphics card.",
             ),
+            "read_cv" | "judge" if fit(catalog::MINISTRAL_3_8B).is_some_and(|f| f != Fit::TooBig) => (
+                Some(catalog::MINISTRAL_3_8B),
+                "EU-trained model with the cleanest strict judging and CV year-counting in our comparisons.",
+            ),
+            "application" | "resume" if fit(catalog::APERTUS_V1_5_8B) == Some(Fit::Gpu) => (
+                Some(catalog::APERTUS_V1_5_8B),
+                "EU-trained model with stronger Danish and cross-language writing than Qwen3 in our comparisons, and it fits fully on your graphics card.",
+            ),
             _ => (
                 base,
-                "A compact choice for CV reading and matching: larger models did not improve those tasks in our comparisons. Sharing this model reduces downloads; writing quality still needs review.",
+                "Recommended local model for this computer; Qwen3 4B is kept only as a fallback when memory is too tight for 8B models.",
             ),
         };
         Recommendation {

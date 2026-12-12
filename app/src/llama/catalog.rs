@@ -1,5 +1,6 @@
 //! The download catalog includes general-purpose defaults and candidates for individual tasks.
-//! The 2026-11-02 bake-off found Qwen3 4B reads CVs and judges matches as well as larger models.
+//! Ministral 3 8B is the default for CV reading and judging, Gemma 4 E4B for reading Danish job
+//! posts, Granite 4.1 3B for application form answers, and Apertus v1.5 8B for writing.
 //! Hardware fit is estimated before download using the file size listed on Hugging Face.
 
 use std::path::Path;
@@ -49,16 +50,20 @@ impl CatalogModel {
     }
 }
 
-/// Qwen3 4B's file: the smallest good model, and what reads CVs and judges a match by default.
+/// Qwen3 4B's file: legacy compact fallback; discouraged in favor of Ministral 3 8B.
 pub const QWEN3_4B: &str = "Qwen3-4B-Q4_K_M.gguf";
 
 /// Gemma 4 E4B's file: what reads job posts by default.
 pub const GEMMA_4_E4B: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
-/// IBM's official Q4_K_M artifact; form-answer candidate confirmed by user experience.
+/// IBM's official Q4_K_M artifact; form-answer default confirmed by user experience.
 pub const GRANITE_4_1_3B: &str = "granite-4.1-3b-Q4_K_M.gguf";
+/// Swiss AI Apertus v1.5 8B text-only Q4_K_M conversion (262k context); strong Danish writing.
+pub const APERTUS_V1_5_8B: &str = "apertus-v1.5-8b-text-q4_k_m.gguf";
+/// Mistral AI Ministral 3 8B Instruct 2512 Q4_K_M; EU-trained default for CV reading and judging.
+pub const MINISTRAL_3_8B: &str = "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf";
 
 /// The models offered, smallest first.
-pub const MODELS: [CatalogModel; 8] = [
+pub const MODELS: [CatalogModel; 10] = [
     CatalogModel {
         repo: "Qwen/Qwen3-1.7B-GGUF",
         revision: "main",
@@ -82,11 +87,11 @@ pub const MODELS: [CatalogModel; 8] = [
         repo: "Qwen/Qwen3-4B-GGUF",
         revision: "main",
         file: QWEN3_4B,
-        label: "Qwen3 4B: compact baseline for CV reading and matching",
+        label: "Qwen3 4B: small legacy fallback; discouraged in favor of Ministral 3 8B",
         // 2.5 GB.
         bytes: 25 * GB / 10,
         layers: 36,
-        fits_every_task: true,
+        fits_every_task: false,
     },
     CatalogModel {
         repo: "unsloth/gemma-4-E4B-it-GGUF",
@@ -102,10 +107,30 @@ pub const MODELS: [CatalogModel; 8] = [
         repo: "Qwen/Qwen3-8B-GGUF",
         revision: "main",
         file: "Qwen3-8B-Q4_K_M.gguf",
-        label: "Qwen3 8B: bigger and slower than Qwen3 4B, and no better in the bake-off",
+        label: "Qwen3 8B: legacy alternative; weaker Danish writing than Apertus v1.5 8B",
         // 5.03 GB.
         bytes: 503 * GB / 100,
         layers: 36,
+        fits_every_task: false,
+    },
+    CatalogModel {
+        repo: "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF",
+        revision: "main",
+        file: APERTUS_V1_5_8B,
+        label: "Apertus v1.5 8B: EU-trained writing candidate for applications and résumés",
+        // 5.06 GB.
+        bytes: 5_059_027_136,
+        layers: 32,
+        fits_every_task: false,
+    },
+    CatalogModel {
+        repo: "mistralai/Ministral-3-8B-Instruct-2512-GGUF",
+        revision: "main",
+        file: MINISTRAL_3_8B,
+        label: "Ministral 3 8B: EU-trained default for CV reading and judging",
+        // 5.20 GB.
+        bytes: 5_198_911_904,
+        layers: 34,
         fits_every_task: true,
     },
     CatalogModel {
@@ -142,14 +167,19 @@ pub const MODELS: [CatalogModel; 8] = [
 /// The smallest catalog model whose answers are good enough for the AI match and the writing.
 /// A computer that can only run smaller ones on its graphics card is pointed to an OpenAI or
 /// Claude key instead.
-pub const SMALLEST_GOOD_MODEL: &str = QWEN3_4B;
+pub const SMALLEST_GOOD_MODEL: &str = MINISTRAL_3_8B;
 
-/// Whether model is SMALLEST_GOOD_MODEL or bigger.
+/// Whether model is evaluated and good enough for general local use.
 pub fn is_good_enough(model: &CatalogModel) -> bool {
     // An explicit quality allowlist: parameter count or file size is not evidence.
     matches!(
         model.file,
-        QWEN3_4B | GEMMA_4_E4B | "Qwen3-8B-Q4_K_M.gguf" | "munin-qwen3.5-9B.Q4_K_M.gguf" | "Qwen3-14B-Q4_K_M.gguf"
+        GEMMA_4_E4B
+            | "Qwen3-8B-Q4_K_M.gguf"
+            | APERTUS_V1_5_8B
+            | MINISTRAL_3_8B
+            | "munin-qwen3.5-9B.Q4_K_M.gguf"
+            | "Qwen3-14B-Q4_K_M.gguf"
     )
 }
 
@@ -174,12 +204,23 @@ mod tests {
             find("Qwen3-8B-Q4_K_M.gguf").unwrap().url(),
             "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf"
         );
+        assert_eq!(
+            find(APERTUS_V1_5_8B).unwrap().url(),
+            "https://huggingface.co/Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF/resolve/main/apertus-v1.5-8b-text-q4_k_m.gguf"
+        );
+        assert_eq!(
+            find(MINISTRAL_3_8B).unwrap().url(),
+            "https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512-GGUF/resolve/main/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"
+        );
         assert_eq!(find("nonsense.gguf"), None);
     }
 
     #[test]
     fn only_evaluated_models_are_good_enough() {
         let good: Vec<bool> = MODELS.iter().map(is_good_enough).collect();
-        assert_eq!(good, [false, false, true, true, true, true, false, true]);
+        assert_eq!(
+            good,
+            [false, false, false, true, true, true, true, true, false, true]
+        );
     }
 }

@@ -640,7 +640,7 @@ mod tests {
         let models = context.llama.as_ref().unwrap().models_folder();
         std::fs::create_dir_all(&models).unwrap();
         let before = overview(&context).await.unwrap().download_bytes;
-        for file in [catalog::QWEN3_4B, catalog::GRANITE_4_1_3B] {
+        for file in [catalog::MINISTRAL_3_8B, catalog::GRANITE_4_1_3B] {
             let model = catalog::find(file).unwrap();
             let part = models.join(format!("{file}.part"));
             std::fs::write(&part, [0u8; 128]).unwrap();
@@ -753,7 +753,11 @@ mod tests {
         );
         assert_eq!(
             runtime.recommendation(&context, &task_model::READ_CV).model,
-            Some(catalog::QWEN3_4B)
+            Some(catalog::MINISTRAL_3_8B)
+        );
+        assert_eq!(
+            runtime.recommendation(&context, &task_model::JUDGE).model,
+            Some(catalog::MINISTRAL_3_8B)
         );
         assert_eq!(
             resolved(

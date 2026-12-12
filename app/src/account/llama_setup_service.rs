@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn an_8_gb_card_is_offered_qwen3_4b_which_the_bake_off_found_as_good_as_the_8b() {
+    fn an_8_gb_card_is_offered_ministral_3_8b() {
         // Jonas's PC: 31.1 GB memory, AMD Radeon RX 7600 with 7.9 GB.
         let inventory = Inventory {
             memory_bytes: 311 * GIB / 10,
@@ -524,7 +524,10 @@ mod tests {
         let folder = std::env::temp_dir().join("jobfinder-llama-setup-test");
         let server = LlamaServer::new(&folder, inventory);
         let page = view_of(&server);
-        assert_eq!(page.recommended.as_ref().map(|row| row.file), Some(catalog::QWEN3_4B));
+        assert_eq!(
+            page.recommended.as_ref().map(|row| row.file),
+            Some(catalog::MINISTRAL_3_8B)
+        );
         let (own, registry): (Vec<_>, Vec<_>) = page
             .to_download
             .iter()
@@ -558,19 +561,22 @@ mod tests {
             }),
         };
         let jonas = LlamaServer::new(&folder, card(79));
-        assert_eq!(good_local_model(&jonas).map(|row| row.file), Some(catalog::QWEN3_4B));
-        // Only the 1.7B fits whole on a 4 GB card; under half of the 4B fits on it.
-        let small_card = LlamaServer::new(&folder, card(40));
-        assert_eq!(good_local_model(&small_card).map(|row| row.file), None);
-        // On 5 GB most of the 4B is on the card, though the 1.7B is the recommended fit.
-        let five_gb = LlamaServer::new(&folder, card(50));
         assert_eq!(
-            good_local_model(&five_gb).map(|row| row.file),
-            Some("Qwen3-4B-Q4_K_M.gguf")
+            good_local_model(&jonas).map(|row| row.file),
+            Some(catalog::MINISTRAL_3_8B)
+        );
+        // Under half of Ministral 3 8B fits on a 5 GB card; Qwen3 4B is discouraged.
+        let small_card = LlamaServer::new(&folder, card(50));
+        assert_eq!(good_local_model(&small_card).map(|row| row.file), None);
+        // On 6 GB most of Ministral 3 8B is on the card, so it is recommended.
+        let six_gb = LlamaServer::new(&folder, card(60));
+        assert_eq!(
+            good_local_model(&six_gb).map(|row| row.file),
+            Some(catalog::MINISTRAL_3_8B)
         );
         // The download wizard recommends the same one.
-        let page = view_of(&five_gb);
-        assert_eq!(page.recommended.map(|row| row.file), Some("Qwen3-4B-Q4_K_M.gguf"));
+        let page = view_of(&six_gb);
+        assert_eq!(page.recommended.map(|row| row.file), Some(catalog::MINISTRAL_3_8B));
         let no_card = LlamaServer::new(
             &folder,
             Inventory {

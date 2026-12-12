@@ -914,7 +914,7 @@ mod tests {
         assert!(state.dirty);
         assert!(!ready(&state));
         // Reverting a selector should also stop blocking Continue on an otherwise ready plan.
-        pick(&mut state, &runner, "read_cv", catalog::QWEN3_4B);
+        pick(&mut state, &runner, "read_cv", catalog::MINISTRAL_3_8B);
         assert!(!state.dirty);
         pick(&mut state, &runner, "read_cv", catalog::GRANITE_4_1_3B);
         account_model::save(
