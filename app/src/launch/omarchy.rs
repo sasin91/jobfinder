@@ -11,6 +11,7 @@ pub(super) enum Status {
 mod linux {
     use serde_json::json;
     use std::fs;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -41,6 +42,22 @@ mod linux {
 
     fn destination() -> Option<PathBuf> {
         Some(dirs::config_dir()?.join("omarchy/plugins").join(ID))
+    }
+
+    pub(super) fn hold_session() -> Option<fs::File> {
+        let path = dirs::runtime_dir()?.join("jobfinder-widget.lock");
+        let held = (|| -> io::Result<_> {
+            let file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+            file.lock_shared()?;
+            Ok(file)
+        })();
+        match held {
+            Ok(file) => Some(file),
+            Err(error) => {
+                jobfinder::log_line!("Could not track the Omarchy widget session: {error}");
+                None
+            }
+        }
     }
 
     fn shell(args: &[&str]) -> Result<String, String> {
@@ -77,6 +94,46 @@ mod linux {
             serde_json::from_str::<Vec<serde_json::Value>>(&plugins)
                 .is_ok_and(|entries| !entries.iter().any(|entry| entry["id"] == ID))
         })
+    }
+
+    pub(super) fn refresh() -> io::Result<()> {
+        let Some(target) = destination() else {
+            return Ok(());
+        };
+        // A linked checkout or a manually copied plugin is maintained by its user.
+        if !target.symlink_metadata().is_ok_and(|entry| entry.is_dir())
+            || !target
+                .join("install.json")
+                .symlink_metadata()
+                .is_ok_and(|entry| entry.is_file())
+        {
+            return Ok(());
+        }
+
+        let mut changed = false;
+        for (name, bytes) in FILES {
+            let path = target.join(name);
+            let parent = path.parent().expect("widget asset has a parent directory");
+            if parent != target {
+                match parent.symlink_metadata() {
+                    Ok(entry) if !entry.is_dir() => continue,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(parent)?,
+                    Err(error) => return Err(error),
+                }
+            }
+            if fs::read(&path).is_ok_and(|current| current == *bytes) {
+                continue;
+            }
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(bytes)?;
+            file.persist(path).map_err(|error| error.error)?;
+            changed = true;
+        }
+        if changed {
+            let _ = shell(&["reloadPlugins"]);
+        }
+        Ok(())
     }
 
     pub(super) fn install(database: &Path, port: Option<u16>) -> Result<(), String> {
@@ -154,6 +211,20 @@ pub(super) fn available() -> bool {
     return linux::available();
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+pub(super) fn refresh() {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = linux::refresh() {
+        jobfinder::log_line!("Could not update the Omarchy widget: {error}");
+    }
+}
+
+pub(super) fn hold_session() -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    return linux::hold_session();
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 pub(super) fn install(database: &Path, port: Option<u16>) -> Result<(), String> {

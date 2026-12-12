@@ -49,6 +49,14 @@ pub(super) fn terminal_launch() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal() && !super::own_console()
 }
 
+pub(super) fn refresh_widget() {
+    omarchy::refresh();
+}
+
+pub(super) fn hold_widget_session() -> Option<std::fs::File> {
+    omarchy::hold_session()
+}
+
 pub(super) fn offer_widget(database: &Path, port: u16) {
     if !omarchy::available() {
         return;
@@ -239,6 +247,8 @@ fn terminal_app(
     let data_folder = database.parent().unwrap_or(Path::new("."));
     super::open_log(data_folder);
     let _quiet_console = QuietConsole::enter();
+    let _widget_session = hold_widget_session();
+    refresh_widget();
     let _held = jobfinder::cleanup::hold(database, jobfinder::cleanup::Hold::Running)
         .map_err(|_| format!("JobFinder's cleanup is running on {}.", database.display()))?;
     let runtime = super::runtime().ok_or("The app's runtime couldn't start.")?;

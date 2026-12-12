@@ -1113,6 +1113,13 @@ fn run_scan(args: &[String]) -> ExitCode {
             }
         }
     }
+    let _widget_session = if scheduled == Some(true) {
+        let held = launch::hold_widget_session();
+        launch::refresh_widget();
+        held
+    } else {
+        None
+    };
     execute_scan(&runtime, &database, scheduled)
 }
 
@@ -1240,6 +1247,7 @@ fn run_prompt(args: &[String]) -> ExitCode {
         .unwrap_or(i64::MAX / SECONDS_PER_MINUTE)
         .saturating_mul(SECONDS_PER_MINUTE);
 
+    let mut widget_session = None;
     let outcome: Result<Option<PromptOutcome>, String> = runtime.block_on(async {
         let pool = db::open(&database).await.map_err(|e| e.to_string())?;
         let state = scan_prompt::read_state(&pool).await.map_err(|e| e.to_string())?;
@@ -1248,6 +1256,8 @@ fn run_prompt(args: &[String]) -> ExitCode {
             pool.close().await;
             return Ok(None);
         }
+        widget_session = launch::hold_widget_session();
+        launch::refresh_widget();
         let outcome = scan_prompt::show_prompt().await;
         match outcome {
             PromptOutcome::Action(PromptAction::ScanNow) => {
@@ -1270,7 +1280,7 @@ fn run_prompt(args: &[String]) -> ExitCode {
     });
     drop(held);
 
-    match outcome {
+    let result = match outcome {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(PromptOutcome::Action(PromptAction::ScanNow))) => execute_scan(&runtime, &database, Some(false)),
         Ok(Some(PromptOutcome::Action(_))) => ExitCode::SUCCESS,
@@ -1284,7 +1294,9 @@ fn run_prompt(args: &[String]) -> ExitCode {
             jobfinder::log_line!("prompt: {why}");
             ExitCode::FAILURE
         }
-    }
+    };
+    drop(widget_session);
+    result
 }
 
 /// `jobfinder schedule`: resets prompt state (`--enable` / `--reset-prompt`) or prints status.
@@ -1613,6 +1625,7 @@ fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
     if let Err(why) = said_move(moved) {
         return failed(why);
     }
+    launch::refresh_widget();
     let Some(runtime) = runtime() else {
         return failed("The app's runtime couldn't start (see the log).".to_string());
     };
@@ -1640,6 +1653,7 @@ fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
             database.display()
         ));
     };
+    let widget_session = launch::hold_widget_session();
     launch::offer_widget(&database, port);
     let handle = runtime.handle().clone();
     let startup = runtime.spawn_blocking(move || {
@@ -1648,6 +1662,7 @@ fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
     let (staged, update) = std::sync::mpsc::channel();
     let shown = desktop::run(startup, staged);
     runtime.shutdown_timeout(SHUTDOWN_WAIT);
+    drop(widget_session);
     drop(_held);
     match shown {
         Ok(ExitCode::SUCCESS) => match update.try_recv() {
