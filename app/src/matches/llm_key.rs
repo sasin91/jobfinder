@@ -36,6 +36,23 @@ pub async fn ai_uses(context: &Context) -> Result<Uses, ServiceError> {
     })
 }
 
+/// The `(provider, effective_model)` that `task` resolves to, without loading or starting
+/// llama-server. Lets callers reuse an already-loaded `KeyedLlm` when two tasks share a model.
+pub async fn target_model(context: &Context, task: &Task) -> Result<Option<(String, String)>, ServiceError> {
+    let Some(key) = llm_settings(context, task.use_).await? else {
+        return Ok(None);
+    };
+    let model = task_model_of(context, task, &key).await?;
+    let effective = if model.is_empty() {
+        crate::llm::default_model(&key.provider)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        model
+    };
+    Ok(Some((key.provider, effective)))
+}
+
 /// The model task runs on, on the user's key for its use, or the 402 the page answers with a link
 /// to the API key page. For this app's own model, llama-server is started (or restarted) with
 /// the task's model file.

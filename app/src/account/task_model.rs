@@ -9,6 +9,7 @@
 //! - read_cv: reading a CV for the match (match_service::extract_cv); job_evaluation.
 //! - judge: judging the requirements the taxonomy can't decide (ai_match); job_evaluation.
 //! - application: writing an application (document_writer); application.
+//! - application_polish: proofreading and polishing a drafted application (document_writer); application.
 //! - application_form: answering questions on an employer's application form; application.
 //! - resume: tailoring a résumé (document_writer), and reading a CV into the profile
 //!   (profile_fill), which runs on the résumé key; resume.
@@ -67,7 +68,14 @@ pub const APPLICATION_TASK: Task = Task {
     name: "application",
     use_: APPLICATION,
     label: "Writing job applications",
-    llama_default: None,
+    llama_default: Some(GEMMA_4_E4B),
+};
+
+pub const APPLICATION_POLISH_TASK: Task = Task {
+    name: "application_polish",
+    use_: APPLICATION,
+    label: "Polishing job applications",
+    llama_default: Some(GEMMA_4_E4B),
 };
 
 pub const APPLICATION_FORM: Task = Task {
@@ -85,11 +93,12 @@ pub const RESUME_TASK: Task = Task {
 };
 
 /// Every task, in the order the pages list them.
-pub const TASKS: [Task; 6] = [
+pub const TASKS: [Task; 7] = [
     READ_JOB,
     READ_CV,
     JUDGE,
     APPLICATION_TASK,
+    APPLICATION_POLISH_TASK,
     APPLICATION_FORM,
     RESUME_TASK,
 ];
@@ -195,7 +204,8 @@ mod tests {
         assert_eq!(model_for(&READ_JOB, LLAMA_CPP, key_model, ""), GEMMA_4_E4B);
         assert_eq!(model_for(&READ_CV, LLAMA_CPP, key_model, ""), MINISTRAL_3_8B);
         assert_eq!(model_for(&JUDGE, LLAMA_CPP, key_model, ""), MINISTRAL_3_8B);
-        assert_eq!(model_for(&APPLICATION_TASK, LLAMA_CPP, key_model, ""), key_model);
+        assert_eq!(model_for(&APPLICATION_TASK, LLAMA_CPP, key_model, ""), GEMMA_4_E4B);
+        assert_eq!(model_for(&APPLICATION_POLISH_TASK, LLAMA_CPP, key_model, ""), GEMMA_4_E4B);
         assert_eq!(model_for(&APPLICATION_FORM, LLAMA_CPP, key_model, ""), GRANITE_4_1_3B);
         assert_eq!(model_for(&RESUME_TASK, LLAMA_CPP, "", ""), "");
     }

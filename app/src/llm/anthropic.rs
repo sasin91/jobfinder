@@ -74,17 +74,53 @@ impl Anthropic {
         });
         let answer = self.post(&body).await?;
 
+        let text = self.extract_text(&answer)?;
+        super::decoded(NAME, &text, &answer)
+    }
+
+    /// Plain-text completion without a JSON-schema constraint, used for prose polishing.
+    pub async fn complete_text(
+        &self,
+        system: &str,
+        user: &str,
+        effort: Effort,
+        _max_tokens: u32,
+    ) -> Result<String, LlmException> {
+        if self.api_key.is_empty() {
+            return Err(LlmException::new(
+                "Claude needs an API key. Add yours on the API key page.",
+            ));
+        }
+        let body = json!({
+            "model": self.model,
+            "max_tokens": MAX_TOKENS,
+            "system": system,
+            "messages": [{ "role": "user", "content": user }],
+            "output_config": {
+                "effort": effort.as_str(),
+            },
+            "fallbacks": "default",
+        });
+        let answer = self.post(&body).await?;
+        self.extract_text(&answer)
+    }
+
+    fn extract_text(&self, answer: &LlmResponse) -> Result<String, LlmException> {
         let message = answer.json();
         match message["stop_reason"].as_str() {
             Some("refusal") => {
                 let why = message["stop_details"]["explanation"]
                     .as_str()
                     .unwrap_or("no reason given");
-                return Err(LlmException::answered(format!("Claude declined: {why}"), false, answer));
+                return Err(LlmException::answered(
+                    format!("Claude declined: {why}"),
+                    false,
+                    answer.clone(),
+                ));
             }
             Some("max_tokens") => {
                 let text = "Claude ran out of tokens before finishing.";
-                return Err(LlmException::answered(text, false, answer));
+                return Err(LlmException::answered(text, false, answer.clone()));
             }
             _ => {}
         }
@@ -95,8 +131,12 @@ impl Anthropic {
             .find(|block| block["type"] == "text")
             .and_then(|block| block["text"].as_str());
         match text {
-            Some(text) => super::decoded(NAME, text, &answer),
-            None => Err(LlmException::answered("Claude returned no answer.", false, answer)),
+            Some(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err(LlmException::answered(
+                "Claude returned no answer.",
+                false,
+                answer.clone(),
+            )),
         }
     }
 

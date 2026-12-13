@@ -323,15 +323,45 @@ impl LlamaServer {
         }
         // Not running, ended, or (on a switch's turn) another model. A failed start drops the
         // turn, which says nothing runs.
-        if let Some(mut previous) = running.take() {
+        let switched = if let Some(mut previous) = running.take() {
             stop(&mut previous).await;
-        }
-        let available = self.read_available_memory().await;
-        let fit = model_choice::verify_available(model, &self.inventory(), fit, available, card)?;
+            true
+        } else {
+            false
+        };
+        let fit = self.verify_available_for_launch(model, fit, card, switched).await?;
         let started = self.spawn(&server, model, fit).await?;
         let endpoint = started.endpoint.clone();
         *running = Some(started);
         Ok(in_use(endpoint, turn, &model.path))
+    }
+
+    /// Checks live free memory before launching `model`. When switching from a previous
+    /// llama-server process, retries briefly so the GPU driver can finish reclaiming the
+    /// previous process's VRAM (e.g. AMDGPU `mem_info_vram_used` lag after SIGKILL).
+    async fn verify_available_for_launch(
+        &self,
+        model: &GgufFile,
+        planned_fit: Fit,
+        card: bool,
+        switched: bool,
+    ) -> Result<Fit, String> {
+        let attempts = if switched { 12 } else { 1 };
+        let inventory = self.inventory();
+        let mut last_err = String::new();
+        for attempt in 0..attempts {
+            let available = self.read_available_memory().await;
+            match model_choice::verify_available(model, &inventory, planned_fit, available, card) {
+                Ok(fit) => return Ok(fit),
+                Err(err) => {
+                    last_err = err;
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// Stops the server when it runs, no call is under way and none ended in the last idle_for,

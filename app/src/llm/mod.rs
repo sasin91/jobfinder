@@ -146,11 +146,55 @@ impl Llm {
         effort: Effort,
         max_tokens: u32,
     ) -> Result<Value, LlmException> {
+        self.structured_with_temperature(system, user, schema, effort, max_tokens, None)
+            .await
+    }
+
+    /// Like `structured()`, with an optional sampling temperature applied on local servers.
+    pub async fn structured_with_temperature(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &Value,
+        effort: Effort,
+        max_tokens: u32,
+        temperature: Option<f32>,
+    ) -> Result<Value, LlmException> {
         let call = self.record_call().await;
         let asking = async {
             match &self.adapter {
-                Adapter::Openai(openai) => openai.structured(system, user, schema, effort, max_tokens).await,
+                Adapter::Openai(openai) => {
+                    openai
+                        .structured_with_temperature(system, user, schema, effort, max_tokens, temperature)
+                        .await
+                }
                 Adapter::Anthropic(anthropic) => anthropic.structured(system, user, schema, effort, max_tokens).await,
+            }
+        };
+        let answer = self.listed(asking).await;
+        call.finished(answer.is_ok());
+        answer
+    }
+
+    /// Plain-text completion without JSON-schema grammar constraints, with an optional sampling
+    /// temperature applied on local servers.
+    pub async fn complete_text(
+        &self,
+        system: &str,
+        user: &str,
+        effort: Effort,
+        max_tokens: u32,
+        temperature: Option<f32>,
+    ) -> Result<String, LlmException> {
+        let call = self.record_call().await;
+        let asking = async {
+            match &self.adapter {
+                Adapter::Openai(openai) => {
+                    openai
+                        .complete_text(system, user, effort, max_tokens, temperature)
+                        .await
+                }
+                Adapter::Anthropic(anthropic) => anthropic.complete_text(system, user, effort, max_tokens).await,
             }
         };
         let answer = self.listed(asking).await;

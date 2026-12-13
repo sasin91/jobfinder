@@ -834,38 +834,25 @@ pub(super) fn confirm(prompt: &str, default: bool, affirmative: &str, negative: 
     }
 }
 
-/// Present a multi-line text editor via `gum write` (or `.`-terminated paste fallback).
+/// Present a multi-line text editor via `$VISUAL`/`$EDITOR`/`nvim` (or `.`-terminated paste fallback).
 pub(super) fn write_text(header: &str, placeholder: &str) -> UiResult<String> {
     write_text_initial(header, placeholder, "")
 }
 
 /// Present a multi-line text editor pre-filled with `initial`.
-/// Uses `gum write` for short texts, or `$VISUAL`/`$EDITOR` for longer documents.
-pub(super) fn write_text_initial(header: &str, placeholder: &str, initial: &str) -> UiResult<String> {
-    if initial.len() > 4000 {
-        return edit_in_editor(initial, ".txt");
-    }
-    if has_gum() {
-        let layout = Layout::measure();
-        let full_header = format!("{} (Ctrl+D to finish · Esc to cancel)", sanitize_inline(header));
-        let mut cmd = gum_command("write");
-        cmd.arg("--no-show-help")
-            .arg("--char-limit=0")
-            .arg("--height=12")
-            .arg(format!("--width={}", layout.width))
-            .arg(format!("--padding={}", layout.gum_padding()))
-            .arg(format!("--header={full_header}"))
-            .arg(format!("--placeholder={}", sanitize_inline(placeholder)));
-        if !initial.is_empty() {
-            cmd.arg(format!("--value={initial}"));
+/// Opens `$VISUAL`/`$EDITOR`/`nvim` on interactive terminals, falling back to `.`-terminated stdin
+/// when non-interactive or if no editor can be launched.
+pub(super) fn write_text_initial(header: &str, _placeholder: &str, initial: &str) -> UiResult<String> {
+    if is_interactive_tty() {
+        match edit_in_editor(initial, ".txt") {
+            Ok(edited) => return Ok(edited),
+            Err(Abort::Back) => return Err(Abort::Back),
+            Err(Abort::Later) => return Err(Abort::Later),
+            Err(Abort::Error(_)) => {}
         }
-        return run_gum_interactive(cmd);
     }
 
     if !initial.is_empty() {
-        if let Ok(edited) = edit_in_editor(initial, ".txt") {
-            return Ok(edited);
-        }
         card(Some("Current text"), &initial.lines().map(ToOwned::to_owned).collect::<Vec<_>>(), Tone::Muted);
     }
     paragraph(&format!("{header} Enter a line containing only . to finish."), Tone::Muted);

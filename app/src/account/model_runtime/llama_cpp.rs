@@ -24,7 +24,7 @@ pub struct LlamaCpp;
 
 /// Tasks run once per application, where the Local AI registry's best pick for the card is
 /// recommended over the small bake-off model (registry::best_for_writing).
-const WRITING_TASKS: &[&str] = &[task_model::APPLICATION_TASK.name, task_model::RESUME_TASK.name];
+const WRITING_TASKS: &[&str] = &[task_model::RESUME_TASK.name];
 
 impl ModelRuntime for LlamaCpp {
     fn provider(&self) -> &'static str {
@@ -99,13 +99,13 @@ impl ModelRuntime for LlamaCpp {
                 Some(catalog::GEMMA_4_E4B),
                 "Strong results reading Danish job posts in our comparisons, and it fits fully on your graphics card.",
             ),
+            "application" | "application_polish" | "resume" if fit(catalog::GEMMA_4_E4B) == Some(Fit::Gpu) => (
+                Some(catalog::GEMMA_4_E4B),
+                "Clean, fact-grounded Danish and English writing and proofreading without hallucinating facts, and it fits fully on your graphics card.",
+            ),
             "read_cv" | "judge" if fit(catalog::MINISTRAL_3_8B).is_some_and(|f| f != Fit::TooBig) => (
                 Some(catalog::MINISTRAL_3_8B),
                 "EU-trained model with the cleanest strict judging and CV year-counting in our comparisons.",
-            ),
-            "application" | "resume" if fit(catalog::APERTUS_V1_5_8B) == Some(Fit::Gpu) => (
-                Some(catalog::APERTUS_V1_5_8B),
-                "EU-trained model with stronger Danish and cross-language writing than Qwen3 in our comparisons, and it fits fully on your graphics card.",
             ),
             _ => (
                 base,

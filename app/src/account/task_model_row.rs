@@ -181,6 +181,7 @@ mod tests {
                 "read_cv",
                 "judge",
                 "application",
+                "application_polish",
                 "application_form",
                 "resume"
             ]
@@ -208,7 +209,7 @@ mod tests {
         let application = &rows[3];
         assert!(!application.picks_a_file && application.choices.is_empty());
         assert_eq!(application.keys_own, "Same as the key (gpt-5.4-mini)");
-        let resume = &rows[5];
+        let resume = &rows[6];
         assert_eq!(resume.choices.len(), 3, "no default to offer");
         assert_eq!(
             selected(resume),

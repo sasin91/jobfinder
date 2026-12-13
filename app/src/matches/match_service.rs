@@ -1124,9 +1124,78 @@ pub async fn write(
                     .await
                     .map(|tailored| (tailored.keywords, tailored.left_out))
             } else {
-                document_writer::write_application(db, &task_found, &keyed, &notes, revision.as_ref(), now)
+                let draft = document_writer::draft_application(
+                    db,
+                    &task_found,
+                    &keyed,
+                    &notes,
+                    revision.as_ref(),
+                    now,
+                )
+                .await?;
+                let polish_target = llm_key::target_model(&task_context, &task_model::APPLICATION_POLISH_TASK)
+                    .await
+                    .ok()
+                    .flatten();
+                let same_model = match polish_target {
+                    None => true,
+                    Some((provider, model)) => {
+                        let draft_provider = keyed.written_by.split('/').next().unwrap_or("");
+                        let norm = |name: &str| {
+                            name.trim()
+                                .strip_suffix(".gguf")
+                                .or_else(|| name.trim().strip_suffix(".GGUF"))
+                                .unwrap_or(name.trim())
+                                .to_ascii_lowercase()
+                        };
+                        provider == draft_provider && (model.is_empty() || norm(&model) == norm(keyed.llm.model()))
+                    }
+                };
+                if same_model {
+                    document_writer::polish_and_save_application(
+                        db,
+                        &task_found,
+                        &keyed,
+                        &draft,
+                        &notes,
+                        revision.as_ref(),
+                        now,
+                    )
                     .await
                     .map(|_| (Vec::new(), Vec::new()))
+                } else {
+                    // Release the draft model's llama-server ticket before switching models.
+                    drop(keyed);
+                    match llm_key::llm(&task_context, &task_model::APPLICATION_POLISH_TASK).await {
+                        Ok(polish_keyed) => document_writer::polish_and_save_application(
+                            db,
+                            &task_found,
+                            &polish_keyed,
+                            &draft,
+                            &notes,
+                            revision.as_ref(),
+                            now,
+                        )
+                        .await
+                        .map(|_| (Vec::new(), Vec::new())),
+                        Err(why) => {
+                            crate::log_line!(
+                                "writer: polish model unavailable ({}); saving cleaned draft.",
+                                why.message
+                            );
+                            document_writer::save_draft_only(
+                                db,
+                                &task_found,
+                                &draft,
+                                &notes,
+                                revision.as_ref(),
+                                now,
+                            )
+                            .await
+                            .map(|_| (Vec::new(), Vec::new()))
+                        }
+                    }
+                }
             }
         };
         list.run(WorkKind::Writing, what, writing)

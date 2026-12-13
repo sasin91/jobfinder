@@ -111,6 +111,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0031_scan_prompt_state",
         include_str!("../migrations/0031_scan_prompt_state.sql"),
     ),
+    (
+        "0032_application_polish_model",
+        include_str!("../migrations/0032_application_polish_model.sql"),
+    ),
 ];
 
 // The Inbox preview used IMAP as its initial source. Preserve the exact DDL recorded in

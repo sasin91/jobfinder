@@ -1,6 +1,6 @@
 //! The download catalog includes general-purpose defaults and candidates for individual tasks.
 //! Ministral 3 8B is the default for CV reading and judging, Gemma 4 E4B for reading Danish job
-//! posts, Granite 4.1 3B for application form answers, and Apertus v1.5 8B for writing.
+//! posts and writing/polishing applications, and Granite 4.1 3B for application form answers.
 //! Hardware fit is estimated before download using the file size listed on Hugging Face.
 
 use std::path::Path;
@@ -53,11 +53,11 @@ impl CatalogModel {
 /// Qwen3 4B's file: legacy compact fallback; discouraged in favor of Ministral 3 8B.
 pub const QWEN3_4B: &str = "Qwen3-4B-Q4_K_M.gguf";
 
-/// Gemma 4 E4B's file: what reads job posts by default.
+/// Gemma 4 E4B's file: default for reading job posts and writing/polishing applications.
 pub const GEMMA_4_E4B: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
 /// IBM's official Q4_K_M artifact; form-answer default confirmed by user experience.
 pub const GRANITE_4_1_3B: &str = "granite-4.1-3b-Q4_K_M.gguf";
-/// Swiss AI Apertus v1.5 8B text-only Q4_K_M conversion (262k context); strong Danish writing.
+/// Swiss AI Apertus v1.5 8B text-only Q4_K_M conversion (262k context); EU writing alternative.
 pub const APERTUS_V1_5_8B: &str = "apertus-v1.5-8b-text-q4_k_m.gguf";
 /// Mistral AI Ministral 3 8B Instruct 2512 Q4_K_M; EU-trained default for CV reading and judging.
 pub const MINISTRAL_3_8B: &str = "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf";
@@ -97,7 +97,7 @@ pub const MODELS: [CatalogModel; 10] = [
         repo: "unsloth/gemma-4-E4B-it-GGUF",
         revision: "main",
         file: GEMMA_4_E4B,
-        label: "Gemma 4 E4B: candidate for reading Danish job posts",
+        label: "Gemma 4 E4B: default for reading job posts and writing/polishing applications",
         // 4.98 GB.
         bytes: 4_977_171_584,
         layers: 42,
@@ -107,7 +107,7 @@ pub const MODELS: [CatalogModel; 10] = [
         repo: "Qwen/Qwen3-8B-GGUF",
         revision: "main",
         file: "Qwen3-8B-Q4_K_M.gguf",
-        label: "Qwen3 8B: legacy alternative; weaker Danish writing than Apertus v1.5 8B",
+        label: "Qwen3 8B: legacy alternative; weaker Danish writing than Gemma 4 E4B",
         // 5.03 GB.
         bytes: 503 * GB / 100,
         layers: 36,
@@ -117,7 +117,7 @@ pub const MODELS: [CatalogModel; 10] = [
         repo: "Colby/apertus-v1.5-8b-text-Q4_K_M-GGUF",
         revision: "main",
         file: APERTUS_V1_5_8B,
-        label: "Apertus v1.5 8B: EU-trained writing candidate for applications and résumés",
+        label: "Apertus v1.5 8B: EU-trained writing alternative for applications and résumés",
         // 5.06 GB.
         bytes: 5_059_027_136,
         layers: 32,

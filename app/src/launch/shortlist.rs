@@ -1652,14 +1652,15 @@ async fn documents_menu(
             Ok(Pick::LanguageModels) => return Ok(DocNav::OpenLanguageModels),
             Ok(Pick::OpenComparison(open_id)) => return Ok(DocNav::OpenMatch(open_id)),
             Ok(Pick::EditNotes) => {
-                match ui::write_text_initial("Notes for the AI writer", "Optional guidance or emphasis…", notes) {
+                let editor = preferences::preferred_editor(context.db()).await;
+                match ui::edit_in_editor_with(notes, ".txt", Some(&editor)) {
                     Ok(updated) => {
                         *notes = updated.trim().chars().take(session.notes_max).collect();
                         notice = Some((Tone::Ok, "Updated AI writing notes.".into()));
                     }
                     Err(Abort::Back) => {}
                     Err(Abort::Later) => return Ok(DocNav::Back(None)),
-                    Err(Abort::Error(err)) => return Err(err),
+                    Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
                 }
             }
             Ok(Pick::WriteNow(idx)) => {
@@ -1789,10 +1790,8 @@ async fn single_document_menu(
         #[derive(Clone, Copy)]
         enum Action {
             Refresh,
-            View,
+            Open,
             Write,
-            EditGum,
-            EditExternal,
             ToggleVerified,
             Copy,
             SavePdf,
@@ -1809,7 +1808,7 @@ async fn single_document_menu(
             options.push(Choice::new(Action::Refresh, "↻ Refresh status (background AI running)"));
         }
         if has_text {
-            options.push(Choice::new(Action::View, format!("Read {title}")));
+            options.push(Choice::new(Action::Open, "Open"));
         }
         if !entry.doc.off {
             let label = if write_step.is_some() {
@@ -1827,11 +1826,6 @@ async fn single_document_menu(
             ));
         }
         if has_text {
-            options.push(Choice::new(
-                Action::EditExternal,
-                format!("Edit in {}…", ui::fit_width(&editor, 28)),
-            ));
-            options.push(Choice::new(Action::EditGum, "Edit inline…"));
             options.push(Choice::new(
                 Action::ToggleVerified,
                 if entry.verified {
@@ -1876,9 +1870,19 @@ async fn single_document_menu(
             Action::Back => return Ok(DocNav::Back(None)),
             Action::Refresh => continue,
             Action::LanguageModels => return Ok(DocNav::OpenLanguageModels),
-            Action::View => {
-                let text = session.boxes[idx].edited.clone();
-                let _ = ui::pager(title, &text);
+            Action::Open => {
+                let current = session.boxes[idx].edited.clone();
+                match ui::edit_in_editor_with(&current, ".txt", Some(&editor)) {
+                    Ok(updated) => {
+                        if updated != current {
+                            session.boxes[idx].edited = updated;
+                            notice = Some((Tone::Ok, format!("Updated text from {editor}.")));
+                        }
+                    }
+                    Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
+                    Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
+                }
             }
             Action::Write => {
                 if write_step.is_some() {
@@ -1906,30 +1910,6 @@ async fn single_document_menu(
                     None,
                     None,
                 ));
-            }
-            Action::EditExternal => {
-                let current = session.boxes[idx].edited.clone();
-                match ui::edit_in_editor_with(&current, ".txt", Some(&editor)) {
-                    Ok(updated) => {
-                        session.boxes[idx].edited = updated;
-                        notice = Some((Tone::Ok, format!("Updated text from {editor}.")));
-                    }
-                    Err(Abort::Back) => {}
-                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
-                    Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
-                }
-            }
-            Action::EditGum => {
-                let current = session.boxes[idx].edited.clone();
-                match ui::write_text_initial(&format!("Edit {title}"), "", &current) {
-                    Ok(updated) => {
-                        session.boxes[idx].edited = updated;
-                        notice = Some((Tone::Ok, "Updated text in session.".into()));
-                    }
-                    Err(Abort::Back) => {}
-                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
-                    Err(Abort::Error(err)) => notice = Some((Tone::Err, err)),
-                }
             }
             Action::ToggleVerified => {
                 session.boxes[idx].verified = !session.boxes[idx].verified;
@@ -2881,17 +2861,13 @@ async fn apply_menu(
             }
             Ok(Pick::Field(idx)) => {
                 let field = &delivery.fields[idx];
-                let mut sub = vec![
-                    Choice::new(0, "Copy value to clipboard".to_string()),
-                    Choice::new(1, "Edit inline".to_string()),
-                ];
+                let mut sub = vec![Choice::new(0, "Copy value to clipboard".to_string())];
                 if field.multiline {
-                    sub.push(Choice::new(
-                        4,
-                        format!("Edit in {}…", ui::fit_width(&editor, 28)),
-                    ));
+                    sub.push(Choice::new(4, "Open".to_string()));
+                } else {
+                    sub.push(Choice::new(1, "Edit value".to_string()));
+                    sub.push(Choice::new(2, "View full value".to_string()));
                 }
-                sub.push(Choice::new(2, "View full value".to_string()));
                 sub.push(Choice::new(3, "← Back".to_string()));
                 match ui::choose(&field.label, &sub, Some(0)) {
                     Ok(0) => match ui::copy_to_clipboard(&values[idx]) {
@@ -2899,23 +2875,17 @@ async fn apply_menu(
                         Err(err) => notice = Some((Tone::Warn, err)),
                     },
                     Ok(1) => {
-                        let edited = if field.multiline {
-                            ui::write_text_initial(&field.label, "", &values[idx])
-                        } else {
-                            ui::input(&field.label, "", &values[idx], true)
-                        };
-                        if let Ok(val) = edited {
-                            values[idx] = val.clone();
-                            if field.multiline {
-                                edited_application = Some(val);
-                            }
+                        if let Ok(val) = ui::input(&field.label, "", &values[idx], true) {
+                            values[idx] = val;
                         }
                     }
                     Ok(4) => match ui::edit_in_editor_with(&values[idx], ".txt", Some(&editor)) {
                         Ok(val) => {
-                            values[idx] = val.clone();
-                            edited_application = Some(val);
-                            notice = Some((Tone::Ok, format!("Updated {} from {editor}.", field.label)));
+                            if val != values[idx] {
+                                values[idx] = val.clone();
+                                edited_application = Some(val);
+                                notice = Some((Tone::Ok, format!("Updated {} from {editor}.", field.label)));
+                            }
                         }
                         Err(Abort::Back) => {}
                         Err(Abort::Later) => return Ok(None),
@@ -3121,7 +3091,8 @@ async fn joblog_menu(
                 }
             }
             Ok(Pick::BrowseFields) => {
-                browse_joblog_fields(&panel, &mut values)?;
+                let editor = preferences::preferred_editor(context.db()).await;
+                browse_joblog_fields(&panel, &mut values, &editor)?;
             }
             Ok(Pick::SavePdf(idx)) => {
                 let file = &panel.files[idx];
@@ -3247,7 +3218,7 @@ fn build_joblog_prompt(panel: &JoblogPanel, values: &[Vec<String>]) -> String {
     joblog_panel::ai_prompt(&sections)
 }
 
-fn browse_joblog_fields(panel: &JoblogPanel, values: &mut [Vec<String>]) -> Result<(), String> {
+fn browse_joblog_fields(panel: &JoblogPanel, values: &mut [Vec<String>], editor: &str) -> Result<(), String> {
     let mut notice: Option<(Tone, String)> = None;
     loop {
         ui::draw_banner(Some("Jobnet joblog · Form fields"));
@@ -3287,9 +3258,16 @@ fn browse_joblog_fields(panel: &JoblogPanel, values: &mut [Vec<String>]) -> Resu
         };
         let field = &panel.sections[si].fields[fi];
         let sub = vec![
-            Choice::new(0, "Copy value to clipboard"),
-            Choice::new(1, "Edit value"),
-            Choice::new(2, "← Back"),
+            Choice::new(0, "Copy value to clipboard".to_string()),
+            Choice::new(
+                1,
+                if field.multiline {
+                    format!("Open in {}…", ui::fit_width(editor, 28))
+                } else {
+                    "Edit value".to_string()
+                },
+            ),
+            Choice::new(2, "← Back".to_string()),
         ];
         match ui::choose(field.label, &sub, Some(0)) {
             Ok(0) => match ui::copy_to_clipboard(&values[si][fi]) {
@@ -3307,7 +3285,7 @@ fn browse_joblog_fields(panel: &JoblogPanel, values: &mut [Vec<String>]) -> Resu
                         values[si][fi] = v;
                     }
                 } else if field.multiline {
-                    if let Ok(v) = ui::write_text_initial(field.label, "", &values[si][fi]) {
+                    if let Ok(v) = ui::edit_in_editor_with(&values[si][fi], ".txt", Some(editor)) {
                         values[si][fi] = if field.left.is_some() {
                             v.chars().take(joblog::MAX_NOTES).collect()
                         } else {

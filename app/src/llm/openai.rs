@@ -69,6 +69,21 @@ impl Openai {
         effort: Effort,
         max_tokens: u32,
     ) -> Result<Value, LlmException> {
+        self.structured_with_temperature(system, user, schema, effort, max_tokens, None)
+            .await
+    }
+
+    /// Like `structured`, with an optional sampling temperature applied only to local servers
+    /// (OpenAI's reasoning models reject `temperature` alongside `reasoning_effort`).
+    pub async fn structured_with_temperature(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &Value,
+        effort: Effort,
+        max_tokens: u32,
+        temperature: Option<f32>,
+    ) -> Result<Value, LlmException> {
         let mut body = json!({
             "model": self.model,
             "messages": [
@@ -88,19 +103,51 @@ impl Openai {
         // again. OpenAI's own cap counts its reasoning too, and CALL_SECONDS bounds its calls.
         if self.name == LOCAL_NAME {
             body["max_tokens"] = json!(max_tokens);
+            apply_local_sampling(&mut body, temperature);
         }
         let answer = self.post("/chat/completions", &body).await?;
+        let content = self.extract_content(&answer)?;
+        super::decoded(self.name, &content, &answer)
+    }
 
+    /// Plain-text completion without a JSON-schema grammar constraint. Avoids constrained-decoding
+    /// artifacts on local models when writing or polishing natural prose.
+    pub async fn complete_text(
+        &self,
+        system: &str,
+        user: &str,
+        effort: Effort,
+        max_tokens: u32,
+        temperature: Option<f32>,
+    ) -> Result<String, LlmException> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
+            ],
+            "reasoning_effort": effort.as_str(),
+            "store": false,
+        });
+        if self.name == LOCAL_NAME {
+            body["max_tokens"] = json!(max_tokens);
+            apply_local_sampling(&mut body, temperature);
+        }
+        let answer = self.post("/chat/completions", &body).await?;
+        self.extract_content(&answer)
+    }
+
+    fn extract_content(&self, answer: &LlmResponse) -> Result<String, LlmException> {
         let choice = answer.json()["choices"][0].clone();
         if let Some(refusal) = choice["message"]["refusal"].as_str() {
-            return Err(self.declined(refusal, answer));
+            return Err(self.declined(refusal, answer.clone()));
         }
         if choice["finish_reason"] == "length" {
-            return Err(self.out_of_tokens(answer));
+            return Err(self.out_of_tokens(answer.clone()));
         }
         match choice["message"]["content"].as_str() {
-            Some(content) if !content.is_empty() => super::decoded(self.name, content, &answer),
-            _ => Err(self.no_answer(answer)),
+            Some(content) if !content.is_empty() => Ok(content.to_string()),
+            _ => Err(self.no_answer(answer.clone())),
         }
     }
 
@@ -234,6 +281,17 @@ impl Openai {
 
     fn no_answer(&self, answer: LlmResponse) -> LlmException {
         LlmException::answered(format!("{} returned no answer.", self.name), false, answer)
+    }
+}
+
+/// Adds explicit sampling parameters and disables template-level thinking tags for local
+/// OpenAI-compatible servers (llama-server, etc.). Suppressing `enable_thinking` prevents models
+/// like Gemma 4 from emitting a raw "Thinking Process:" preamble in plain-text completions.
+fn apply_local_sampling(body: &mut Value, temperature: Option<f32>) {
+    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    if let Some(temp) = temperature {
+        body["temperature"] = json!(temp);
+        body["min_p"] = json!(0.05);
     }
 }
 

@@ -134,6 +134,23 @@ const NORDIC_LEAKS: &[(&str, &str, &str)] = &[
     ("självständig", "Swedish", "selvstændig"),
     ("lösning", "Swedish", "løsning"),
     ("lösningar", "Swedish", "løsninger"),
+    ("kostnad", "Norwegian/Swedish", "omkostning"),
+    ("kostnader", "Norwegian/Swedish", "omkostninger"),
+    ("kostnadsbesparelse", "Norwegian/Swedish", "omkostningsbesparelse"),
+    ("kostnadsbesparelser", "Norwegian/Swedish", "omkostningsbesparelser"),
+    ("kosteffektiv", "non-standard", "omkostningseffektiv"),
+    ("kosteffektive", "non-standard", "omkostningseffektive"),
+    ("kosteffektivitet", "non-standard", "omkostningseffektivitet"),
+    // Common LLM Danish typos / calques observed in local 8B drafts
+    ("uploaderede", "typo", "uploadede"),
+    ("videlevering", "typo", "videolevering"),
+    ("kodesource", "calque", "kodebase"),
+    ("flybokingsystem", "typo", "flybookingsystem"),
+    ("flybokingsystemer", "typo", "flybookingsystemer"),
+    ("flybogningssystem", "typo", "flybookingsystem"),
+    ("flybogningssystemer", "typo", "flybookingsystemer"),
+    ("atgivende", "non-word", "rewrite opening cleanly in Danish"),
+    ("omkræver", "non-word", "pakker ind / wrapper"),
 ];
 
 const DANISH_MARKERS: &[&str] = &[
@@ -205,6 +222,11 @@ static APOSTROPHE_S_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b([\p{L}\p{N}_\-]{2,})['’]s\b").expect("apostrophe-s regex")
 });
 
+static DANISH_WRONG_DIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bdin\s+(team|fokus|selskab|produktionsselskab|voksende\s+[^\s.,]+selskab)\b")
+        .expect("danish din regex")
+});
+
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[\p{L}]+\b").expect("word regex"));
 
 /// Scans `text` (for `kind`: `APPLICATION` or `RESUME`) and returns detected pitfalls.
@@ -228,6 +250,7 @@ pub fn scan(kind: &str, text: &str, contact: Option<&Contact>, employer_email: O
     if looks_danish {
         check_nordic_leaks(trimmed, &mut findings);
         check_danish_apostrophe_s(trimmed, &mut findings);
+        check_danish_pronouns(trimmed, &mut findings);
     }
 
     if kind == APPLICATION {
@@ -372,6 +395,24 @@ fn check_nordic_leaks(text: &str, findings: &mut Vec<Finding>) {
                 category: "Language leak",
                 snippet: raw.to_string(),
                 message: format!("{lang} word \"{raw}\" — in Danish use \"{suggestion}\"."),
+            });
+        }
+    }
+}
+
+fn check_danish_pronouns(text: &str, findings: &mut Vec<Finding>) {
+    let mut seen = HashSet::new();
+    for caps in DANISH_WRONG_DIN_RE.captures_iter(text) {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+        let noun = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+        if seen.insert(full.to_lowercase()) {
+            findings.push(Finding {
+                severity: Severity::Hint,
+                category: "Danish grammar",
+                snippet: full.to_string(),
+                message: format!(
+                    "\"{full}\" has wrong gender/number when addressing a company — use \"jeres {noun}\"."
+                ),
             });
         }
     }

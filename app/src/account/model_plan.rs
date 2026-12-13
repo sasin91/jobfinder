@@ -414,6 +414,10 @@ fn fixture(task: &str) -> (&'static str, &'static str) {
             "Candidate: Ada, Rust developer. Write exactly this grounded application sentence in answer: I develop software in Rust.",
             "I develop software in Rust.",
         ),
+        "application_polish" => (
+            "Fix the spelling mistake in this grounded sentence and return only the corrected sentence in answer: I develp software in Rust.",
+            "I develop software in Rust.",
+        ),
         _ => (
             "CV: Ada, Rust developer at Acme. Tailor to Rust role without inventing facts. Return exactly Rust developer at Acme in answer.",
             "Rust developer at Acme",
@@ -667,7 +671,7 @@ mod tests {
             .await
             .unwrap();
         let check = Check {
-            task: "application".into(),
+            task: "resume".into(),
             model: model.into(),
             at: 10,
             milliseconds: 50,
@@ -691,7 +695,7 @@ mod tests {
                 loaded
                     .rows
                     .iter()
-                    .find(|r| r.task.name == "application")
+                    .find(|r| r.task.name == "resume")
                     .unwrap()
                     .check
                     .is_none()
@@ -714,7 +718,7 @@ mod tests {
                 reloaded
                     .rows
                     .iter()
-                    .find(|r| r.task.name == "application")
+                    .find(|r| r.task.name == "resume")
                     .unwrap()
                     .check
                     .as_ref()
@@ -758,6 +762,14 @@ mod tests {
         assert_eq!(
             runtime.recommendation(&context, &task_model::JUDGE).model,
             Some(catalog::MINISTRAL_3_8B)
+        );
+        assert_eq!(
+            runtime.recommendation(&context, &task_model::APPLICATION_TASK).model,
+            Some(catalog::GEMMA_4_E4B)
+        );
+        assert_eq!(
+            runtime.recommendation(&context, &task_model::APPLICATION_POLISH_TASK).model,
+            Some(catalog::GEMMA_4_E4B)
         );
         assert_eq!(
             resolved(

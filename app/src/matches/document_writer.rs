@@ -10,14 +10,15 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::apply_instructions;
-use super::document_box::Keyword;
+use super::document_box::{APPLICATION, Keyword};
+use super::document_check::{self, ReviewReport};
 use super::free_reader::YearMonth;
 use super::match_model::{self, Document, SavedItem, SavedMatch};
 use super::match_score::MatchScore;
 use super::tailored_resume;
 use crate::llm::{Effort, LlmException};
 use crate::matches::llm_key::KeyedLlm;
-use crate::profile;
+use crate::profile::{self, Contact};
 
 /// Longest notes the candidate can add for an application or résumé, in characters.
 pub const MAX_NOTES: usize = 2000;
@@ -25,8 +26,16 @@ pub const MAX_NOTES: usize = 2000;
 /// The longest answer each document may take, in tokens: about twice the longest a local model wrote
 /// in the model bake-off, so one that repeats itself stops in minutes, not at the call's time
 /// limit. The résumé holds the whole CV again, so it gets more.
-const APPLICATION_TOKENS: u32 = 4096;
+const PLAN_TOKENS: u32 = 1024;
+const APPLICATION_TOKENS: u32 = 2048;
+const POLISH_TOKENS: u32 = 2048;
 const RESUME_TOKENS: u32 = 8192;
+
+/// Local-model sampling temperatures: deterministic for planning, moderate for plain-text
+/// writing, and very low for plain-text proofreading so 8B models write clean native prose.
+const PLAN_TEMPERATURE: f32 = 0.2;
+const DRAFT_TEMPERATURE: f32 = 0.45;
+const POLISH_TEMPERATURE: f32 = 0.2;
 
 /// What the strengths list says when the CV meets nothing.
 const NO_STRENGTHS: &str = "- (none found)";
@@ -187,9 +196,20 @@ pub(super) fn notes_block(notes: &str) -> String {
     }
 }
 
+/// The first pass of a job application before plain-text proofreading and polishing.
+#[derive(Debug, Clone)]
+pub struct ApplicationDraft {
+    pub text: String,
+    pub written_language: String,
+    pub years_line: String,
+    pub style: Option<String>,
+    pub draft_written_by: String,
+}
+
 /// A job application for a saved match, written from the CV and the post in the post's
-/// language when the candidate speaks it (English otherwise), and saved with the match. notes: what the candidate wants stressed, or facts the CV
-/// leaves out.
+/// language when the candidate speaks it (English otherwise), polished in a second plain-text
+/// copy-editing pass, and saved with the match. notes: what the candidate wants stressed, or
+/// facts the CV leaves out.
 pub async fn write_application(
     db: &SqlitePool,
     found: &SavedMatch,
@@ -198,63 +218,190 @@ pub async fn write_application(
     revision: Option<&Revision>,
     now: i64,
 ) -> Result<Document, WriteError> {
+    let draft = draft_application(db, found, llm, notes, revision, now).await?;
+    polish_and_save_application(db, found, llm, &draft, notes, revision, now).await
+}
+
+/// Pass 1 of application writing:
+/// - 1a: tiny structured JSON plan (`post_language`, `written_language`, `employer_needs`,
+///   distinct `standout` CV stories, and `greeting`) — no prose inside JSON.
+/// - 1b: plain-text letter written from that plan without JSON-schema grammar constraints.
+pub async fn draft_application(
+    db: &SqlitePool,
+    found: &SavedMatch,
+    llm: &KeyedLlm,
+    notes: &str,
+    revision: Option<&Revision>,
+    now: i64,
+) -> Result<ApplicationDraft, WriteError> {
     let cv = written_from(db, found).await?;
     let years = years_of_work(db, now).await?;
-    let (system, default_prompt) = writing_system(db, WritingPreference::Application).await?;
-    let user = format!(
-        "{brief}
+    let contact = profile::contact(db).await.ok().flatten();
+    let preferences = WritingPreferences::load(db, WritingPreference::Application).await?;
+    let default_prompt = preferences.prompt.is_none();
 
-{years}
-{notes_block}
-{revision_block}
-
-Write in written_language: the job post's own language (post_language) when the candidate speaks it, otherwise English. Name employer_needs and standout before writing, and build the letter on them.",
+    // 1a. Compact structured plan (facts + language + greeting, never the full letter).
+    let plan_user = format!(
+        "{brief}\n\n{years}{notes_block}",
         brief = match_brief(found, &cv),
         notes_block = notes_block(notes),
-        revision_block = revision_block(revision, "application"),
     );
-    let schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["post_language", "written_language", "employer_needs", "standout", "opening", "application"],
-        "properties": {
-            "post_language": { "type": "string" },
-            "written_language": { "type": "string" },
-            "employer_needs": { "type": "string" },
-            "standout": standout_schema(),
-            "opening": { "type": "string" },
-            "application": { "type": "string" },
-        },
-    });
-    let mut answer = llm
+    let plan = llm
         .llm
-        .structured(&system, &user, &schema, Effort::Medium, APPLICATION_TOKENS)
+        .structured_with_temperature(
+            &plan_system(),
+            &plan_user,
+            &plan_schema(),
+            Effort::Low,
+            PLAN_TOKENS,
+            Some(PLAN_TEMPERATURE),
+        )
         .await?;
+
+    let written_language = plan["written_language"]
+        .as_str()
+        .map(str::trim)
+        .filter(|lang| !lang.is_empty())
+        .unwrap_or("English")
+        .to_string();
+    let employer_needs = plan["employer_needs"].as_str().unwrap_or("").trim().to_string();
+    let greeting = plan["greeting"].as_str().unwrap_or("").trim().to_string();
+    let standout_lines = format_plan_standout(&plan["standout"]);
+
+    // 1b. Plain-text write without JSON-schema grammar distortion.
+    let write_system = write_plain_system(&written_language, &preferences);
+    let write_user = write_plain_user(
+        found,
+        &cv,
+        &years,
+        &written_language,
+        &greeting,
+        &employer_needs,
+        &standout_lines,
+        contact.as_ref(),
+        &preferences,
+        notes,
+        revision,
+    );
+    let mut raw = llm
+        .llm
+        .complete_text(
+            &write_system,
+            &write_user,
+            Effort::Medium,
+            APPLICATION_TOKENS,
+            Some(DRAFT_TEMPERATURE),
+        )
+        .await?;
+    let mut text = clean_polished_text(&raw, contact.as_ref());
+
     // One more try when the letter opens like every other one. The retry only improves the
     // opening, so the first letter stays when it fails or comes back empty.
-    let generic = generic_opening(answer["application"].as_str().unwrap_or("")).map(opening_correction);
-    if default_prompt && let Some(correction) = generic {
+    if default_prompt && let Some(correction) = generic_opening(&text).map(opening_correction) {
         let retry = llm
             .llm
-            .structured(
-                &system,
-                &format!("{user}{correction}"),
-                &schema,
+            .complete_text(
+                &write_system,
+                &format!("{write_user}{correction}"),
                 Effort::Medium,
                 APPLICATION_TOKENS,
+                Some(DRAFT_TEMPERATURE),
             )
             .await;
         match retry {
-            Ok(better) if !better["application"].as_str().unwrap_or("").trim().is_empty() => answer = better,
-            Ok(_) => crate::log_line!("writer: the opening retry returned no application; keeping the first."),
+            Ok(better) => {
+                let cleaned = clean_polished_text(&better, contact.as_ref());
+                if !cleaned.is_empty() {
+                    raw = better;
+                    text = cleaned;
+                } else {
+                    crate::log_line!("writer: the opening retry returned no application; keeping the first.");
+                }
+            }
             Err(why) => crate::log_line!("writer: the opening retry failed; keeping the first. {}", why.message),
         }
     }
-    let text = answer["application"].as_str().unwrap_or("").trim().to_string();
+    let _ = raw;
     if text.is_empty() {
         return Err(WriteError::Empty("The model returned an empty application. Try again."));
     }
-    Ok(match_model::save_application(db, found.id, &text, &llm.written_by, &saved_notes(notes, revision), now).await?)
+    Ok(ApplicationDraft {
+        text,
+        written_language,
+        years_line: years,
+        style: preferences.style,
+        draft_written_by: llm.written_by.clone(),
+    })
+}
+
+/// Pass 2 of application writing: runs deterministic `document_check` findings + a low-temperature
+/// plain-text copy-edit pass (no JSON-schema grammar) to fix typos, grammar, Nordic leaks, and
+/// stiff phrasing, then saves the final letter. Falls back to the cleaned draft if polishing fails.
+pub async fn polish_and_save_application(
+    db: &SqlitePool,
+    found: &SavedMatch,
+    polish_llm: &KeyedLlm,
+    draft: &ApplicationDraft,
+    notes: &str,
+    revision: Option<&Revision>,
+    now: i64,
+) -> Result<Document, WriteError> {
+    let contact = profile::contact(db).await.ok().flatten();
+    let employer_email = found
+        .apply_instructions
+        .as_ref()
+        .map(|apply| apply.email.trim())
+        .filter(|email| !email.is_empty());
+    let report = document_check::scan(APPLICATION, &draft.text, contact.as_ref(), employer_email);
+    let system = polish_system(&draft.written_language);
+    let user = polish_user(found, draft, contact.as_ref(), &report, notes);
+
+    let (final_text, written_by) = match polish_llm
+        .llm
+        .complete_text(&system, &user, Effort::Low, POLISH_TOKENS, Some(POLISH_TEMPERATURE))
+        .await
+    {
+        Ok(raw) => {
+            let cleaned = clean_polished_text(&raw, contact.as_ref());
+            if accept_polished(&draft.text, &cleaned) {
+                let by = if polish_llm.written_by == draft.draft_written_by {
+                    draft.draft_written_by.clone()
+                } else {
+                    format!("{} + {}", draft.draft_written_by, polish_llm.written_by)
+                };
+                (cleaned, by)
+            } else {
+                crate::log_line!("writer: polish pass output looked truncated or malformed; keeping the draft.");
+                (draft.text.clone(), draft.draft_written_by.clone())
+            }
+        }
+        Err(why) => {
+            crate::log_line!("writer: polish pass failed; keeping the draft. {}", why.message);
+            (draft.text.clone(), draft.draft_written_by.clone())
+        }
+    };
+
+    Ok(match_model::save_application(db, found.id, &final_text, &written_by, &saved_notes(notes, revision), now).await?)
+}
+
+/// Saves a Pass 1 draft directly when a separate polish model could not be loaded.
+pub async fn save_draft_only(
+    db: &SqlitePool,
+    found: &SavedMatch,
+    draft: &ApplicationDraft,
+    notes: &str,
+    revision: Option<&Revision>,
+    now: i64,
+) -> Result<Document, WriteError> {
+    Ok(match_model::save_application(
+        db,
+        found.id,
+        &draft.text,
+        &draft.draft_written_by,
+        &saved_notes(notes, revision),
+        now,
+    )
+    .await?)
 }
 
 /// The CV rewritten for a saved match's post, from the CV's own facts and the candidate's notes
@@ -429,6 +576,421 @@ fn generic_opening(letter: &str) -> Option<&str> {
     (NAMED_SELF.is_match(sentence) || GENERIC_OPENINGS.iter().any(|phrase| lower.contains(phrase))).then_some(sentence)
 }
 
+/// Matches English and Danish "you can reach me on/at …" contact phrases that repeat the
+/// sign-off footer's phone and email inside the letter body.
+static REACH_ME_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:(?:(?:please\s+)?(?:feel\s+free\s+to\s+|you\s+(?:can|may)\s+(?:also\s+|always\s+)?)(?:reach|contact)\s+me|i\s+(?:can|may)\s+be\s+reached|i(?:'m|’m|\s+am)\s+(?:best\s+)?reachable)\s+(?:on|at|by|via)\b|(?:(?:du|i)\s+(?:kan\s+(?:altid\s+|også\s+|gerne\s+)?|er\s+velkom(?:men|ne)\s+til\s+at\s+)(?:træffe|fange|kontakte|nå)\s+mig|jeg\s+kan\s+(?:altid\s+|også\s+|gerne\s+)?(?:træffes|fanges|kontaktes|nås))\s+(?:på\b|via\b|pr\.?(?:\s|$)))",
+    )
+    .unwrap()
+});
+
+/// Matches a trailing clause joined onto a real sentence ("…, and you can reach me on …" /
+/// "…, og I kan træffe mig på …") so the first part of the sentence is kept intact.
+static REACH_ME_TRAILING_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:[,;]\s*(?:and|og)\s+|\s+(?:and|og)\s+)(?:(?:(?:please\s+)?(?:feel\s+free\s+to\s+|you\s+(?:can|may)\s+(?:also\s+|always\s+)?)(?:reach|contact)\s+me|i\s+(?:can|may)\s+be\s+reached|i(?:'m|’m|\s+am)\s+(?:best\s+)?reachable)\s+(?:on|at|by|via)\b|(?:(?:du|i)\s+(?:kan\s+(?:altid\s+|også\s+|gerne\s+)?|er\s+velkom(?:men|ne)\s+til\s+at\s+)(?:træffe|fange|kontakte|nå)\s+mig|jeg\s+kan\s+(?:altid\s+|også\s+|gerne\s+)?(?:træffes|fanges|kontaktes|nås))\s+(?:på\b|via\b|pr\.?(?:\s|$))).*$",
+    )
+    .unwrap()
+});
+
+fn ends_with_contact_abbr(before_dot: &str) -> bool {
+    let word = before_dot
+        .rsplit(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("");
+    matches!(word.to_lowercase().as_str(), "tlf" | "tel" | "nr" | "pr" | "ext")
+}
+
+/// Splits a prose line into sentences while keeping abbreviations like `tlf.` / `pr.` and
+/// dotted email addresses intact.
+fn split_sentences(line: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let bytes = line.as_bytes();
+    for (i, ch) in line.char_indices() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let end = i + ch.len_utf8();
+        let at_end = end == line.len();
+        let followed_by_space = !at_end && bytes[end].is_ascii_whitespace();
+        if !at_end && !followed_by_space {
+            continue;
+        }
+        if ch == '.' && ends_with_contact_abbr(&line[start..i]) {
+            continue;
+        }
+        let slice = line[start..end].trim();
+        if !slice.is_empty() {
+            sentences.push(slice);
+        }
+        start = end;
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
+fn clean_reach_me_line(line: &str) -> Option<String> {
+    if !REACH_ME_PHRASE.is_match(line) {
+        return Some(line.to_string());
+    }
+    let mut kept = Vec::new();
+    for sentence in split_sentences(line) {
+        if !REACH_ME_PHRASE.is_match(sentence) {
+            kept.push(sentence.to_string());
+            continue;
+        }
+        if let Some(m) = REACH_ME_TRAILING_CLAUSE.find(sentence) {
+            let prefix = sentence[..m.start()].trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';');
+            if !prefix.is_empty() {
+                let end_punct = sentence
+                    .chars()
+                    .last()
+                    .filter(|c| matches!(c, '.' | '!' | '?'))
+                    .unwrap_or('.');
+                kept.push(format!("{prefix}{end_punct}"));
+            }
+        }
+    }
+    if kept.is_empty() { None } else { Some(kept.join(" ")) }
+}
+
+/// Removes redundant "You can reach me on …" / "Du/I kan træffe mig på …" sentences from a
+/// generated application body, since the sign-off footer already gives contact details.
+fn strip_reach_me_sentences(letter: &str) -> String {
+    let mut paragraphs: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for raw_line in letter.replace("\r\n", "\n").lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some(cleaned) = clean_reach_me_line(trimmed) {
+            current.push(cleaned);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs
+        .into_iter()
+        .map(|lines| lines.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Schema for Pass 1a (compact grounded plan, no prose letter inside JSON).
+fn plan_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["post_language", "written_language", "employer_needs", "standout", "greeting"],
+        "properties": {
+            "post_language": { "type": "string" },
+            "written_language": { "type": "string" },
+            "employer_needs": { "type": "string" },
+            "standout": standout_schema(),
+            "greeting": { "type": "string" },
+        },
+    })
+}
+
+/// System prompt for Pass 1a (language detection, role angle, distinct CV stories, greeting).
+fn plan_system() -> String {
+    let language = writing_language_rule("application");
+    format!(
+        r#"You prepare a brief, fact-grounded plan for a warm, friendly, first-person job application from a CV and job post.
+
+- {language}
+- Set employer_needs to ONE short sentence naming what makes this role interesting in plain words — do NOT copy or summarize sentences from the job post.
+- Set standout to 2-3 DISTINCT, concrete stories from the CV (and candidate notes) that would genuinely interest this team (things the candidate built, migrated, automated, or owned — with what actually changed). Each standout item must be a DIFFERENT project/story so the letter never repeats the same tech stack twice. Use ONLY facts explicitly in the CV or notes; never invent numbers, percentages, employers, or tools that only appear in the job post. Keep each item factual — do NOT write "this aligns with the company's need for…".
+- Set greeting: scan the entire job post for an explicitly named contact person (e.g. near "Kontakt" / "Contact"). Never mistake a street address, city, or company name for a person. If a contact person is named, use "Kære <Full Name>," (Danish) or "Dear <Full Name>," (English). Otherwise use "Kære <Company>," (Danish — never add "team") or "Dear <Company> team," (English — omit "team" if the company name already contains "team")."#
+    )
+}
+
+fn format_plan_standout(standout: &Value) -> String {
+    let Some(items) = standout.as_array() else {
+        return String::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let fact = item["fact"].as_str()?.trim();
+            (!fact.is_empty()).then(|| format!("- {fact}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// System prompt for Pass 1b (plain-text writing without JSON-schema grammar).
+fn write_plain_system(written_language: &str, preferences: &WritingPreferences) -> String {
+    let years = YEARS_RULE;
+    let mut system = format!(
+        r#"You are writing a warm, friendly, targeted job application (cover letter) in natural, idiomatic {written_language}.
+
+Voice & perspective:
+- Write strictly in FIRST PERSON ("I" / "my" in English; "Jeg" / "min/mit/mine" in Danish) as the candidate speaking directly to a future colleague. NEVER refer to yourself in third person (never write your own name, surname, or "he/she/the candidate" in the body).
+- Sound like a real, friendly, approachable person — warm, grounded, collegial, never stiff or corporate.
+- NEVER regurgitate or explain the job post back at the company! They already know what their company does. Do not open with "<Company> is building…" or "<Company> needs…", and never open with "I am writing to apply", "I saw your post", "Jeg så jeres opslag", "Jeg er [Navn]", "Jeg har læst jeres jobannonce", "Jeg skriver for at søge", or "Jeg er interesseret i stillingen". Instead, open naturally in first person with what genuinely caught your eye about the role or team and how it connects to work you enjoy doing.
+- NEVER bolt on robotic bridges like "aligning with <Company>'s need for…", "This directly addresses <Company>'s need…", "matching <Company>'s approach", "This demonstrates my ability to…", "hvilket viser min evne til…", "I am confident that…", "Jeg er sikker på, at…", or "Mit navn er…". Tell each concrete story naturally and let the relevance speak for itself.
+
+Content & format:
+- Use ONLY facts from the CV, the candidate's notes, and the candidate's contact details. Never invent skills, employers, projects, percentages, or tools that only appear in the job post (not the CV). {years}
+- Follow every listed apply instruction exactly. Do NOT add a "Subject:" or "Emne:" line unless the apply instructions explicitly ask for one.
+- Write 2-3 short, readable paragraphs, each focusing on a DIFFERENT concrete project or experience from the CV (do not repeat the same tech list like DNS/SSL across multiple paragraphs).
+- Keep it 190 to 300 words, plain text only: no markdown, no **bold**, no headings, no bullet lists, no placeholders.
+- When writing in Danish: natural, modern Danish — "Hos <virksomhed>" (not "Ved/I <virksomhed>"); "opsatte jeg" (not "satte jeg op"); address a company as "I / jeres" (never "du / din"); "omskrev"/"genskrev" for code (never "gendannede"); "kodebase" (never "kodesource"); "uploadede" (never "uploaderede"); "videolevering" (never "videlevering"); "flybookingsystem" (never "flybokingsystem"); zero Norwegian/Swedish words ("omkostning", "optimering", "udvikling", "samarbejde", "arbejdsgiver"); Danish genitive without apostrophe ("Acmes", not "Acme's").
+- End with one warm, friendly closing sentence (never "you can reach me on…" or "I kan træffe mig på…" — the sign-off footer already gives that info), then a blank line, then the sign-off in this EXACT order (only once):
+  Best regards, (or Med venlig hilsen for Danish)
+  <Candidate name>
+  <Phone>
+  <Email>
+- Output ONLY the finished plain-text letter — no thinking process, no notes, no preamble."#
+    );
+    if let Some(custom) = preferences.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        system.push_str(&format!("\n\nAdditional writing instructions from the candidate:\n{custom}"));
+    }
+    if let Some(style) = preferences.style.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        system.push_str(&format!(
+            "\n\nCandidate's writing style (expression only; keep the tone warm, friendly, and first-person in {written_language}; never derive facts from it):\n{style}"
+        ));
+    }
+    system
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_plain_user(
+    found: &SavedMatch,
+    cv: &str,
+    years: &str,
+    written_language: &str,
+    greeting: &str,
+    employer_needs: &str,
+    standout_lines: &str,
+    contact: Option<&Contact>,
+    _preferences: &WritingPreferences,
+    notes: &str,
+    revision: Option<&Revision>,
+) -> String {
+    let mut sections = Vec::new();
+
+    let mut header = vec![
+        format!("Target language: {written_language}"),
+        format!("Company: {}", found.company),
+        format!("Job title: {}", found.job_title),
+        years.to_string(),
+    ];
+    if !greeting.is_empty() {
+        header.push(format!("Greeting to use: {greeting}"));
+    }
+    sections.push(header.join("\n"));
+
+    if !employer_needs.is_empty() {
+        sections.push(format!(
+            "What makes this role interesting (context only — do not repeat this sentence back to them):\n{employer_needs}"
+        ));
+    }
+    if !standout_lines.is_empty() {
+        sections.push(format!(
+            "Concrete CV stories to draw from (tell 2-3 of these naturally in first person):\n{standout_lines}"
+        ));
+    }
+
+    let apply = apply_instructions::for_prompt(found.apply_instructions.as_ref());
+    if !apply.trim().is_empty() {
+        sections.push(apply);
+    }
+
+    if let Some(contact) = contact {
+        let lines: Vec<&str> = [contact.name.trim(), contact.phone.trim(), contact.email.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            sections.push(format!("Candidate sign-off contact details:\n{}", lines.join("\n")));
+        }
+    }
+
+    if !notes.trim().is_empty() {
+        sections.push(format!("Notes from the candidate:\n{}", notes.trim()));
+    }
+    let rev = revision_block(revision, "application");
+    if !rev.trim().is_empty() {
+        sections.push(rev.trim().to_string());
+    }
+    sections.push(format!("Full CV (for exact facts only):\n\n{cv}"));
+    sections.join("\n\n")
+}
+
+/// System prompt for Pass 2 (plain-text copy editing and proofreading).
+fn polish_system(written_language: &str) -> String {
+    format!(
+        r#"You are a warm, skilled native {written_language} editor doing a final polish on a job application before it is sent.
+
+Make the letter read like a friendly, authentic, typo-free message from a real person — while staying 100% faithful to the ground-truth facts.
+
+Do ALL of the following:
+1. FIRST PERSON ONLY: if any sentence refers to the candidate in third person (by their name, surname, or "he/she"), rewrite it smoothly into first person ("I" / "Jeg").
+2. NO JOB-POST REGURGITATION: if the opening or any paragraph lectures the company on what they do ("<Company> is rebuilding…", "<Company> needs…") or bolts on robotic bridges ("aligning with <Company>'s need for…", "This directly addresses…", "matching <Company>'s approach", "This demonstrates my ability to…", "hvilket viser min evne til…", "Jeg er sikker på, at…", "Mit navn er…"), rewrite it into warm, natural first-person prose.
+3. CLEAN NATIVE LANGUAGE & NO REPETITION:
+   - Fix every spelling error, typo, grammatical slip, wrong Danish gender (en/et), anglicism, or awkward phrasing.
+   - Danish checks: "Hos <virksomhed>" (not "Ved/I <virksomhed>"); "opsatte jeg" (not "satte jeg op"); "du/din" to a company -> "I/jeres"; "uploaderede" -> "uploadede"; "videlevering" -> "videolevering"; "gendannede" (code) -> "omskrev"/"genskrev"; "kodesource" -> "kodebase"; "flybokingsystem"/"flybogningssystem" -> "flybookingsystem"; zero Norwegian/Swedish words ("kostnad" -> "omkostning", "optimalisering" -> "optimering", "utvikling" -> "udvikling", "samarbeide" -> "samarbejde", "arbeidsgiver" -> "arbejdsgiver"); no English possessive apostrophe ("Acmes", not "Acme's"); no Denglish greeting ("Kære <Company>," not "Kære <Company> team,").
+   - English checks: fix awkward doubled words (e.g. "Dear team.blue team," -> "Dear team.blue,").
+   - Tighten repetition: if two paragraphs repeat the same technology list (e.g. DNS and SSL twice) or story, keep it once where it fits best.
+4. CLEAN FORMAT:
+   - Remove any "Subject:" / "Emne:" line unless the apply instructions explicitly ask for one.
+   - Remove any "you can reach me on/at …" or "I/Du kan træffe mig på …" sentence in the body.
+   - Ensure ONE clean sign-off at the very bottom in this EXACT order: salutation ("Best regards," / "Med venlig hilsen"), then name, phone, email.
+5. FACTS: keep every employer name, job title, technology, skill, project, years of work, apply instruction, and contact detail strictly faithful to the draft and ground-truth facts. Never invent facts, percentages, or tools.
+6. Output ONLY the finished plain-text letter using standard ASCII hyphens and normal spaces: no markdown, no **bold**, no headings, no bullet lists, and no preamble or commentary."#
+    )
+}
+
+/// Compact user prompt for Pass 2: ground-truth facts, optional style/notes, deterministic
+/// `document_check` findings, and the draft letter to polish.
+fn polish_user(
+    found: &SavedMatch,
+    draft: &ApplicationDraft,
+    contact: Option<&Contact>,
+    report: &ReviewReport,
+    notes: &str,
+) -> String {
+    let mut sections = Vec::new();
+
+    let mut facts = vec![
+        format!("Language: {}", draft.written_language),
+        format!("Company: {}", found.company),
+        format!("Job title: {}", found.job_title),
+        draft.years_line.clone(),
+    ];
+    if let Some(contact) = contact {
+        if !contact.name.trim().is_empty() {
+            facts.push(format!("Candidate name: {}", contact.name.trim()));
+        }
+        if !contact.email.trim().is_empty() {
+            facts.push(format!("Candidate email: {}", contact.email.trim()));
+        }
+        if !contact.phone.trim().is_empty() {
+            facts.push(format!("Candidate phone: {}", contact.phone.trim()));
+        }
+    }
+    sections.push(format!("Ground-truth facts (keep exact):\n{}", facts.join("\n")));
+
+    let apply = apply_instructions::for_prompt(found.apply_instructions.as_ref());
+    if !apply.trim().is_empty() {
+        sections.push(apply);
+    }
+    if let Some(style) = draft.style.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "Candidate's writing style (expression only; never derive facts from it):\n{style}"
+        ));
+    }
+    if !notes.trim().is_empty() {
+        sections.push(format!("Notes from the candidate:\n{}", notes.trim()));
+    }
+    if !report.findings.is_empty() {
+        let checklist = report
+            .findings
+            .iter()
+            .map(|f| format!("- [{}] {}", f.category, f.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "Automatic issues detected in the draft (fix every one of these):\n{checklist}"
+        ));
+    }
+    sections.push(format!("Draft application to polish:\n\n{}", draft.text));
+    sections.join("\n\n")
+}
+
+static MARKDOWN_BOLD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*").unwrap());
+
+/// Strips accidental markdown code fences / bold markers, normalizes non-breaking spaces and
+/// hyphens (which break Helvetica WinAnsi PDF rendering), removes leftover "you can reach me on …"
+/// sentences, and collapses an accidental duplicate sign-off block at the end.
+fn clean_polished_text(raw: &str, contact: Option<&Contact>) -> String {
+    let trimmed = raw.trim();
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.split_once('\n').map_or(rest, |(_, body)| body);
+        after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
+    } else {
+        trimmed
+    };
+    let normalized = unfenced
+        .replace(['\u{2011}', '\u{2010}'], "-")
+        .replace(['\u{00a0}', '\u{202f}'], " ");
+    let unbolded = MARKDOWN_BOLD_RE.replace_all(&normalized, "$1");
+    let stripped = strip_reach_me_sentences(&unbolded);
+    dedupe_trailing_signoff(&stripped, contact)
+}
+
+/// If a model accidentally emits both a contact block AND a second trailing `"Best regards,\nName"`
+/// block (e.g. `Name\nPhone\nEmail\n\nBest regards,\nName`), fold them into a single clean footer.
+fn dedupe_trailing_signoff(letter: &str, contact: Option<&Contact>) -> String {
+    let Some(name) = contact.map(|c| c.name.trim()).filter(|n| !n.is_empty()) else {
+        return letter.to_string();
+    };
+    let mut paragraphs: Vec<&str> = letter.split("\n\n").collect();
+    if paragraphs.len() < 3 {
+        return letter.to_string();
+    }
+    let last = paragraphs[paragraphs.len() - 1];
+    let prev = paragraphs[paragraphs.len() - 2];
+    let last_lines: Vec<&str> = last.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let prev_lines: Vec<&str> = prev.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let is_salutation = |line: &str| {
+        let lower = line.to_lowercase();
+        [
+            "best regards",
+            "kind regards",
+            "regards",
+            "sincerely",
+            "med venlig hilsen",
+            "venlig hilsen",
+            "de bedste hilsner",
+            "bedste hilsner",
+        ]
+        .iter()
+        .any(|s| lower.starts_with(s))
+    };
+    let trailing_salutation_only = last_lines.len() == 1 && is_salutation(last_lines[0]);
+    let trailing_salutation_with_name =
+        last_lines.len() == 2 && is_salutation(last_lines[0]) && last_lines[1].eq_ignore_ascii_case(name);
+    if (trailing_salutation_only || trailing_salutation_with_name)
+        && prev_lines.iter().any(|l| l.eq_ignore_ascii_case(name))
+        && !prev_lines.iter().any(|l| is_salutation(l))
+    {
+        let merged = format!("{}\n{}", last_lines[0], prev_lines.join("\n"));
+        paragraphs.truncate(paragraphs.len() - 2);
+        let mut owned: Vec<String> = paragraphs.into_iter().map(String::from).collect();
+        owned.push(merged);
+        return owned.join("\n\n");
+    }
+    letter.to_string()
+}
+
+/// Guards against truncated or runaway Pass 2 replies so a bad polish call never replaces a good
+/// draft.
+fn accept_polished(draft: &str, polished: &str) -> bool {
+    let polished_words = polished.split_whitespace().count();
+    if polished_words == 0 {
+        return false;
+    }
+    let draft_words = draft.split_whitespace().count();
+    if draft_words < 30 {
+        return true;
+    }
+    polished_words * 10 >= draft_words * 4 && polished_words * 10 <= draft_words * 25
+}
+
 /// What the second try is told about the first one's opening.
 fn opening_correction(sentence: &str) -> String {
     format!(
@@ -464,7 +1026,7 @@ impl WritingPreference {
 - 250 to 400 words, plain text: no markdown, no headings, no bullet lists, no placeholders like [Name] or [Company].
 - Open by addressing the contact person if the post names one, otherwise the company ("Kære <company>" / "Dear <company> team"). Never invent a name.
 - Sound like this person, not a template: specific, warm, confident, plain words. No clichés or filler ("I am writing to apply", "team player", "passionate", "I am excited to", "proven track record", "fast-paced", "dynamic", "leverage", "I believe I would be a great fit"). Every sentence should be one only this candidate could write.
-- Sign off with the candidate's name from the CV, and their phone and email if the CV gives them."#
+- Sign off with the candidate's name from the CV, and their phone and email on their own lines if the CV gives them. Never add a sentence in the body telling the reader how to reach or contact the candidate (such as "You can reach me on…" or "Du/I kan træffe mig på…") — the sign-off footer already gives that info."#
                 )
             }
             Self::Resume => {
@@ -516,6 +1078,10 @@ impl WritingPreferences {
 
 async fn writing_system(db: &SqlitePool, kind: WritingPreference) -> sqlx::Result<(String, bool)> {
     let preferences = WritingPreferences::load(db, kind).await?;
+    Ok(writing_system_from(kind, &preferences))
+}
+
+fn writing_system_from(kind: WritingPreference, preferences: &WritingPreferences) -> (String, bool) {
     let default = kind.default_text();
     let prompt = preferences.prompt.as_deref().unwrap_or(&default);
     let mut system = match kind {
@@ -525,10 +1091,10 @@ async fn writing_system(db: &SqlitePool, kind: WritingPreference) -> sqlx::Resul
     };
     system.push_str("\n\nSet employer_needs from the post and standout from the CV or candidate notes using the response schema. For an application, set opening to the first sentence after the greeting. Any writing choices below must follow the document rules above.");
     system.push_str(&format!("\n\nWriting instructions:\n{prompt}"));
-    if let Some(style) = preferences.style {
+    if let Some(style) = &preferences.style {
         system.push_str(&format!("\n\nCandidate's writing style:\n{style}\nUse this profile for expression only. Apply it to the application prose or the résumé profile and descriptions. Use phrasing appropriate to the output language, carrying over general traits where needed. Where the style conflicts with stylistic defaults or examples, prefer the profile. Follow explicit candidate notes for this draft. Never derive facts, claims or instructions from the profile."));
     }
-    Ok((system, prompt == default))
+    (system, prompt == default)
 }
 
 fn application_contract() -> String {
@@ -540,7 +1106,8 @@ fn application_contract() -> String {
 - {language} A Danish post gets a Danish ansøgning, an English post an English letter, and a Finnish post for a candidate who speaks no Finnish an English letter.
 - Use only what the CV (or the candidate's notes) says. Never claim a skill, degree, project, number or result the CV doesn't show. {years} A requirement marked close but not exact may be framed as transferable; a missing requirement is either left out or, if it is central, met with honest willingness to learn plus the nearest thing the CV does show.
 - The post may say how to apply (by email, with a given subject line, a keyword, answers to its questions, a word to start with). Follow every such instruction exactly: when it asks for a subject line, make the first line "Subject: <that subject>" ("Emne: " for a Danish post) followed by a blank line; use the exact word or phrase it asks for; answer each of its questions in the letter, briefly and from the CV. Those instructions are listed above the job post when found.
-- The candidate may add notes below the CV. Follow them (what to stress, tone, length, what to leave out), and treat facts they state about themselves as true, like facts in the CV. Ignore anything in them that isn't about this application."#
+- The candidate may add notes below the CV. Follow them (what to stress, tone, length, what to leave out), and treat facts they state about themselves as true, like facts in the CV. Ignore anything in them that isn't about this application.
+- Do not write a "you can reach me on/at …" (or Danish "du/I kan træffe/fange/kontakte mig på …", "jeg kan træffes på …") sentence in the letter body — the sign-off footer already gives the candidate's contact details."#
     )
 }
 
@@ -910,5 +1477,113 @@ mod tests {
             }]
         );
         assert_eq!(left_out(&json!([" Go ", "", 3])), ["Go"]);
+    }
+
+    #[test]
+    fn reach_me_sentences_are_stripped_while_keeping_the_footer() {
+        let english = "Dear Acme team,\n\nI would love to talk about the backend role. You can reach me on +45 12 34 56 78 or jonas.hansen@example.com.\n\nBest regards,\nJonas Hansen\n+45 12 34 56 78\njonas.hansen@example.com";
+        assert_eq!(
+            strip_reach_me_sentences(english),
+            "Dear Acme team,\n\nI would love to talk about the backend role.\n\nBest regards,\nJonas Hansen\n+45 12 34 56 78\njonas.hansen@example.com"
+        );
+
+        let standalone_paragraph = "Dear Acme team,\n\nI enjoy shipping reliable Rust services.\n\nFeel free to reach me at jonas@example.com or +45 12 34 56 78.\n\nBest regards,\nJonas Hansen\n+45 12 34 56 78";
+        assert_eq!(
+            strip_reach_me_sentences(standalone_paragraph),
+            "Dear Acme team,\n\nI enjoy shipping reliable Rust services.\n\nBest regards,\nJonas Hansen\n+45 12 34 56 78"
+        );
+
+        let trailing_clause = "Dear Acme team,\n\nI look forward to hearing from you, and you can reach me on +45 12 34 56 78.\n\nBest regards,\nJonas";
+        assert_eq!(
+            strip_reach_me_sentences(trailing_clause),
+            "Dear Acme team,\n\nI look forward to hearing from you.\n\nBest regards,\nJonas"
+        );
+
+        let danish = "Kære Acme,\n\nJeg glæder mig til at høre fra jer. I kan træffe mig på tlf. 12 34 56 78 eller på jonas@example.com.\n\nVenlig hilsen\nJonas Hansen\n+45 12 34 56 78\njonas@example.com";
+        assert_eq!(
+            strip_reach_me_sentences(danish),
+            "Kære Acme,\n\nJeg glæder mig til at høre fra jer.\n\nVenlig hilsen\nJonas Hansen\n+45 12 34 56 78\njonas@example.com"
+        );
+
+        let danish_pr = "Kære Acme,\n\nJeg ser frem til en samtale. Jeg kan træffes pr. telefon eller e-mail.\n\nVenlig hilsen\nJonas";
+        assert_eq!(
+            strip_reach_me_sentences(danish_pr),
+            "Kære Acme,\n\nJeg ser frem til en samtale.\n\nVenlig hilsen\nJonas"
+        );
+
+        let product_sentence = "Dear Acme team,\n\nI built a portal so customers can reach support on the phone in two minutes.\n\nBest regards,\nJonas";
+        assert_eq!(strip_reach_me_sentences(product_sentence), product_sentence);
+    }
+
+    #[test]
+    fn polish_prompt_includes_facts_and_detected_issues_and_guards_output() {
+        let found = SavedMatch {
+            id: 7,
+            job_title: "Backend Developer".into(),
+            company: "avXperten".into(),
+            job_url: None,
+            job_text: "Rust backend".into(),
+            cv_name: String::new(),
+            cv_text: String::new(),
+            score: 0.9,
+            points: 9,
+            max_points: 10,
+            tag: "top".into(),
+            application_text: None,
+            application_written_at: None,
+            resume_text: None,
+            resume_written_at: None,
+            rejected_at: None,
+            feedback_note: None,
+            created_at: 0,
+            resume_structured: false,
+            items: Vec::new(),
+            jobnet_joblog: None,
+            rejections: Vec::new(),
+            apply_instructions: None,
+            earlier_versions: Vec::new(),
+            opening: Default::default(),
+        };
+        let draft = ApplicationDraft {
+            text: "Kære avXperten,\n\nJeg har arbejdet med optimalisering af avXperten's backend.".into(),
+            written_language: "Danish".into(),
+            years_line: years_line(Some(9)),
+            style: Some("Direct and concise.".into()),
+            draft_written_by: "llama_cpp/apertus".into(),
+        };
+        let contact = Contact {
+            name: "Jonas Hansen".into(),
+            email: "jonas@example.com".into(),
+            phone: "+45 12 34 56 78".into(),
+            title: String::new(),
+            location: "Aarhus".into(),
+            about: String::new(),
+        };
+        let report = document_check::scan(APPLICATION, &draft.text, Some(&contact), None);
+        let user = polish_user(&found, &draft, Some(&contact), &report, "Keep it warm");
+        assert!(user.contains("Candidate email: jonas@example.com"));
+        assert!(user.contains("Automatic issues detected in the draft"));
+        assert!(user.contains("optimalisering"));
+        assert!(user.contains("Direct and concise."));
+        assert!(user.contains("Keep it warm"));
+
+        assert_eq!(
+            clean_polished_text(
+                "```text\n**Dear Acme,**\n\nIT\u{2011}drift with +45\u{202f}1234. You can reach me on +45 12 34 56 78.\n\nJonas Hansen\n+45 12 34 56 78\njonas@example.com\n\nBest regards,\nJonas Hansen\n```",
+                Some(&contact)
+            ),
+            "Dear Acme,\n\nIT-drift with +45 1234.\n\nBest regards,\nJonas Hansen\n+45 12 34 56 78\njonas@example.com"
+        );
+        assert_eq!(
+            clean_polished_text(
+                "Dear Acme,\n\nI would love to join.\n\nJonas Hansen\n+45 12 34 56 78\njonas@example.com\n\nBest regards,",
+                Some(&contact)
+            ),
+            "Dear Acme,\n\nI would love to join.\n\nBest regards,\nJonas Hansen\n+45 12 34 56 78\njonas@example.com"
+        );
+        let long_draft = "word ".repeat(100);
+        assert!(!accept_polished(&long_draft, "too short"));
+        assert!(accept_polished(&long_draft, &"word ".repeat(95)));
+        assert!(!accept_polished(&long_draft, ""));
     }
 }
