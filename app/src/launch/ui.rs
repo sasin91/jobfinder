@@ -27,15 +27,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::vim::{self, ListView, MotionOutcome, MotionState};
 
-/// Compact half-block wordmark split into `JOB` and `FINDER` halves so it renders in
-/// JobFinder's GUI palette (fjord blue + Nordic pine + warm spark `✦`).
+/// Keep the striped sunset within the existing three-line setup header.
 const LOGO_ROWS: &[(&str, &str, &str)] = &[
-    ("  ▀██ ▄▀▀▄ █▀▀▄", " █▀▀▀ ▀█▀ █▄ █ █▀▀▄ █▀▀▀ █▀▀▄", "  ✦"),
-    ("   ██ █  █ █▀▀▄", " █▀▀   █  █▀██ █  █ █▀▀  █▀▀▄", ""),
-    ("▀▄▄█▀ ▀▄▄▀ █▄▄▀", " █    ▄█▄ █ ▀█ █▄▄▀ █▄▄▄ █  █", ""),
+    ("  ▀██ ▄▀▀▄ █▀▀▄", " █▀▀▀ ▀█▀ █▄ █ █▀▀▄ █▀▀▀ █▀▀▄", "   ▄████▄  "),
+    ("   ██ █  █ █▀▀▄", " █▀▀   █  █▀██ █  █ █▀▀  █▀▀▄", "  ▀▀▀▀▀▀▀▀ "),
+    ("▀▄▄█▀ ▀▄▄▀ █▄▄▀", " █    ▄█▄ █ ▀█ █▄▄▀ █▄▄▄ █  █", " ━━▀▀▀▀▀▀━━"),
 ];
 
-const LOGO_MIN_WIDTH: u16 = 52;
+const LOGO_MIN_WIDTH: u16 = 60;
 const LOGO_MIN_HEIGHT: u16 = 22;
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -56,8 +55,7 @@ impl From<io::Error> for Abort {
 
 pub(super) type UiResult<T> = Result<T, Abort>;
 
-/// Semantic terminal colors: interactive UI follows Omarchy's active theme while the
-/// JobFinder brand mark derives directly from `jobfinder::desktop::style::{DARK, LIGHT}`.
+/// Sunset colors by default, with live Omarchy and gum overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Theme {
     pub accent: Color,
@@ -75,21 +73,20 @@ pub(super) struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        let mut theme = Self {
-            accent: Color::Cyan,
-            brand_primary: Color::Cyan,
-            brand_secondary: Color::Blue,
-            brand_spark: Color::Yellow,
-            fg: Color::Reset,
+        let rgb = |r, g, b| Color::Rgb { r, g, b };
+        Self {
+            accent: rgb(94, 233, 255),
+            brand_primary: rgb(255, 158, 95),
+            brand_secondary: rgb(255, 110, 184),
+            brand_spark: rgb(255, 220, 129),
+            fg: rgb(231, 227, 255),
             bright: Color::White,
-            muted: Color::DarkGrey,
-            green: Color::Green,
-            yellow: Color::Yellow,
-            red: Color::Red,
-            selection_bg: Color::DarkGrey,
-        };
-        theme.apply_gui_brand(false);
-        theme
+            muted: rgb(174, 166, 211),
+            green: rgb(103, 241, 192),
+            yellow: rgb(255, 220, 129),
+            red: rgb(255, 120, 139),
+            selection_bg: rgb(62, 39, 101),
+        }
     }
 }
 
@@ -2620,7 +2617,8 @@ fn iced_to_crossterm(color: iced::Color) -> Color {
 fn draw_wordmark(out: &mut io::Stdout, theme: &Theme, layout: &Layout, compact_title: &str) {
     let pad = layout.pad();
     if layout.show_logo() {
-        for &(job, finder, spark) in LOGO_ROWS {
+        let sunset = [theme.brand_spark, theme.brand_primary, theme.brand_secondary];
+        for (&(job, finder, stripe), color) in LOGO_ROWS.iter().zip(sunset) {
             let _ = execute!(
                 out,
                 Print(&pad),
@@ -2628,8 +2626,8 @@ fn draw_wordmark(out: &mut io::Stdout, theme: &Theme, layout: &Layout, compact_t
                 Print(job),
                 SetForegroundColor(theme.brand_secondary),
                 Print(finder),
-                SetForegroundColor(theme.brand_spark),
-                Print(spark),
+                SetForegroundColor(color),
+                Print(stripe),
                 ResetColor,
                 Print("\n")
             );
@@ -2854,6 +2852,14 @@ fn format_table_lines(headers: &[&str], rows: &[Vec<Cell>], max_total_width: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sunset_fits_smallest_full_header() {
+        for &(job, finder, stripe) in LOGO_ROWS {
+            let width = job.width() + finder.width() + stripe.width();
+            assert!(width <= usize::from(LOGO_MIN_WIDTH) - 4);
+        }
+    }
 
     #[test]
     fn parses_omarchy_colors_toml_and_derives_gui_brand_colors() {

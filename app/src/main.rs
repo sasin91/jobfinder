@@ -2,7 +2,7 @@
 //!
 //!   jobfinder [--port 8765] [--database path\to\jobfinder.sqlite] [--laya path\to\laya]
 //!             [--llama path\to\llama]
-//!       opens the app's window (desktop/) and serves what the Jobnet extension asks for on
+//!       opens the TUI in a console (including Explorer launches). The desktop fallback serves on
 //!       127.0.0.1 beside it (server); with Laya's model from the laya folder next to the
 //!       database unless --laya names another; with the app's own llama.cpp model (llama-server
 //!       and models\*.gguf) from the llama folder next to the database unless --llama names
@@ -90,7 +90,7 @@ const USAGE: &str = "usage: jobfinder [--database <file>]
        jobfinder mail status | draft <match-id> [--dry-run] | inbox [replies|alerts|<query>] | sync-replies | digest [--dry-run] [--database <file>]
        jobfinder read-pdf   (a PDF on stdin, its text on stdout; the app runs it)
 
-In an interactive terminal, jobfinder opens the TUI. Use --desktop for the desktop app.
+Windows double-clicks and interactive terminals open the TUI. Use --desktop for the desktop app.
 Use scan --scheduled for a timer or scan --manual for an interactive run.
 JobFinder uses one local SQLite database. --database overrides the saved location for this run.";
 

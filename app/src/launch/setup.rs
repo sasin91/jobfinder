@@ -59,13 +59,13 @@ pub fn choose_database(default: &Path) -> std::result::Result<Option<PathBuf>, S
     let home = dirs::home_dir().unwrap_or_else(|| folder.to_path_buf());
 
     loop {
-        ui::draw_banner(Some("First-run storage"));
+        ui::draw_banner(Some("Welcome to JobFinder  /  Choose a folder"));
         ui::paragraph(
-            "JobFinder keeps your profile, searches, matches, and local data in one folder.",
+            "Your profile, searches and matches stay in one local folder. Use the arrow keys to choose and Enter to confirm.",
             Tone::Muted,
         );
         println!();
-        ui::kv_table(&[("Default folder", folder.display().to_string(), Tone::Bright)]);
+        ui::paragraph(&format!("Default folder: {}", folder.display()), Tone::Bright);
         println!();
 
         #[derive(Clone, Copy)]
@@ -77,7 +77,7 @@ pub fn choose_database(default: &Path) -> std::result::Result<Option<PathBuf>, S
         }
 
         let options = vec![
-            Choice::new(Pick::Default, format!("Use default folder ({})", folder.display())),
+            Choice::new(Pick::Default, "Use default folder"),
             Choice::new(Pick::Browse, "Browse for another folder…"),
             Choice::new(Pick::Custom, "Enter a custom folder path…"),
             Choice::new(Pick::Quit, "Quit"),

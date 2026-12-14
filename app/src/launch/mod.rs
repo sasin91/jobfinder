@@ -47,7 +47,7 @@ const SHORTLIST_PREVIEW_LIMIT: usize = 5;
 const DASHBOARD_REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 pub(super) fn terminal_launch() -> bool {
-    io::stdin().is_terminal() && io::stdout().is_terminal() && !super::own_console()
+    io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
 pub(super) fn refresh_widget() {
@@ -82,7 +82,10 @@ pub(super) fn offer_widget(database: &Path, port: u16) {
 pub(super) fn tui(args: &[String]) -> ExitCode {
     if !terminal_launch() {
         eprintln!("JobFinder's TUI needs an interactive terminal.");
-        return ExitCode::FAILURE;
+        return super::ended_by_hand(ExitCode::FAILURE);
+    }
+    if super::own_console() {
+        let _ = crossterm::execute!(io::stdout(), crossterm::terminal::SetTitle("JobFinder"));
     }
     let mut database = None;
     let mut port = None;
@@ -93,12 +96,12 @@ pub(super) fn tui(args: &[String]) -> ExitCode {
                 port = value.parse::<u16>().ok().filter(|port| *port != 0);
                 if port.is_none() {
                     eprintln!("--port needs a number between 1 and 65535.");
-                    return ExitCode::FAILURE;
+                    return super::ended_by_hand(ExitCode::FAILURE);
                 }
             }
             _ => {
                 eprintln!("Usage: jobfinder tui [--database <file>] [--port <port>]");
-                return ExitCode::FAILURE;
+                return super::ended_by_hand(ExitCode::FAILURE);
             }
         }
     }
@@ -108,7 +111,7 @@ pub(super) fn tui(args: &[String]) -> ExitCode {
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("JobFinder: {error}");
-            return ExitCode::FAILURE;
+            return super::ended_by_hand(ExitCode::FAILURE);
         }
     };
     match terminal_app(
@@ -120,7 +123,7 @@ pub(super) fn tui(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("JobFinder: {error}");
-            ExitCode::FAILURE
+            super::ended_by_hand(ExitCode::FAILURE)
         }
     }
 }
@@ -559,7 +562,7 @@ fn terminal_app(
                         };
                     }
                 }
-                KeyCode::Char('?') => {
+                KeyCode::Char('?') | KeyCode::F(1) => {
                     let (next, _) =
                         screen.suspend(|| ui::pager("Vim navigation & keybindings", vim::HELP_TEXT))?;
                     screen = next;
@@ -657,7 +660,7 @@ fn terminal_app(
                     Err(err) => message = err,
                 }
             }
-            KeyCode::Char('?') => {
+            KeyCode::Char('?') | KeyCode::F(1) => {
                 let (next, _) =
                     screen.suspend(|| ui::pager("Vim navigation & keybindings", vim::HELP_TEXT))?;
                 screen = next;
@@ -782,7 +785,7 @@ fn terminal_app(
                 task_motion.clear();
                 message.clear();
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('s') | KeyCode::F(2) => {
                 let (next, answer) = screen.suspend(|| setup::run(&runtime, &context, &database, port, None))?;
                 screen = next;
                 offer = omarchy::available();
@@ -991,7 +994,7 @@ impl Screen {
             Print("\r\n"),
             Print(&pad),
             SetForegroundColor(theme.brand_spark),
-            Print("✦ "),
+            Print("◒ "),
             SetAttribute(Attribute::Bold),
             SetForegroundColor(theme.brand_primary),
             Print("Job"),
@@ -999,7 +1002,7 @@ impl Screen {
             Print("Finder"),
             SetAttribute(Attribute::Reset),
             SetForegroundColor(theme.muted),
-            Print("  ·  Shortlist & Dashboard"),
+            Print("  /  Shortlist & Dashboard"),
         )?;
         if context.game_mode.running() {
             queue!(
@@ -1229,13 +1232,19 @@ impl Screen {
             Print("\r\n")
         )?;
 
-        // --- Compact 2-Column Full-Parity Action Grid ---
+        // A DOS-style shortcut strip stays visible even when the action labels are clipped.
+        let shortcuts = if layout.width >= 58 {
+            " F1 Help    F2 Setup    Enter Open    d Desktop    q Quit "
+        } else {
+            " F1 Help  F2 Setup  q Quit "
+        };
         queue!(
             self.0,
             Print("\r\n"),
             Print(&pad),
-            SetForegroundColor(theme.muted),
-            Print(&rule),
+            SetBackgroundColor(theme.selection_bg),
+            SetForegroundColor(theme.bright),
+            Print(format!("{:^width$}", ui::fit_width(shortcuts, layout.width), width = layout.width)),
             ResetColor,
             Print("\r\n")
         )?;
@@ -1279,7 +1288,7 @@ impl Screen {
             ("i", int_label),
             ("p", game_label.into()),
             ("s", "Setup wizard".into()),
-            ("o", "Settings  [?] Keys  [q] Quit".into()),
+            ("o", "Settings".into()),
         ];
 
         let col_width = (layout.width / 2).max(20);
