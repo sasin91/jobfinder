@@ -48,6 +48,12 @@ and `--llama folder`. A second launch with `task-manager` or `open <link>`
 for the same database and port routes to the existing terminal when it returns
 to the dashboard. Linux graphical launches need an installed terminal emulator.
 
+The dashboard uses spare rows for match details and a preview of the selected
+posting. Press `o` to change **Retrowave footer** (off by default) and
+**Startup splash** independently. The splash only appears if loading takes
+longer than 180 ms. A nonempty `NO_COLOR` hides artwork without changing your
+saved preferences.
+
 To test both listeners with a temporary database on Linux, close JobFinder and
 run `python3 tests/terminal_services.py target/release/jobfinder`.
 

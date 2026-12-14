@@ -7,6 +7,7 @@ mod searches;
 mod settings;
 pub(super) mod setup;
 mod shortlist;
+pub(super) mod sunset;
 mod tasks;
 mod taxonomy;
 mod ui;
@@ -43,7 +44,6 @@ use self::ui::{Layout, Theme};
 use self::vim::{ListView, MotionOutcome, MotionState};
 
 const INSTALL_QUESTION: &str = "Add JobFinder scan status to the Omarchy bar?";
-const SHORTLIST_PREVIEW_LIMIT: usize = 5;
 const DASHBOARD_REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 pub(super) fn terminal_launch() -> bool {
@@ -116,7 +116,7 @@ impl DashboardData {
     async fn load(context: &Context) -> Self {
         let shortlist = jobfinder::matches::match_model::best_first(
             context.db(),
-            SHORTLIST_PREVIEW_LIMIT,
+            usize::from(Layout::measure().rows).max(1),
             "",
             SHORTLIST,
         )
@@ -224,6 +224,7 @@ pub(super) fn terminal_app(
     let mut history_expanded: HashSet<i64> = HashSet::new();
     let mut task_motion = MotionState::default();
     let mut shortlist_selected = 0usize;
+    let mut post = None;
     let mut dash_motion = MotionState::default();
 
     let mut message = String::new();
@@ -296,13 +297,8 @@ pub(super) fn terminal_app(
             dash = runtime.block_on(DashboardData::load(&context));
             last_dash_refresh = Instant::now();
         }
-        if !dash.shortlist.is_empty() {
-            shortlist_selected = shortlist_selected.min(dash.shortlist.len() - 1);
-        } else {
-            shortlist_selected = 0;
-        }
-
         let snapshot = runtime.block_on(scan_status::snapshot(context.db(), &database))?;
+        let mut preview_len = 0;
         let mut current_tasks: Vec<tasks::Entry> = Vec::new();
         let mut current_history: Vec<task_manager::HistoryRow> = Vec::new();
         let mut history_total = 0i64;
@@ -313,8 +309,9 @@ pub(super) fn terminal_app(
                 current_history = runtime.block_on(task_manager::history_rows(&context, &history_expanded));
             }
             let task_cmd = task_motion.showcmd();
+            screen.dashboard = None;
             tasks::draw(
-                &mut screen.0,
+                &mut screen.out,
                 tasks::View {
                     tab: task_tab,
                     tasks: &current_tasks,
@@ -329,7 +326,32 @@ pub(super) fn terminal_app(
             )?;
         } else {
             let dash_cmd = dash_motion.showcmd();
+            let layout = Layout::measure();
+            let ai_summary = context.llm_jobs.summary_line();
+            let extra_rows = context.billing.active().count()
+                + usize::from(ai_summary.is_some())
+                + usize::from(snapshot.last_provider.is_some())
+                + usize::from(!message.is_empty()) * 2;
+            preview_len = preview_capacity(layout, extra_rows).min(dash.shortlist.len());
+            shortlist_selected = shortlist_selected.min(preview_len.saturating_sub(1));
+            let spacing = Spacing::new(layout, extra_rows, preview_len, screen.wallpaper);
+            if spacing.preview > 0 {
+                let id = dash.shortlist[shortlist_selected].id;
+                if !matches!(&post, Some((saved, refreshed, _)) if *saved == id && *refreshed == last_dash_refresh) {
+                    let text = runtime.block_on(
+                        sqlx::query_scalar::<_, String>("SELECT substr(job_text, 1, 8192) FROM matches WHERE id = ?")
+                            .bind(id)
+                            .fetch_one(context.db()),
+                    ).unwrap_or_default();
+                    post = Some((id, last_dash_refresh, text));
+                }
+            }
             screen.draw(
+                layout,
+                spacing,
+                post.as_ref().map_or("", |(_, _, text)| text.as_str()),
+                preview_len,
+                ai_summary.as_deref(),
                 &context,
                 &dash,
                 shortlist_selected,
@@ -344,20 +366,38 @@ pub(super) fn terminal_app(
         if !event::poll(Duration::from_secs(1))? {
             continue;
         }
+        let event = event::read()?;
+        if matches!(event, Event::Resize(..)) {
+            dash = runtime.block_on(DashboardData::load(&context));
+            last_dash_refresh = Instant::now();
+            continue;
+        }
         let Event::Key(KeyEvent {
             code,
             modifiers,
             kind,
             ..
-        }) = event::read()?
+        }) = event
         else {
             continue;
         };
         if !matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
         }
-        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
-            break;
+        let interrupt = code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL);
+        let dashboard_quit = !show_tasks
+            && (code == KeyCode::Char('q') || (code == KeyCode::Esc && !dash_motion.is_pending()));
+        if interrupt || dashboard_quit {
+            dash_motion.clear();
+            task_motion.clear();
+            let (next, answer) = screen.suspend(|| {
+                ui::confirm("Quit JobFinder?", false, "Quit", "Stay")
+            })?;
+            screen = next;
+            if matches!(answer, Ok(true)) {
+                break;
+            }
+            continue;
         }
 
         if show_tasks {
@@ -391,7 +431,6 @@ pub(super) fn terminal_app(
             }
 
             match code {
-                KeyCode::Char('q') => break,
                 KeyCode::Tab | KeyCode::BackTab => {
                     task_tab = match task_tab {
                         tasks::Tab::Live => tasks::Tab::History,
@@ -413,7 +452,7 @@ pub(super) fn terminal_app(
                         message.clear();
                     }
                 }
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h' | 't') => {
+                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h' | 't' | 'q') => {
                     show_tasks = false;
                     task_motion.clear();
                     message.clear();
@@ -513,15 +552,15 @@ pub(super) fn terminal_app(
             dash_motion.clear();
             continue;
         }
-        // Keep `M` free on the dashboard for `[M] Language & local models` (shortlist preview has <= 5 rows).
+        // Keep `M` free on the dashboard for `[M] Language & local models`.
         if code != KeyCode::Char('M') {
             match vim::apply_list_motion(
                 code,
                 modifiers,
                 ListView {
-                    len: dash.shortlist.len(),
+                    len: preview_len,
                     offset: 0,
-                    visible: dash.shortlist.len().max(1),
+                    visible: preview_len.max(1),
                     selected: shortlist_selected,
                 },
                 &mut dash_motion,
@@ -539,7 +578,6 @@ pub(super) fn terminal_app(
         }
 
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => break,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(row) = dash.shortlist.get(shortlist_selected) {
                     let id = row.id;
@@ -568,9 +606,9 @@ pub(super) fn terminal_app(
                     }
                 }
             }
-            KeyCode::Char(c @ '1'..='5') => {
+            KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
-                if let Some(row) = dash.shortlist.get(idx) {
+                if let Some(row) = dash.shortlist[..preview_len].get(idx) {
                     shortlist_selected = idx;
                     let id = row.id;
                     let (next, answer) =
@@ -719,7 +757,7 @@ pub(super) fn terminal_app(
                 task_motion.clear();
                 message.clear();
             }
-            KeyCode::Char('s') | KeyCode::F(2) => {
+            KeyCode::F(2) => {
                 let (next, answer) = screen.suspend(|| setup::run(runtime, &context, &database, port, None))?;
                 screen = next;
                 offer = omarchy::available();
@@ -864,13 +902,77 @@ fn app_command() -> io::Result<Command> {
     Ok(command)
 }
 
-struct Screen(io::Stdout);
+const ACTION_COUNT: usize = 15;
+
+fn action_columns(width: usize) -> usize {
+    if width >= 116 { 4 } else { 2 }
+}
+
+fn preview_capacity(layout: Layout, extra_rows: usize) -> usize {
+    // Header, counts, navigation hints, scan status, health and shortcut bar.
+    let reserved = 11 + ACTION_COUNT.div_ceil(action_columns(layout.width)) + extra_rows;
+    usize::from(layout.rows).saturating_sub(reserved).max(1)
+}
+
+/// Spend spare rows on readability only after fitting as many matches as possible.
+#[derive(Debug)]
+struct Spacing {
+    details: bool,
+    match_gap: bool,
+    action_gap: bool,
+    preview: usize,
+    before_status: usize,
+}
+
+impl Spacing {
+    fn new(layout: Layout, extra: usize, matches: usize, wallpaper: bool) -> Self {
+        let mut free = preview_capacity(layout, extra).saturating_sub(matches);
+        let details = matches > 0 && free >= matches;
+        if details {
+            free -= matches;
+        }
+        let match_gap = matches > 0 && free >= matches;
+        if match_gap {
+            free -= matches;
+        }
+        let actions = ACTION_COUNT.div_ceil(action_columns(layout.width));
+        let action_gap = free >= actions + 1;
+        if action_gap {
+            free -= actions + 1;
+        }
+        // The optional landscape is a small footer, even on a very tall display.
+        if wallpaper && layout.cols >= 80 && free >= sunset::WAVE_ROWS {
+            free -= sunset::WAVE_ROWS;
+        }
+        let preview = if matches > 0 && free >= 6 { (free - 3).min(24) } else { 0 };
+        if preview > 0 {
+            free -= preview + 2;
+        }
+        Self {
+            details,
+            match_gap,
+            action_gap,
+            preview,
+            before_status: free,
+        }
+    }
+}
+
+struct Screen {
+    out: io::Stdout,
+    dashboard: Option<(Layout, Vec<u8>)>,
+    wallpaper: bool,
+}
 
 impl Screen {
     fn open() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let mut screen = Self(stdout());
-        execute!(screen.0, EnterAlternateScreen, Hide)?;
+        let mut screen = Self {
+            out: stdout(),
+            dashboard: None,
+            wallpaper: sunset::Artwork::Wallpaper.enabled(),
+        };
+        execute!(screen.out, EnterAlternateScreen, Hide)?;
         Ok(screen)
     }
 
@@ -883,6 +985,11 @@ impl Screen {
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
+        layout: Layout,
+        spacing: Spacing,
+        post: &str,
+        preview_len: usize,
+        ai_summary: Option<&str>,
         context: &Context,
         dash: &DashboardData,
         shortlist_selected: usize,
@@ -893,9 +1000,8 @@ impl Screen {
         showcmd: &str,
     ) -> io::Result<()> {
         let theme = Theme::load();
-        let layout = Layout::measure();
         let pad = layout.pad();
-        let rule = "─".repeat(layout.width);
+        let mut frame = Vec::new();
 
         let local_time = |timestamp| {
             chrono::DateTime::from_timestamp(timestamp, 0)
@@ -904,7 +1010,7 @@ impl Screen {
 
         // Top brand bar
         queue!(
-            self.0,
+            frame,
             MoveTo(0, 0),
             Clear(ClearType::All),
             Print("\r\n"),
@@ -922,7 +1028,7 @@ impl Screen {
         )?;
         if context.game_mode.running() {
             queue!(
-                self.0,
+                frame,
                 Print("   "),
                 SetForegroundColor(theme.green),
                 SetAttribute(Attribute::Bold),
@@ -933,7 +1039,7 @@ impl Screen {
         let active_ai = context.llm_jobs.active_count();
         if active_ai > 0 {
             queue!(
-                self.0,
+                frame,
                 Print("   "),
                 SetForegroundColor(theme.accent),
                 SetAttribute(Attribute::Bold),
@@ -943,7 +1049,7 @@ impl Screen {
         }
         if dash.unread_notifications > 0 {
             queue!(
-                self.0,
+                frame,
                 Print("   "),
                 SetForegroundColor(theme.yellow),
                 SetAttribute(Attribute::Bold),
@@ -952,20 +1058,19 @@ impl Screen {
             )?;
         }
         queue!(
-            self.0,
+            frame,
             ResetColor,
             Print("\r\n"),
             Print(&pad),
             SetForegroundColor(theme.muted),
-            Print(&rule),
-            ResetColor,
-            Print("\r\n")
         )?;
+        queue!(frame, Print("─".repeat(layout.width)))?;
+        queue!(frame, ResetColor, Print("\r\n"))?;
 
         // API billing banners if active
         for provider in context.billing.active() {
             queue!(
-                self.0,
+                frame,
                 Print(&pad),
                 SetForegroundColor(theme.yellow),
                 SetAttribute(Attribute::Bold),
@@ -981,7 +1086,7 @@ impl Screen {
         let counts_line: String = dash
             .counts
             .iter()
-            .filter(|(k, _, c)| *k == SHORTLIST || *k == "all" || *c > 0)
+            .filter(|(k, _, c)| *k != SHORTLIST && (*k == "all" || *c > 0))
             .map(|(k, label, c)| {
                 let short_label = match *k {
                     "not_joblogged" => "Unlogged",
@@ -995,7 +1100,7 @@ impl Screen {
             .join(" · ");
 
         queue!(
-            self.0,
+            frame,
             Print("\r\n"),
             Print(&pad),
             SetForegroundColor(theme.bright),
@@ -1011,14 +1116,15 @@ impl Screen {
 
         if dash.shortlist.is_empty() {
             queue!(
-                self.0,
+                frame,
                 Print(&pad),
                 SetForegroundColor(theme.muted),
                 Print("  No matches on the shortlist yet. Press [a] to match a job or [m] to scan.\r\n"),
                 ResetColor
             )?;
         } else {
-            for (idx, row) in dash.shortlist.iter().enumerate() {
+            let digits = preview_len.to_string().len();
+            for (idx, row) in dash.shortlist[..preview_len].iter().enumerate() {
                 let selected = idx == shortlist_selected;
                 let score_color = if row.tag == "top" || row.percent >= 75 {
                     theme.green
@@ -1029,38 +1135,70 @@ impl Screen {
                 };
                 let cursor = if selected { "▸" } else { " " };
                 let num = idx + 1;
-                let title_budget = layout.width.saturating_sub(14);
-                let mut detail = row.title.clone();
-                if !row.opening.is_empty() {
-                    detail.push_str(&format!(" · {}", row.opening));
+                let prefix = format!("{cursor} [{num:>digits$}] ");
+                let budget = layout.width.saturating_sub(prefix.chars().count() + 5);
+                let mut details = vec![format!("Saved {}", row.saved_on)];
+                for info in [&row.opening, &row.done, &row.notes] {
+                    if !info.is_empty() {
+                        details.push(info.clone());
+                    }
                 }
+                let detail = if spacing.details || details.len() == 1 {
+                    row.title.clone()
+                } else {
+                    format!("{} · {}", row.title, details[1..].join(" · "))
+                };
+                let date = if !spacing.details && layout.width >= 100 {
+                    format!("  {}", details[0])
+                } else {
+                    String::new()
+                };
+                let title_budget = budget.saturating_sub(unicode_width::UnicodeWidthStr::width(date.as_str()));
                 let fitted = ui::fit_width(&detail, title_budget);
+                let padding = title_budget.saturating_sub(unicode_width::UnicodeWidthStr::width(fitted.as_str()));
 
-                queue!(self.0, Print(&pad))?;
+                queue!(frame, Print(&pad))?;
                 if selected {
-                    queue!(self.0, SetBackgroundColor(theme.selection_bg))?;
+                    queue!(frame, SetBackgroundColor(theme.selection_bg))?;
                 }
                 queue!(
-                    self.0,
+                    frame,
                     SetForegroundColor(if selected { theme.accent } else { theme.muted }),
-                    Print(format!("{cursor} [{num}] ")),
+                    Print(prefix),
                     SetForegroundColor(score_color),
                     SetAttribute(Attribute::Bold),
                     Print(format!("{:>3}% ", row.percent)),
-                    SetAttribute(Attribute::Reset),
+                    SetAttribute(Attribute::NormalIntensity),
                     SetForegroundColor(if selected { theme.bright } else { theme.fg }),
                     Print(&fitted),
+                    SetForegroundColor(theme.muted),
+                    Print(" ".repeat(padding)),
+                    Print(&date),
                     ResetColor,
                     Print("\r\n")
                 )?;
+                if spacing.details {
+                    queue!(
+                        frame,
+                        Print(&pad),
+                        Print(" ".repeat(layout.width - budget)),
+                        SetForegroundColor(theme.fg),
+                        Print(ui::fit_width(&details.join(" · "), budget)),
+                        ResetColor,
+                        Print("\r\n")
+                    )?;
+                }
+                if spacing.match_gap {
+                    queue!(frame, Print("\r\n"))?;
+                }
             }
             let hint = if showcmd.is_empty() {
-                "  j/k select · gg/G · l/Enter or 1–5 open · / search · [b] full Shortlist"
+                "  j/k select · gg/G · l/Enter or 1–9 open · / search · [b] full Shortlist"
             } else {
                 "  [g] press g for top · Esc cancel"
             };
             queue!(
-                self.0,
+                frame,
                 Print(&pad),
                 SetForegroundColor(theme.muted),
                 Print(ui::fit_width(hint, layout.width)),
@@ -1068,6 +1206,28 @@ impl Screen {
                 ResetColor
             )?;
         }
+
+        if spacing.preview > 0 {
+            let row = &dash.shortlist[shortlist_selected];
+            let title = format!("Job preview  /  {}", row.title);
+            queue!(
+                frame,
+                Print("\r\n"),
+                Print(&pad),
+                SetForegroundColor(theme.accent),
+                Print(ui::fit_width(&title, layout.width)),
+                ResetColor,
+                Print("\r\n")
+            )?;
+            let text = if post.trim().is_empty() { "No job description saved." } else { post.trim() };
+            let lines = ui::wrap_text(&ui::clean_multiline(text), layout.width);
+            for line in lines.iter().take(spacing.preview) {
+                queue!(frame, Print(&pad), SetForegroundColor(theme.fg), Print(ui::fit_width(line, layout.width)),
+                    ResetColor, Print("\r\n"))?;
+            }
+            queue!(frame, Print("\r\n".repeat(spacing.preview.saturating_sub(lines.len()))))?;
+        }
+        queue!(frame, Print("\r\n".repeat(spacing.before_status)))?;
 
         // --- Compact Scan & System Status ---
         let (status, status_color) = match snapshot.origin.as_deref() {
@@ -1078,7 +1238,7 @@ impl Screen {
         };
 
         queue!(
-            self.0,
+            frame,
             Print("\r\n"),
             Print(&pad),
             SetForegroundColor(status_color),
@@ -1088,30 +1248,30 @@ impl Screen {
         )?;
         if let Some(time) = snapshot.started_at.and_then(local_time) {
             queue!(
-                self.0,
+                frame,
                 SetForegroundColor(theme.muted),
                 Print(format!(" · since {time}"))
             )?;
         }
         if let Some(time) = snapshot.snoozed_until.and_then(local_time) {
             queue!(
-                self.0,
+                frame,
                 SetForegroundColor(theme.yellow),
                 Print(format!(" · snoozed until {time}"))
             )?;
         }
-        queue!(self.0, ResetColor, Print("\r\n"))?;
+        queue!(frame, ResetColor, Print("\r\n"))?;
 
-        if let Some(ai_summary) = context.llm_jobs.summary_line() {
+        if let Some(ai_summary) = ai_summary {
             queue!(
-                self.0,
+                frame,
                 Print(&pad),
                 SetForegroundColor(theme.accent),
                 SetAttribute(Attribute::Bold),
                 Print("⟳ AI generating: "),
                 SetAttribute(Attribute::Reset),
                 SetForegroundColor(theme.bright),
-                Print(ui::fit_width(&ai_summary, layout.width.saturating_sub(17))),
+                Print(ui::fit_width(ai_summary, layout.width.saturating_sub(17))),
                 ResetColor,
                 Print("\r\n")
             )?;
@@ -1119,7 +1279,7 @@ impl Screen {
 
         if let Some(provider) = &snapshot.last_provider {
             queue!(
-                self.0,
+                frame,
                 Print(&pad),
                 SetForegroundColor(theme.muted),
                 Print("  Last model: "),
@@ -1140,7 +1300,7 @@ impl Screen {
             theme.muted
         };
         queue!(
-            self.0,
+            frame,
             Print(&pad),
             SetForegroundColor(health_color),
             Print(ui::fit_width(&health_line, layout.width)),
@@ -1155,7 +1315,7 @@ impl Screen {
             " F1 Help  F2 Setup  q Quit "
         };
         queue!(
-            self.0,
+            frame,
             Print("\r\n"),
             Print(&pad),
             SetBackgroundColor(theme.selection_bg),
@@ -1190,7 +1350,7 @@ impl Screen {
             "Game mode"
         };
 
-        let left: Vec<(&str, String)> = vec![
+        let actions: [(&str, String); ACTION_COUNT] = [
             ("b", format!("Shortlist ({shortlist_count})")),
             ("a", "Match a job".into()),
             ("f", "Job searches".into()),
@@ -1199,48 +1359,48 @@ impl Screen {
             ("z", "Snooze scans (1h)".into()),
             ("t", "Task Manager".into()),
             ("d", "Paired devices".into()),
-        ];
-        let right: Vec<(&str, String)> = vec![
             ("M", "Language & local models".into()),
             ("w", "Writing & profile".into()),
             ("x", "Taxonomy".into()),
             ("n", notif_label),
             ("i", int_label),
             ("p", game_label.into()),
-            ("s", "Setup wizard".into()),
             ("o", "Settings".into()),
         ];
 
-        let col_width = (layout.width / 2).max(20);
-        for (l, r) in left.iter().zip(right.iter()) {
-            let l_text = ui::fit_width(&l.1, col_width.saturating_sub(6));
-            let l_pad = " ".repeat(col_width.saturating_sub(5 + unicode_width::UnicodeWidthStr::width(l_text.as_str())));
-            let r_text = ui::fit_width(&r.1, layout.width.saturating_sub(col_width + 5));
-            queue!(
-                self.0,
-                Print(&pad),
-                SetForegroundColor(theme.accent),
-                SetAttribute(Attribute::Bold),
-                Print(format!("[{}] ", l.0)),
-                SetAttribute(Attribute::Reset),
-                SetForegroundColor(theme.fg),
-                Print(&l_text),
-                Print(&l_pad),
-                SetForegroundColor(theme.accent),
-                SetAttribute(Attribute::Bold),
-                Print(format!("[{}] ", r.0)),
-                SetAttribute(Attribute::Reset),
-                SetForegroundColor(theme.fg),
-                Print(&r_text),
-                ResetColor,
-                Print("\r\n")
-            )?;
+        let columns = action_columns(layout.width);
+        let rows = actions.len().div_ceil(columns);
+        let col_width = layout.width / columns;
+        for row in 0..rows {
+            if spacing.action_gap {
+                queue!(frame, Print("\r\n"))?;
+            }
+            if row > 0 {
+                queue!(frame, Print("\r\n"))?;
+            }
+            queue!(frame, Print(&pad))?;
+            for col in 0..columns {
+                let Some((key, label)) = actions.get(col * rows + row) else { break };
+                let text = ui::fit_width(label, col_width.saturating_sub(5));
+                let used = 4 + unicode_width::UnicodeWidthStr::width(text.as_str());
+                queue!(
+                    frame,
+                    SetForegroundColor(theme.accent),
+                    SetAttribute(Attribute::Bold),
+                    Print(format!("[{key}] ")),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(theme.fg),
+                    Print(text),
+                    ResetColor,
+                    Print(" ".repeat(col_width.saturating_sub(used)))
+                )?;
+            }
         }
 
         if !message.is_empty() {
             queue!(
-                self.0,
-                Print("\r\n"),
+                frame,
+                Print("\r\n\r\n"),
                 Print(&pad),
                 SetForegroundColor(theme.accent),
                 Print("● "),
@@ -1249,13 +1409,52 @@ impl Screen {
                 ResetColor
             )?;
         }
-        self.0.flush()
+        // A one-second status poll normally leaves the dashboard unchanged.
+        // Skip the pixel work and terminal redraw until content or size changes.
+        if self.dashboard.as_ref().is_some_and(|(size, last)| *size == layout && *last == frame) {
+            return Ok(());
+        }
+        let panel_rows = frame.iter().filter(|&&byte| byte == b'\n').count()
+            + usize::from(!frame.ends_with(b"\n"));
+        let mut art = Vec::new();
+        if self.wallpaper {
+            sunset::wallpaper(&mut art, layout, panel_rows)?;
+        }
+        self.out.write_all(&frame)?;
+        self.out.write_all(&art)?;
+        self.out.flush()?;
+        self.dashboard = Some((layout, frame));
+        Ok(())
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = execute!(self.0, Show, LeaveAlternateScreen);
+        let _ = execute!(self.out, Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+
+    #[test]
+    fn tall_dashboard_uses_spare_rows_for_details_and_preview() {
+        let layout = Layout::from_size(190, 80);
+        let spacing = Spacing::new(layout, 1, 11, false);
+        assert!(spacing.details && spacing.match_gap && spacing.action_gap);
+        assert!(spacing.preview > 0);
+        assert_eq!(33 + 5 + spacing.preview + 2 + spacing.before_status, 64);
+        let small = Spacing::new(Layout::from_size(80, 24), 0, 5, false);
+        assert!(!small.details && !small.match_gap && !small.action_gap);
+        assert_eq!(small.preview, 0);
+    }
+
+    #[test]
+    fn shortlist_expands_and_reserves_room_for_status() {
+        assert_eq!(preview_capacity(Layout::from_size(80, 24), 0), 5);
+        assert_eq!(preview_capacity(Layout::from_size(190, 80), 1), 64);
+        assert_eq!(preview_capacity(Layout::from_size(120, 32), 4), 13);
     }
 }

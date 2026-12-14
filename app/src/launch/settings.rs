@@ -5,6 +5,7 @@ use jobfinder::context::Context;
 use jobfinder::job_scan::scan_service;
 use jobfinder::preferences;
 
+use super::sunset::{self, Artwork};
 use super::ui::{self, Abort, Choice, Tone};
 
 /// Navigation destination requested from Settings.
@@ -100,6 +101,7 @@ pub(super) async fn run(context: &Context, mut available: Option<Update>) -> Res
             AutoWriteTop,
             PdfSaveDir,
             PreferredEditor,
+            Toggle(Artwork),
             ToggleGameMode,
             Back,
         }
@@ -112,6 +114,10 @@ pub(super) async fn run(context: &Context, mut available: Option<Update>) -> Res
             ));
         }
         options.push(Choice::new(Pick::CheckUpdate, "Check for updates"));
+        for (art, label) in [(Artwork::Wallpaper, "Retrowave footer"), (Artwork::Splash, "Startup splash")] {
+            let state = if art.configured() { "On" } else { "Off" };
+            options.push(Choice::new(Pick::Toggle(art), format!("{label} [{state}]")));
+        }
         options.push(Choice::new(Pick::Email, "Email (provider, digests, inbox)"));
         options.push(Choice::new(Pick::Writing, "Writing & Profile (prompts, style wizard, CV)"));
         options.push(Choice::new(Pick::LanguageModels, "Language models (API keys, task routing)"));
@@ -154,6 +160,15 @@ pub(super) async fn run(context: &Context, mut available: Option<Update>) -> Res
 
         match ui::choose("Settings", &options, Some(0)) {
             Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok((Target::Back, None)),
+            Ok(Pick::Toggle(art)) => {
+                notice = match art.toggle() {
+                    Err(why) => Some((Tone::Err, why)),
+                    Ok(()) if art.configured() && !sunset::color_enabled() => {
+                        Some((Tone::Warn, "NO_COLOR hides artwork in this terminal.".into()))
+                    }
+                    Ok(()) => None,
+                };
+            }
             Ok(Pick::CheckUpdate) => {
                 match ui::spin("Checking GitHub for updates…", Box::pin(app_update::check())).await {
                     Ok(Some(upd)) => {

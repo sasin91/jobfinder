@@ -27,7 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::vim::{self, ListView, MotionOutcome, MotionState};
 
 /// Keep the striped sunset within the existing three-line setup header.
-const LOGO_ROWS: &[(&str, &str, &str)] = &[
+pub(super) const LOGO_ROWS: &[(&str, &str, &str)] = &[
     ("  ▀██ ▄▀▀▄ █▀▀▄", " █▀▀▀ ▀█▀ █▄ █ █▀▀▄ █▀▀▀ █▀▀▄", "   ▄████▄  "),
     ("   ██ █  █ █▀▀▄", " █▀▀   █  █▀██ █  █ █▀▀  █▀▀▄", "  ▀▀▀▀▀▀▀▀ "),
     ("▀▄▄█▀ ▀▄▄▀ █▄▄▀", " █    ▄█▄ █ ▀█ █▄▄▀ █▄▄▄ █  █", " ━━▀▀▀▀▀▀━━"),
@@ -182,7 +182,7 @@ impl Layout {
         let width = if cols_usize < 48 {
             cols_usize.saturating_sub(2).max(20)
         } else {
-            cols_usize.saturating_sub(4).clamp(44, 78)
+            cols_usize - 4
         };
         let indent = cols_usize.saturating_sub(width) / 2;
         Self {
@@ -1314,7 +1314,7 @@ fn inline_content_width(layout: &Layout) -> usize {
 }
 
 fn inline_list_height(layout: &Layout, total_items: usize) -> usize {
-    let max_rows = usize::from(layout.rows).saturating_sub(5).clamp(3, 14);
+    let max_rows = usize::from(layout.rows).saturating_sub(5).max(3);
     total_items.clamp(1, max_rows)
 }
 
@@ -2711,7 +2711,7 @@ fn parse_hex_color(raw: &str) -> Option<Color> {
     Some(Color::Rgb { r, g, b })
 }
 
-fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+pub(super) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(12);
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
@@ -2901,10 +2901,11 @@ invalid = "not-a-color"
     }
 
     #[test]
-    fn layout_centers_wide_terminals_and_fits_narrow_ones() {
+    fn layout_uses_available_width_with_small_margins() {
         let wide = Layout::from_size(140, 40);
-        assert_eq!(wide.width, 78);
-        assert_eq!(wide.indent, 31);
+        assert_eq!(wide.width, 136);
+        assert_eq!(wide.indent, 2);
+        assert_eq!(inline_list_height(&wide, 80), 35);
         assert!(wide.show_logo());
 
         let compact = Layout::from_size(80, 24);

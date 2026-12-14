@@ -396,9 +396,8 @@ pub(super) fn draw(
                 }
             }
         }
-        hints.push("[h/Esc] Back");
+        hints.push("[q/h/Esc] Dashboard");
         hints.push("[?] Keys");
-        hints.push("[q] Quit");
         queue!(
             out,
             MoveTo(0, height - 1),

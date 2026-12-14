@@ -147,15 +147,14 @@ fn database_arg(args: &[String]) -> Option<PathBuf> {
     }
 }
 
-fn database_setting() -> PathBuf {
+fn config_folder() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(db::users_data_folder)
         .join(db::FOLDER)
-        .join("database-location.json")
 }
 
 fn saved_database() -> Result<Option<PathBuf>, String> {
-    let setting = database_setting();
+    let setting = config_folder().join("database-location.json");
     match std::fs::read(&setting) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -166,9 +165,13 @@ fn saved_database() -> Result<Option<PathBuf>, String> {
 }
 
 fn remember_database(database: &Path) -> Result<(), String> {
-    let setting = database_setting();
-    let bytes = serde_json::to_vec(database).map_err(|e| e.to_string())?;
-    let folder = setting.parent().expect("the setting is in the JobFinder config folder");
+    save_setting("database-location.json", &database)
+}
+
+fn save_setting(name: &str, value: &impl serde::Serialize) -> Result<(), String> {
+    let folder = config_folder();
+    let setting = folder.join(name);
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     let temporary = setting.with_extension(format!("{}.tmp", std::process::id()));
     let result = std::fs::create_dir_all(folder)
         .and_then(|()| std::fs::write(&temporary, bytes))
@@ -176,7 +179,7 @@ fn remember_database(database: &Path) -> Result<(), String> {
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result.map_err(|e| format!("Couldn't save the database location in {}: {e}", setting.display()))
+    result.map_err(|e| format!("Couldn't save {}: {e}", setting.display()))
 }
 
 /// Which database a frontend opens and whether a first-run folder choice needs to be saved.
@@ -1629,9 +1632,9 @@ impl TerminalSession {
         let _held = cleanup::hold(&database, cleanup::Hold::Running)
             .map_err(|_| format!("Cleanup is running on {}.", database.display()))?;
         let _widget = launch::hold_widget_session();
-        launch::refresh_widget();
         jobfinder::app_log::set_console_quiet(true);
-        let result = (|| {
+        let result = launch::sunset::while_loading(|| {
+            launch::refresh_widget();
             let mut context = app_context(runtime.handle(), &database, laya_folder, llama_folder)?;
             context.extension_folder = extension::write(&folder.join(extension::FOLDER))
                 .map_err(|e| format!("It couldn't be written to {}: {e}", folder.display()));
@@ -1641,8 +1644,11 @@ impl TerminalSession {
             }
             let context = Arc::new(context);
             let front = start_services(runtime.handle(), port, &context)?;
+            Ok((context, database, front))
+        })
+        .and_then(|(context, database, front)| {
             launch::terminal_app(&runtime, context, database, port, open_target, front).map_err(|e| e.to_string())
-        })();
+        });
         runtime.shutdown_timeout(std::time::Duration::from_secs(2));
         jobfinder::app_log::set_console_quiet(false);
         result

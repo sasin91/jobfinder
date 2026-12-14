@@ -306,7 +306,7 @@ Pager (job ads, documents, prompts, diffs)
 
 Dashboard shortcuts
   j / k / gg / G           Move through Shortlist preview
-  l / Enter / 1–5          Open selected shortlist match
+  l / Enter / 1–9          Open selected shortlist match
   /                        Search saved matches
   b                        Browse full Shortlist & filters
   a                        Match a job
@@ -321,11 +321,12 @@ Dashboard shortcuts
   n                        Notifications
   i                        Integrations
   p                        Toggle manual game mode
-  s / F2                   Setup wizard
+  F2                       Setup wizard
   o                        Settings & updates
   d                        Paired devices
   ? / F1                   This keybindings help
-  q / Esc / Ctrl+c         Quit
+  q / Esc / Ctrl+c         Confirm quit (default: stay)
+  q in Task Manager        Return to dashboard
 ";
 
 #[cfg(test)]
