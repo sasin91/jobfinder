@@ -5,9 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Phone app · JobFinder</title>
 <meta name="description" content="Browse your shortlist on Android and send postings straight to your PC over a private Tailscale connection, with no cloud server in between.">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0916">
 <meta property="og:title" content="Phone app · JobFinder">
 <meta property="og:description" content="Browse your shortlist on Android and send postings straight to your PC over a private Tailscale connection, with no cloud server in between.">
 <meta property="og:type" content="website">
@@ -25,10 +24,10 @@
   <div class="col">
     <nav aria-label="Main">
       <a class="home" href="./"><strong>JobFinder</strong></a>
-      <span class="links"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html" hreflang="da">Omarchy</a><a href="phone.html" aria-current="page">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></span>
+      <span class="links"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html">Omarchy</a><a href="phone.html" aria-current="page">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></span>
       <span class="actions">
         <a class="btn small" href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a>
-        <details class="menu"><summary aria-label="Menu">Menu</summary><div class="sheet"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html" hreflang="da">Omarchy</a><a href="phone.html" aria-current="page">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></div></details>
+        <details class="menu"><summary aria-label="Menu">Menu</summary><div class="sheet"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html">Omarchy</a><a href="phone.html" aria-current="page">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></div></details>
       </span>
     </nav>
   </div>
@@ -38,50 +37,50 @@
   <section class="split page-head" id="phone">
     <figure class="phone-art" style="margin:0">
       <svg viewBox="0 0 420 300" role="img" aria-label="A drawing of a PC and a phone joined by a private, locked line. Above them a cloud is crossed out. A QR code is scanned once to pair them.">
-        <rect width="420" height="300" rx="24" fill="var(--wash)"/>
+        <rect width="420" height="300" rx="16" fill="var(--wash)"/>
         <rect x="20" y="246" width="380" height="10" rx="5" fill="var(--line)"/>
         <!-- the cloud nobody goes through -->
         <path d="M176 66 a12 12 0 0 1 3 -23 a18 18 0 0 1 34 -5 a14 14 0 0 1 6 27 z" fill="var(--bg)" stroke="var(--soft)" stroke-width="2.5" stroke-dasharray="4 4" stroke-linejoin="round"/>
-        <path d="M172 30 l52 42" stroke="var(--clay)" stroke-width="4" stroke-linecap="round"/>
-        <text x="236" y="40" style="font:500 19px var(--hand)" fill="var(--rust)" transform="rotate(-4 236 40)">no server in between</text>
+        <path d="M172 30 l52 42" stroke="var(--pink)" stroke-width="4" stroke-linecap="round"/>
+        <text x="234" y="42" style="font:600 12.5px var(--mono)" fill="var(--cyan)">no server in between</text>
         <!-- the PC -->
-        <rect x="30" y="104" width="142" height="98" rx="10" fill="var(--ink)"/>
-        <rect x="40" y="114" width="122" height="78" rx="4" fill="var(--paper)"/>
-        <circle cx="54" cy="130" r="5" fill="var(--sage)"/><rect x="66" y="126" width="62" height="8" rx="4" fill="var(--line)"/>
-        <circle cx="54" cy="152" r="5" fill="var(--sage)"/><rect x="66" y="148" width="78" height="8" rx="4" fill="var(--line)"/>
-        <circle cx="54" cy="174" r="5" fill="var(--clay)"/><rect x="66" y="170" width="54" height="8" rx="4" fill="var(--line)"/>
-        <path d="M90 202 l-8 34 h38 l-8 -34 z" fill="var(--ink)"/>
-        <rect x="66" y="234" width="70" height="12" rx="6" fill="var(--ink)"/>
+        <rect x="30" y="104" width="142" height="98" rx="10" fill="var(--selection)" stroke="var(--line-bright)" stroke-width="2"/>
+        <rect x="40" y="114" width="122" height="78" rx="4" fill="var(--bg-deep)"/>
+        <circle cx="54" cy="130" r="5" fill="var(--sage)"/><rect x="66" y="126" width="62" height="8" rx="4" fill="var(--line-bright)"/>
+        <circle cx="54" cy="152" r="5" fill="var(--sage)"/><rect x="66" y="148" width="78" height="8" rx="4" fill="var(--line-bright)"/>
+        <circle cx="54" cy="174" r="5" fill="var(--clay)"/><rect x="66" y="170" width="54" height="8" rx="4" fill="var(--line-bright)"/>
+        <path d="M90 202 l-8 34 h38 l-8 -34 z" fill="var(--line-bright)"/>
+        <rect x="66" y="234" width="70" height="12" rx="6" fill="var(--line-bright)"/>
         <!-- the QR card, scanned once -->
         <g transform="rotate(-8 168 222)">
-          <rect x="146" y="198" width="44" height="48" rx="4" fill="var(--paper)" stroke="var(--line)" stroke-width="2"/>
+          <rect x="146" y="198" width="44" height="48" rx="4" fill="var(--paper)" stroke="var(--cyan)" stroke-width="2"/>
           <rect x="152" y="204" width="12" height="12" rx="2" fill="var(--ink)"/><rect x="172" y="204" width="12" height="12" rx="2" fill="var(--ink)"/>
           <rect x="152" y="224" width="12" height="12" rx="2" fill="var(--ink)"/>
           <rect x="172" y="224" width="5" height="5" fill="var(--ink)"/><rect x="179" y="231" width="5" height="5" fill="var(--ink)"/><rect x="172" y="236" width="5" height="4" fill="var(--ink)"/>
         </g>
-        <text x="126" y="284" style="font:500 19px var(--hand)" fill="var(--rust)" transform="rotate(-2 126 284)">scan it once</text>
-        <!-- the private line: a sage tube with the data inside, locked in the middle -->
-        <path d="M172 148 C 220 108, 258 196, 300 152" fill="none" stroke="var(--sage)" stroke-opacity=".28" stroke-width="22" stroke-linecap="round"/>
+        <text x="122" y="282" style="font:600 12.5px var(--mono)" fill="var(--pink)">&gt; scan it once</text>
+        <!-- the private line: a mint tube with the data inside, locked in the middle -->
+        <path d="M172 148 C 220 108, 258 196, 300 152" fill="none" stroke="var(--sage)" stroke-opacity=".22" stroke-width="22" stroke-linecap="round"/>
         <path d="M172 148 C 220 108, 258 196, 300 152" fill="none" stroke="var(--sage)" stroke-width="3" stroke-dasharray="2 9" stroke-linecap="round"/>
-        <path d="M228 140 v-9 a10 10 0 0 1 20 0 v9" fill="none" stroke="var(--ink)" stroke-width="5"/>
-        <rect x="221" y="138" width="34" height="28" rx="6" fill="var(--clay)" stroke="var(--ink)" stroke-width="3"/>
-        <circle cx="238" cy="150" r="3.5" fill="var(--ink)"/><path d="M238 152 v6" stroke="var(--ink)" stroke-width="3" stroke-linecap="round"/>
-        <text x="198" y="214" style="font:500 19px var(--hand)" fill="var(--rust)" transform="rotate(3 198 214)">a private line</text>
+        <path d="M228 140 v-9 a10 10 0 0 1 20 0 v9" fill="none" stroke="var(--ink)" stroke-width="4.5"/>
+        <rect x="221" y="138" width="34" height="28" rx="6" fill="var(--clay)" stroke="#0b0916" stroke-width="2.5"/>
+        <circle cx="238" cy="150" r="3.5" fill="#0b0916"/><path d="M238 152 v6" stroke="#0b0916" stroke-width="3" stroke-linecap="round"/>
+        <text x="242" y="216" text-anchor="middle" style="font:600 11px var(--mono)" fill="var(--cyan)">a private line</text>
         <!-- the phone -->
         <g transform="rotate(6 334 160)">
-          <rect x="300" y="88" width="72" height="140" rx="14" fill="var(--ink)"/>
-          <rect x="307" y="100" width="58" height="114" rx="6" fill="var(--paper)"/>
+          <rect x="300" y="88" width="72" height="140" rx="14" fill="var(--selection)" stroke="var(--line-bright)" stroke-width="2"/>
+          <rect x="307" y="100" width="58" height="114" rx="6" fill="var(--bg-deep)"/>
           <circle cx="336" cy="128" r="15" fill="none" stroke="var(--line)" stroke-width="5"/>
           <path d="M336 113 a15 15 0 1 1 -14.3 19.6" fill="none" stroke="var(--sage)" stroke-width="5" stroke-linecap="round"/>
-          <rect x="316" y="154" width="40" height="6" rx="3" fill="var(--line)"/>
-          <path d="M318 172 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="334" y="170" width="22" height="5" rx="2.5" fill="var(--line)"/>
-          <path d="M318 188 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="334" y="186" width="18" height="5" rx="2.5" fill="var(--line)"/>
-          <path d="M319 201 l8 8 M327 201 l-8 8" stroke="var(--clay)" stroke-width="3" stroke-linecap="round"/><rect x="334" y="202" width="20" height="5" rx="2.5" fill="var(--line)"/>
+          <rect x="316" y="154" width="40" height="6" rx="3" fill="var(--line-bright)"/>
+          <path d="M318 172 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="334" y="170" width="22" height="5" rx="2.5" fill="var(--line-bright)"/>
+          <path d="M318 188 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="334" y="186" width="18" height="5" rx="2.5" fill="var(--line-bright)"/>
+          <path d="M319 201 l8 8 M327 201 l-8 8" stroke="var(--pink)" stroke-width="3" stroke-linecap="round"/><rect x="334" y="202" width="20" height="5" rx="2.5" fill="var(--line-bright)"/>
         </g>
       </svg>
-        <div class="phones">
-        <figure><picture><source srcset="media/phone-matches-dark.png" media="(prefers-color-scheme: dark)"><img src="media/phone-matches-light.png" width="540" height="1200" loading="lazy" alt="The phone app's shortlist of matches"></picture></figure>
-        <figure><picture><source srcset="media/phone-match-dark.png" media="(prefers-color-scheme: dark)"><img src="media/phone-match-light.png" width="540" height="1200" loading="lazy" alt="One match on the phone: its score ring and requirements"></picture></figure>
+      <div class="phones">
+        <figure><img src="media/phone-matches-dark.png" width="540" height="1200" loading="lazy" alt="The phone app's shortlist of matches"></figure>
+        <figure><img src="media/phone-match-dark.png" width="540" height="1200" loading="lazy" alt="One match on the phone: its score ring and requirements"></figure>
       </div>
     </figure>
     <div style="display:grid;gap:16px">
@@ -97,7 +96,7 @@
     </div>
   </section>
 
-  <section><div class="next"><a href="tour.html"><b>How it works</b><span>Scanning, scoring, drafting, and Jobnet joblog in four steps.</span><i>Take the tour →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div></section>
+  <section><div class="next"><a href="tour.html"><b>How it works</b><span>Scanning, scoring, drafting, and Jobnet joblog in four steps.</span><i>Take the tour →</i></a><a href="omarchy.html"><b>Omarchy</b><span>Live scan progress and task controls right in your Omarchy bar.</span><i>See the bar widget →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div></section>
   <footer id="download">
     <span>JobFinder · Free, open source (BSD 2-Clause) · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with Claude.</span>
     <span style="display:flex;gap:20px;flex-wrap:wrap"><a href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a><a href="https://github.com/sasin91/jobfinder">Source on GitHub</a></span>

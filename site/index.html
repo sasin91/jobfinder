@@ -5,9 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>JobFinder: job hunting, without the grind</title>
 <meta name="description" content="JobFinder scans Jobnet, Jobindex, LinkedIn, and Indeed in the background, ranks openings against your CV with clear reasons, and drafts your application. Free, open source, local.">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0916">
 <meta property="og:title" content="JobFinder: job hunting, without the grind">
 <meta property="og:description" content="Scans job boards in the background, ranks openings against your CV with clear reasons, and drafts your application. Free, open source, and local.">
 <meta property="og:type" content="website">
@@ -25,10 +24,10 @@
   <div class="col">
     <nav aria-label="Main">
       <a class="home" href="./"><strong>JobFinder</strong></a>
-      <span class="links"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html" hreflang="da">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></span>
+      <span class="links"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></span>
       <span class="actions">
         <a class="btn small" href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a>
-        <details class="menu"><summary aria-label="Menu">Menu</summary><div class="sheet"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html" hreflang="da">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></div></details>
+        <details class="menu"><summary aria-label="Menu">Menu</summary><div class="sheet"><a href="tour.html">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></div></details>
       </span>
     </nav>
   </div>
@@ -36,17 +35,18 @@
 <div class="col">
   <div class="hero split">
     <div class="stack">
+      <span class="eyebrow">Local-first terminal job search</span>
       <h1>Find tomorrow’s job <em>with yesterday’s interface.</em></h1>
-      <p class="lede">Scans job boards, ranks matches against your CV, and drafts your application. The next release opens in a DOS-inspired terminal: double-click and steer with the arrow keys.</p>
+      <p class="lede">Scans job boards, ranks matches against your CV, and drafts your application. Opens in a DOS-inspired terminal: double-click and steer with the arrow keys.</p>
       <a id="desktop-downloads" class="btn" href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download>Download for Windows</a>
-      <p class="small">Free, open source, and local. No installer, no account, no AI subscription.<br>Also for <a href="https://github.com/sasin91/jobfinder/releases/latest/download/JobFinder-x86_64.AppImage" data-other-desktop-download>Linux (AppImage)</a> · <a href="omarchy.html" hreflang="da">Omarchy demo (da)</a>.</p>
+      <p class="small">Free, open source, and local. No installer, no account, no AI subscription.<br>Also for <a href="https://github.com/sasin91/jobfinder/releases/latest/download/JobFinder-x86_64.AppImage" data-other-desktop-download>Linux (AppImage)</a> · <a href="omarchy.html">Omarchy bar widget</a>.</p>
     </div>
     <a class="frame dashboard-shot" href="screens.html" aria-label="Explore JobFinder screenshots">
       <img src="media/terminal-dashboard.png" width="1361" height="1390" alt="JobFinder’s terminal dashboard showing 11 ranked matches, a preview of the selected posting, and keyboard shortcuts above neon waves">
     </a>
   </div>
 
-  <!-- Proof: A4's digest -->
+  <!-- Proof: the shortlist digest -->
   <section class="split">
     <div style="display:grid;gap:16px">
       <span class="eyebrow">What you come back to</span>
@@ -56,9 +56,9 @@
     <div class="digest">
       <h3>Today, while you were away</h3>
       <p class="meta">6 scans · 41 new posts · 3 worth a look</p>
-      <div class="job"><b>Lagerkoordinator</b><span class="score">82</span><span class="why">5 of 6 requirements met · Aarhus N</span></div>
-      <div class="job"><b>Logistikplanlægger</b><span class="score">74</span><span class="why">Title you didn’t search for · Viby J</span></div>
-      <div class="job"><b>Indkøbsassistent</b><span class="score mid">69</span><span class="why">Your SAP experience counts here · Aarhus C</span></div>
+      <div class="job"><b>Warehouse Coordinator</b><span class="score">82%</span><span class="why">5 of 6 requirements met · Aarhus N</span></div>
+      <div class="job"><b>Logistics Planner</b><span class="score">74%</span><span class="why">Title you didn’t search for · Viby J</span></div>
+      <div class="job"><b>Purchasing Assistant</b><span class="score mid">69%</span><span class="why">Your SAP experience counts here · Aarhus C</span></div>
       <p class="hand">38 others weren’t worth your evening.</p>
     </div>
   </section>
@@ -75,9 +75,9 @@
             <rect x="66" y="46" width="92" height="62" rx="8" fill="var(--paper)" stroke="var(--line)" stroke-width="2" transform="rotate(-4 112 77)"/>
             <rect x="82" y="44" width="92" height="62" rx="8" fill="var(--paper)" stroke="var(--sage)" stroke-width="3" transform="rotate(6 128 75)"/>
             <rect x="94" y="60" width="44" height="7" rx="3" fill="var(--sage)" transform="rotate(6 128 75)"/>
-            <rect x="94" y="74" width="62" height="5" rx="2" fill="var(--line)" transform="rotate(6 128 75)"/>
-            <circle cx="150" cy="96" r="24" fill="var(--bg)" fill-opacity=".35" stroke="var(--ink)" stroke-width="6"/>
-            <path d="M167 113 l20 20" stroke="var(--ink)" stroke-width="9" stroke-linecap="round"/>
+            <rect x="94" y="74" width="62" height="5" rx="2" fill="var(--line-bright)" transform="rotate(6 128 75)"/>
+            <circle cx="150" cy="96" r="24" fill="var(--bg)" fill-opacity=".45" stroke="var(--cyan)" stroke-width="5"/>
+            <path d="M167 113 l20 20" stroke="var(--cyan)" stroke-width="8" stroke-linecap="round"/>
             <path d="M190 40 l4 10 l10 4 l-10 4 l-4 10 l-4 -10 l-10 -4 l10 -4 z" fill="var(--clay)"/>
           </svg>
           <span class="note">the one you’d have missed</span>
@@ -89,16 +89,16 @@
         <div class="scene">
           <svg viewBox="0 0 240 160" aria-hidden="true">
             <path d="M46 128 v-56 a74 62 0 0 1 148 0 v56 a18 18 0 0 1 -18 18 h-112 a18 18 0 0 1 -18 -18 z" fill="var(--wash)"/>
-            <rect x="74" y="36" width="92" height="112" rx="8" fill="var(--paper)" stroke="var(--line)" stroke-width="2"/>
-            <rect x="100" y="28" width="40" height="16" rx="5" fill="var(--soft)"/>
+            <rect x="74" y="36" width="92" height="112" rx="8" fill="var(--paper)" stroke="var(--line-bright)" stroke-width="2"/>
+            <rect x="100" y="28" width="40" height="16" rx="5" fill="var(--selection)"/>
             <path d="M88 66 l6 6 l12 -12" stroke="var(--sage)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-            <rect x="114" y="62" width="40" height="6" rx="3" fill="var(--line)"/>
+            <rect x="114" y="62" width="40" height="6" rx="3" fill="var(--line-bright)"/>
             <path d="M88 92 l6 6 l12 -12" stroke="var(--sage)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-            <rect x="114" y="88" width="32" height="6" rx="3" fill="var(--line)"/>
-            <path d="M90 112 l12 12 M102 112 l-12 12" stroke="var(--clay)" stroke-width="5" stroke-linecap="round"/>
-            <rect x="114" y="114" width="36" height="6" rx="3" fill="var(--line)"/>
+            <rect x="114" y="88" width="32" height="6" rx="3" fill="var(--line-bright)"/>
+            <path d="M90 112 l12 12 M102 112 l-12 12" stroke="var(--pink)" stroke-width="5" stroke-linecap="round"/>
+            <rect x="114" y="114" width="36" height="6" rx="3" fill="var(--line-bright)"/>
             <path d="M176 120 l22 -60 l9 3 l-22 60 l-9 6 z" fill="var(--clay)"/>
-            <path d="M198 60 l9 3 l3 -8 l-9 -3 z" fill="var(--ink)"/>
+            <path d="M198 60 l9 3 l3 -8 l-9 -3 z" fill="var(--pink)"/>
           </svg>
           <span class="note">5 of 6, and why</span>
         </div>
@@ -109,15 +109,15 @@
         <div class="scene">
           <svg viewBox="0 0 240 160" aria-hidden="true">
             <rect x="34" y="18" width="172" height="128" rx="18" fill="var(--wash)" transform="rotate(-4 120 82)"/>
-            <rect x="62" y="30" width="104" height="112" rx="3" fill="var(--paper)" stroke="var(--line)" stroke-width="2"/>
-            <rect x="74" y="46" width="50" height="6" rx="3" fill="var(--soft)"/>
-            <rect x="74" y="62" width="78" height="4" rx="2" fill="var(--line)"/>
-            <rect x="74" y="72" width="70" height="4" rx="2" fill="var(--line)"/>
-            <rect x="74" y="82" width="74" height="4" rx="2" fill="var(--line)"/>
-            <path d="M74 104 c8 -8 12 6 20 -2 s10 4 18 -2" fill="none" stroke="var(--rust)" stroke-width="3" stroke-linecap="round"/>
+            <rect x="62" y="30" width="104" height="112" rx="4" fill="var(--paper)" stroke="var(--line-bright)" stroke-width="2"/>
+            <rect x="74" y="46" width="50" height="6" rx="3" fill="var(--cyan)"/>
+            <rect x="74" y="62" width="78" height="4" rx="2" fill="var(--line-bright)"/>
+            <rect x="74" y="72" width="70" height="4" rx="2" fill="var(--line-bright)"/>
+            <rect x="74" y="82" width="74" height="4" rx="2" fill="var(--line-bright)"/>
+            <path d="M74 104 c8 -8 12 6 20 -2 s10 4 18 -2" fill="none" stroke="var(--pink)" stroke-width="3" stroke-linecap="round"/>
             <path d="M130 108 l52 -62 l14 12 l-52 62 l-18 6 z" fill="var(--ink)"/>
             <path d="M130 108 l-4 12 l12 -6 z" fill="var(--clay)"/>
-            <rect x="170" y="50" width="22" height="8" rx="2" fill="var(--clay)" transform="rotate(40 181 54)"/>
+            <rect x="170" y="50" width="22" height="8" rx="2" fill="var(--sunset)" transform="rotate(40 181 54)"/>
           </svg>
           <span class="note">first draft, ready</span>
         </div>
@@ -137,16 +137,16 @@
     <div class="digest">
       <h3>Companies you follow</h3>
       <p class="meta">4 followed · checked this morning</p>
-      <div class="job"><b>Nordlys Software</b><span class="score">81</span><span class="why">New on career page · Backend developer</span></div>
-      <div class="job"><b>Kodehuset</b><span class="score">74</span><span class="why">“We’re hiring” post on LinkedIn</span></div>
-      <div class="job"><b>Havnens Café</b><span class="score">Top</span><span class="why">Saved lead · boosted to top match</span></div>
-      <p class="hand">Follow up with Havnens Café on Tuesday.</p>
+      <div class="job"><b>Nordlys Software</b><span class="score">81%</span><span class="why">New on career page · Backend developer</span></div>
+      <div class="job"><b>Kodehuset</b><span class="score">74%</span><span class="why">“We’re hiring” post on LinkedIn</span></div>
+      <div class="job"><b>Harbor Café</b><span class="score">Top</span><span class="why">Saved lead · boosted to top match</span></div>
+      <p class="hand">Follow up with Harbor Café on Tuesday.</p>
     </div>
   </section>
 
   <section>
     <span class="eyebrow">Explore</span>
-    <h2 style="margin-top:12px">See it in action.</h2>
+    <h2 style="margin-top:12px">See it <em>in action.</em></h2>
     <div class="next"><a href="tour.html"><b>How it works</b><span>Scanning, scoring, drafting, and Jobnet joblog in four steps.</span><i>Take the tour →</i></a><a href="screens.html"><b>Screens</b><span>The terminal dashboard and every view, one at a time.</span><i>Browse screens →</i></a><a href="phone.html"><b>Phone app</b><span>Your shortlist in your pocket, straight from your PC.</span><i>See how →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div>
   </section>
   <footer id="download">

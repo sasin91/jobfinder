@@ -5,9 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>How JobFinder works</title>
 <meta name="description" content="See how JobFinder scans job boards, explains every match against your CV, drafts tailored applications, and fills your Jobnet joblog.">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0916">
 <meta property="og:title" content="How JobFinder works">
 <meta property="og:description" content="See how JobFinder scans job boards, explains every match against your CV, drafts tailored applications, and fills your Jobnet joblog.">
 <meta property="og:type" content="website">
@@ -25,47 +24,46 @@
   <div class="col">
     <nav aria-label="Main">
       <a class="home" href="./"><strong>JobFinder</strong></a>
-      <span class="links"><a href="tour.html" aria-current="page">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html" hreflang="da">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></span>
+      <span class="links"><a href="tour.html" aria-current="page">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></span>
       <span class="actions">
         <a class="btn small" href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a>
-        <details class="menu"><summary aria-label="Menu">Menu</summary><div class="sheet"><a href="tour.html" aria-current="page">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html" hreflang="da">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></div></details>
+        <details class="menu"><summary aria-label="Menu">Menu</summary><div class="sheet"><a href="tour.html" aria-current="page">How it works</a><a href="screens.html">Screens</a><a href="omarchy.html">Omarchy</a><a href="phone.html">Phone</a><a href="questions.html">Questions</a><a href="https://github.com/sasin91/jobfinder">GitHub</a></div></details>
       </span>
     </nav>
   </div>
 </header>
 <div class="col">
-  <!-- The real app, in the reader's own light or dark -->
   <section class="page-head">
     <span class="eyebrow">How it works</span>
     <h1>Four things it does, <em>so you don’t have to.</em></h1>
-    <p class="lede">Recorded from a real job hunt, adapting to your system’s light or dark mode.</p>
+    <p class="lede">Captured from a real job hunt — from background scanning to tailored drafts.</p>
   </section>
 
   <section class="split step">
     <div style="display:grid;gap:14px"><span class="eyebrow">Step 1</span><h2>Reads the job boards.</h2><p class="lede">Checks Jobnet, Jobindex, LinkedIn, and Indeed on a schedule or on demand. The task manager shows live progress.</p></div>
-    <figure><div class="frame"><video autoplay muted loop playsinline preload="metadata" aria-label="A scan starting: the task manager fills with the job scan and a browser reading LinkedIn" width="1266" height="793"><source src="media/scan-dark.webm" type="video/webm" media="(prefers-color-scheme: dark)"><source src="media/scan-light.webm" type="video/webm"></video></div></figure>
+    <figure><div class="frame"><video autoplay muted loop playsinline preload="metadata" aria-label="A scan starting: the task manager fills with the job scan and a browser reading LinkedIn" width="1266" height="793"><source src="media/scan-dark.webm" type="video/webm"></video></div></figure>
   </section>
 
   <section class="split step">
-    <figure><div class="frame"><video autoplay muted loop playsinline preload="metadata" aria-label="Scrolling through a match's requirements, each with a verdict and the line from the CV that shows it" width="1266" height="793"><source src="media/match-why-dark.webm" type="video/webm" media="(prefers-color-scheme: dark)"><source src="media/match-why-light.webm" type="video/webm"></video></div></figure>
+    <figure><div class="frame"><video autoplay muted loop playsinline preload="metadata" aria-label="Scrolling through a match's requirements, each with a verdict and the line from the CV that shows it" width="1266" height="793"><source src="media/match-why-dark.webm" type="video/webm"></video></div></figure>
     <div style="display:grid;gap:14px"><span class="eyebrow">Step 2</span><h2>Explains why a job fits.</h2><p class="lede">Lists every requirement, whether you meet it, and the exact line from your CV that proves it. Decide in ten seconds.</p></div>
   </section>
 
   <!-- The letter, and the dove that carries it -->
   <section class="split">
     <article class="letter" aria-label="Example application letter">
-      <svg class="clip" viewBox="0 0 26 64" aria-hidden="true"><path d="M8 58 V12 a5 5 0 0 1 10 0 V50 a9 9 0 0 1 -18 0 V16" fill="none" stroke="var(--soft)" stroke-width="3" stroke-linecap="round"/></svg>
-      <div class="from"><b>Sofie Andersen</b>Søndergade 12, 2. tv.<br>8000 Aarhus C<br>20 45 67 89</div>
-      <div class="to">Nordlager A/S<br>Att.: Mette Holm<br>Industrivej 4<br>8200 Aarhus N</div>
-      <div class="date">Aarhus, 3. november 2026</div>
-      <p class="subject">Ansøgning: Lagerkoordinator</p>
-      <p>Kære Mette Holm</p>
-      <p>I søger en lagerkoordinator, der kender SAP og kan holde styr på et travlt lager. Det har jeg gjort de sidste fire år hos en grossist i Hasselager, hvor jeg planlagde vagter for tolv kolleger og tog mig af varemodtagelsen.</p>
-      <p>Jeg har truckcertifikat B, og jeg er vant til nattevagter i højsæsonen. Jeg vil rigtig gerne fortælle mere om, hvad jeg kan bidrage med hos Nordlager.</p>
-      <p>Med venlig hilsen</p>
+      <svg class="clip" viewBox="0 0 26 64" aria-hidden="true"><path d="M8 58 V12 a5 5 0 0 1 10 0 V50 a9 9 0 0 1 -18 0 V16" fill="none" stroke="var(--cyan)" stroke-width="3" stroke-linecap="round"/></svg>
+      <div class="from"><b>Sofie Andersen</b>Søndergade 12, 2. tv.<br>8000 Aarhus C<br>+45 20 45 67 89</div>
+      <div class="to">Nordlager A/S<br>Attn: Mette Holm<br>Industrivej 4<br>8200 Aarhus N</div>
+      <div class="date">Aarhus, 3 November 2026</div>
+      <p class="subject">Application: Warehouse Coordinator</p>
+      <p>Dear Mette Holm,</p>
+      <p>You’re looking for a warehouse coordinator who knows SAP and can keep a busy floor moving. I’ve done that for the past four years at a wholesaler in Hasselager, scheduling shifts for twelve colleagues and running incoming goods.</p>
+      <p>I hold a Class B forklift license and I’m used to night shifts during peak season. I’d love to tell you more about what I can contribute at Nordlager.</p>
+      <p>Kind regards,</p>
       <div class="sign">Sofie Andersen</div>
       <div class="name">Sofie Andersen</div>
-      <div class="att"><span>Bilag: CV (tilpasset), 1 side</span><span>Version 3</span></div>
+      <div class="att"><span>Attachment: Tailored résumé, 1 page</span><span>Version 3</span></div>
     </article>
     <div style="display:grid;gap:16px">
       <span class="eyebrow">Step 3</span>
@@ -76,7 +74,7 @@
         <svg viewBox="0 0 320 190" role="img" aria-label="A white dove flying with a sealed envelope hanging from its beak">
           <ellipse cx="60" cy="40" rx="34" ry="12" fill="var(--wash)"/>
           <ellipse cx="270" cy="168" rx="40" ry="12" fill="var(--wash)"/>
-          <path d="M8 176 C 50 170, 60 140, 86 126" fill="none" stroke="var(--soft)" stroke-width="2.5" stroke-dasharray="2 9" stroke-linecap="round"/>
+          <path d="M8 176 C 50 170, 60 140, 86 126" fill="none" stroke="var(--cyan)" stroke-opacity=".6" stroke-width="2.5" stroke-dasharray="2 9" stroke-linecap="round"/>
           <path d="M124 118 L 84 102 L 94 120 L 80 134 L 126 128 Z" fill="var(--dove)" stroke="var(--dove-line)" stroke-width="2.5" stroke-linejoin="round"/>
           <path d="M120 112 C 140 80, 200 80, 222 100 C 236 112, 238 126, 226 132 C 200 148, 150 146, 120 130 Z" fill="var(--dove)" stroke="var(--dove-line)" stroke-width="2.5"/>
           <circle cx="236" cy="92" r="15" fill="var(--dove)" stroke="var(--dove-line)" stroke-width="2.5"/>
@@ -84,11 +82,11 @@
           <circle cx="240" cy="88" r="2.4" fill="var(--dove-line)"/>
           <path d="M150 106 C 136 74, 142 40, 164 16 C 170 30, 176 30, 182 14 C 190 30, 196 30, 206 18 C 210 32, 216 32, 226 26 C 220 58, 206 86, 192 106 Z" fill="var(--dove)" stroke="var(--dove-line)" stroke-width="2.5" stroke-linejoin="round"/>
           <path d="M164 92 C 164 66, 170 44, 178 28 M178 96 C 182 72, 190 50, 200 34 M190 100 C 198 78, 208 58, 218 40" fill="none" stroke="var(--dove-line)" stroke-width="1.6" stroke-opacity=".45" stroke-linecap="round"/>
-          <path d="M262 94 L 266 132" stroke="var(--dove-line)" stroke-width="1.6"/>
+          <path d="M262 94 L 266 132" stroke="var(--cyan)" stroke-width="1.6"/>
           <g transform="rotate(8 268 150)">
             <rect x="244" y="132" width="50" height="34" rx="3" fill="var(--dove)" stroke="var(--dove-line)" stroke-width="2"/>
             <path d="M244 134 L 269 152 L 294 134" fill="none" stroke="var(--dove-line)" stroke-width="2" stroke-linejoin="round"/>
-            <circle cx="269" cy="152" r="5" fill="var(--rust)"/>
+            <circle cx="269" cy="152" r="5" fill="var(--pink)"/>
           </g>
         </svg>
         <figcaption>Tailored résumés and cover letters, ready to send.</figcaption>
@@ -99,32 +97,32 @@
   <section class="split step">
     <figure style="margin:0">
       <svg viewBox="0 0 420 300" role="img" aria-label="A drawing of a browser on a job post, with the JobFinder button in the toolbar, and a Jobnet joblog form filled in, with a PDF attached">
-        <rect width="420" height="300" rx="24" fill="var(--wash)"/>
+        <rect width="420" height="300" rx="16" fill="var(--wash)" stroke="var(--line)" stroke-width="1.5"/>
         <g transform="rotate(-2 170 140)">
-          <rect x="28" y="40" width="250" height="180" rx="12" fill="var(--paper)" stroke="var(--line)" stroke-width="2"/>
-          <path d="M28 52 a12 12 0 0 1 12 -12 h226 a12 12 0 0 1 12 12 v18 h-250 z" fill="var(--line)"/>
-          <circle cx="44" cy="55" r="4" fill="var(--soft)"/><circle cx="58" cy="55" r="4" fill="var(--soft)"/>
-          <rect x="74" y="49" width="140" height="12" rx="6" fill="var(--paper)"/>
+          <rect x="28" y="40" width="250" height="180" rx="10" fill="var(--paper)" stroke="var(--line-bright)" stroke-width="2"/>
+          <path d="M28 50 a10 10 0 0 1 10 -10 h230 a10 10 0 0 1 10 10 v20 h-250 z" fill="var(--selection)"/>
+          <circle cx="44" cy="55" r="4" fill="var(--pink)"/><circle cx="58" cy="55" r="4" fill="var(--gold)"/>
+          <rect x="74" y="49" width="140" height="12" rx="6" fill="var(--bg-deep)"/>
           <rect x="230" y="47" width="36" height="16" rx="5" fill="var(--sage)"/>
-          <circle cx="248" cy="55" r="4" fill="none" stroke="var(--paper)" stroke-width="2.4"/><path d="M251 58 l4 4" stroke="var(--paper)" stroke-width="2.4" stroke-linecap="round"/>
+          <circle cx="248" cy="55" r="4" fill="none" stroke="#0b0916" stroke-width="2.4"/><path d="M251 58 l4 4" stroke="#0b0916" stroke-width="2.4" stroke-linecap="round"/>
           <rect x="46" y="88" width="120" height="12" rx="4" fill="var(--ink)"/>
-          <rect x="46" y="110" width="200" height="6" rx="3" fill="var(--line)"/>
-          <rect x="46" y="124" width="180" height="6" rx="3" fill="var(--line)"/>
-          <rect x="46" y="138" width="190" height="6" rx="3" fill="var(--line)"/>
-          <rect x="46" y="152" width="150" height="6" rx="3" fill="var(--line)"/>
+          <rect x="46" y="110" width="200" height="6" rx="3" fill="var(--line-bright)"/>
+          <rect x="46" y="124" width="180" height="6" rx="3" fill="var(--line-bright)"/>
+          <rect x="46" y="138" width="190" height="6" rx="3" fill="var(--line-bright)"/>
+          <rect x="46" y="152" width="150" height="6" rx="3" fill="var(--line-bright)"/>
         </g>
-        <path d="M250 34 C 300 10, 340 30, 330 70" fill="none" stroke="var(--soft)" stroke-width="2.5" stroke-dasharray="2 8" stroke-linecap="round"/>
-        <text x="296" y="26" style="font:500 19px var(--hand)" fill="var(--rust)" transform="rotate(4 296 26)">match it</text>
+        <path d="M250 34 C 300 10, 340 30, 330 70" fill="none" stroke="var(--cyan)" stroke-width="2.5" stroke-dasharray="2 8" stroke-linecap="round"/>
+        <text x="290" y="26" style="font:600 13px var(--mono)" fill="var(--cyan)">match it</text>
         <g transform="rotate(4 320 190)">
-          <rect x="262" y="98" width="132" height="168" rx="8" fill="var(--paper)" stroke="var(--line)" stroke-width="2"/>
-          <rect x="276" y="114" width="64" height="9" rx="3" fill="var(--soft)"/>
-          <rect x="276" y="134" width="104" height="14" rx="4" fill="var(--bg)" stroke="var(--line)"/><path d="M282 141 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-          <rect x="276" y="156" width="104" height="14" rx="4" fill="var(--bg)" stroke="var(--line)"/><path d="M282 163 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-          <rect x="276" y="178" width="104" height="14" rx="4" fill="var(--bg)" stroke="var(--line)"/><path d="M282 185 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-          <rect x="276" y="202" width="34" height="42" rx="3" fill="var(--clay)"/><text x="293" y="228" text-anchor="middle" font-family="Figtree, sans-serif" font-size="10" font-weight="700" fill="var(--ink)">PDF</text>
-          <rect x="318" y="226" width="62" height="18" rx="9" fill="none" stroke="var(--ink)" stroke-width="2"/><text x="349" y="239" text-anchor="middle" font-family="Figtree, sans-serif" font-size="10" font-weight="600" fill="var(--ink)">Gem</text>
+          <rect x="262" y="98" width="132" height="168" rx="8" fill="var(--paper)" stroke="var(--line-bright)" stroke-width="2"/>
+          <rect x="276" y="114" width="64" height="9" rx="3" fill="var(--pink)"/>
+          <rect x="276" y="134" width="104" height="14" rx="4" fill="var(--bg-deep)" stroke="var(--line-bright)"/><path d="M282 141 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="276" y="156" width="104" height="14" rx="4" fill="var(--bg-deep)" stroke="var(--line-bright)"/><path d="M282 163 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="276" y="178" width="104" height="14" rx="4" fill="var(--bg-deep)" stroke="var(--line-bright)"/><path d="M282 185 l4 4 l8 -8" stroke="var(--sage)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="276" y="202" width="34" height="42" rx="3" fill="var(--clay)"/><text x="293" y="228" text-anchor="middle" style="font:700 10px var(--mono)" fill="#0b0916">PDF</text>
+          <rect x="318" y="226" width="62" height="18" rx="6" fill="none" stroke="var(--cyan)" stroke-width="2"/><text x="349" y="239" text-anchor="middle" style="font:600 10px var(--mono)" fill="var(--cyan)">Save</text>
         </g>
-        <text x="40" y="270" style="font:500 19px var(--hand)" fill="var(--rust)" transform="rotate(-2 40 270)">you check it and press Gem</text>
+        <text x="34" y="274" style="font:600 12.5px var(--mono)" fill="var(--pink)">&gt; you check it and press Save</text>
       </svg>
     </figure>
     <div style="display:grid;gap:14px">
@@ -133,28 +131,28 @@
       <p class="lede">A lightweight Edge and Chrome extension wired straight to JobFinder on your PC.</p>
       <div class="whys">
         <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>Spotted a job? Match it.</b><p>Click the JobFinder button on any open posting to score it straight from the page.</p></div></div>
-        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>On dagpenge? Joblog filled in.</b><p>On Jobnet’s “Opret joblog”, pick a match to fill in title, company, postcode, and date, with your letter, CV, and posting attached as PDFs.</p></div></div>
-        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--clay)" stroke-width="3"/></svg><div><b>Honest about edge cases.</b><p>Matches Jobnet’s strict company and postcode lists as closely as possible and flags anything left blank. It never clicks Gem: you review and save.</p></div></div>
+        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>On Danish unemployment benefits? Joblog filled in.</b><p>On Jobnet’s “Create joblog” form, pick a match to prefill title, company, postcode, and date, with your letter, CV, and posting attached as PDFs.</p></div></div>
+        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--clay)" stroke-width="3"/></svg><div><b>Honest about edge cases.</b><p>Matches Jobnet’s strict company and postcode lists as closely as possible and flags anything left blank. It never clicks Save (“Gem”): you review and submit.</p></div></div>
       </div>
     </div>
   </section>
 
   <section>
     <span class="eyebrow">Under the hood</span>
-    <h2 style="margin-top:12px">The quiet parts.</h2>
+    <h2 style="margin-top:12px">The quiet <em>parts.</em></h2>
     <div class="feats">
       <div class="feat">
         <div class="scene">
           <svg viewBox="0 0 240 160" aria-hidden="true">
             <path d="M30 96 c-8 -46 40 -80 92 -74 c52 6 96 30 88 72 c-8 44 -60 58 -108 52 c-40 -4 -66 -20 -72 -50 z" fill="var(--wash)"/>
-            <rect x="80" y="30" width="70" height="118" rx="4" fill="var(--clay)"/>
-            <rect x="88" y="40" width="54" height="44" rx="3" fill="none" stroke="var(--paper)" stroke-opacity=".5" stroke-width="3"/>
-            <rect x="88" y="92" width="54" height="46" rx="3" fill="none" stroke="var(--paper)" stroke-opacity=".5" stroke-width="3"/>
-            <circle cx="138" cy="90" r="5" fill="var(--ink)"/>
-            <circle cx="176" cy="90" r="13" fill="none" stroke="var(--ink)" stroke-width="6"/>
-            <path d="M163 90 h-22 m6 0 v8 m8 -8 v6" stroke="var(--ink)" stroke-width="6" stroke-linecap="round"/>
+            <rect x="80" y="30" width="70" height="118" rx="4" fill="var(--sunset)"/>
+            <rect x="88" y="40" width="54" height="44" rx="3" fill="none" stroke="#0b0916" stroke-opacity=".35" stroke-width="3"/>
+            <rect x="88" y="92" width="54" height="46" rx="3" fill="none" stroke="#0b0916" stroke-opacity=".35" stroke-width="3"/>
+            <circle cx="138" cy="90" r="5" fill="#0b0916"/>
+            <circle cx="176" cy="90" r="13" fill="none" stroke="var(--cyan)" stroke-width="6"/>
+            <path d="M163 90 h-22 m6 0 v8 m8 -8 v6" stroke="var(--cyan)" stroke-width="6" stroke-linecap="round"/>
             <rect x="160" y="40" width="38" height="18" rx="4" fill="var(--sage)"/>
-            <text x="179" y="53" text-anchor="middle" font-family="Figtree, sans-serif" font-size="11" font-weight="600" fill="var(--paper)">IN</text>
+            <text x="179" y="53" text-anchor="middle" style="font:700 11px var(--mono)" fill="#0b0916">IN</text>
           </svg>
           <span class="note">signed in as you</span>
         </div>
@@ -166,21 +164,21 @@
           <svg viewBox="0 0 240 160" aria-hidden="true">
             <circle cx="120" cy="84" r="72" fill="var(--wash)"/>
             <path d="M178 50 a9 9 0 0 1 2 -17 a13 13 0 0 1 25 -3 a10 10 0 0 1 4 20 z" fill="var(--bg)" stroke="var(--soft)" stroke-width="2.5" stroke-dasharray="4 4" stroke-linejoin="round"/>
-            <path d="M176 22 l36 34" stroke="var(--clay)" stroke-width="4" stroke-linecap="round"/>
-            <rect x="52" y="40" width="118" height="80" rx="8" fill="var(--ink)"/>
-            <rect x="60" y="48" width="102" height="64" rx="3" fill="var(--paper)"/>
+            <path d="M176 22 l36 34" stroke="var(--pink)" stroke-width="4" stroke-linecap="round"/>
+            <rect x="52" y="40" width="118" height="80" rx="8" fill="var(--selection)" stroke="var(--line-bright)" stroke-width="2"/>
+            <rect x="60" y="48" width="102" height="64" rx="3" fill="var(--bg-deep)"/>
             <circle cx="80" cy="66" r="9" fill="var(--sage)"/>
-            <rect x="96" y="60" width="50" height="6" rx="3" fill="var(--soft)"/>
-            <rect x="96" y="70" width="38" height="4" rx="2" fill="var(--line)"/>
-            <rect x="72" y="84" width="76" height="4" rx="2" fill="var(--line)"/>
-            <rect x="72" y="94" width="62" height="4" rx="2" fill="var(--line)"/>
-            <rect x="100" y="120" width="22" height="14" fill="var(--ink)"/>
-            <rect x="84" y="132" width="54" height="7" rx="3" fill="var(--ink)"/>
+            <rect x="96" y="60" width="50" height="6" rx="3" fill="var(--cyan)"/>
+            <rect x="96" y="70" width="38" height="4" rx="2" fill="var(--line-bright)"/>
+            <rect x="72" y="84" width="76" height="4" rx="2" fill="var(--line-bright)"/>
+            <rect x="72" y="94" width="62" height="4" rx="2" fill="var(--line-bright)"/>
+            <rect x="100" y="120" width="22" height="14" fill="var(--line-bright)"/>
+            <rect x="84" y="132" width="54" height="7" rx="3" fill="var(--line-bright)"/>
             <g transform="rotate(10 168 112)">
-              <path d="M156 102 v-10 a12 12 0 0 1 24 0 v10" fill="none" stroke="var(--ink)" stroke-width="6"/>
-              <rect x="148" y="100" width="40" height="34" rx="6" fill="var(--clay)" stroke="var(--ink)" stroke-width="3"/>
-              <circle cx="168" cy="114" r="4" fill="var(--ink)"/>
-              <rect x="166" y="116" width="4" height="9" rx="2" fill="var(--ink)"/>
+              <path d="M156 102 v-10 a12 12 0 0 1 24 0 v10" fill="none" stroke="var(--ink)" stroke-width="5"/>
+              <rect x="148" y="100" width="40" height="34" rx="6" fill="var(--clay)" stroke="#0b0916" stroke-width="2.5"/>
+              <circle cx="168" cy="114" r="4" fill="#0b0916"/>
+              <rect x="166" y="116" width="4" height="9" rx="2" fill="#0b0916"/>
             </g>
           </svg>
           <span class="note">home, not the cloud</span>
@@ -191,7 +189,7 @@
     </div>
   </section>
 
-  <section><div class="next"><a href="screens.html"><b>Screens</b><span>The terminal dashboard and every view, one at a time.</span><i>Browse screens →</i></a><a href="phone.html"><b>Phone app</b><span>Your shortlist in your pocket, straight from your PC.</span><i>See how →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div></section>
+  <section><div class="next"><a href="screens.html"><b>Screens</b><span>The terminal dashboard and every view, one at a time.</span><i>Browse screens →</i></a><a href="omarchy.html"><b>Omarchy</b><span>Live scan progress and task controls right in your Omarchy bar.</span><i>See the bar widget →</i></a><a href="phone.html"><b>Phone app</b><span>Your shortlist in your pocket, straight from your PC.</span><i>See how →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div></section>
   <footer id="download">
     <span>JobFinder · Free, open source (BSD 2-Clause) · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with Claude.</span>
     <span style="display:flex;gap:20px;flex-wrap:wrap"><a href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a><a href="https://github.com/sasin91/jobfinder">Source on GitHub</a></span>
