@@ -13,6 +13,7 @@ mod ui;
 mod vim;
 mod writing;
 
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -269,8 +270,10 @@ fn terminal_app(
     let mut manual_scan: Option<Child> = None;
     let mut desktop_launch: Option<Child> = None;
     let mut show_tasks = false;
+    let mut task_tab = tasks::Tab::Live;
     let mut task_selected = 0usize;
     let mut task_offset = 0usize;
+    let mut history_expanded: HashSet<i64> = HashSet::new();
     let mut task_motion = MotionState::default();
     let mut shortlist_selected = 0usize;
     let mut dash_motion = MotionState::default();
@@ -346,15 +349,25 @@ fn terminal_app(
         let snapshot = runtime.block_on(scan_status::snapshot(context.db(), &database))?;
         let mut desktop_connected = false;
         let mut current_tasks: Vec<tasks::Entry> = Vec::new();
+        let mut current_history: Vec<task_manager::HistoryRow> = Vec::new();
+        let mut history_total = 0i64;
         if show_tasks {
             let live = runtime.block_on(jobfinder::instance::live_tasks(&client, port, &database_name));
             let (rows, connected) = runtime.block_on(tasks::collect(&context, live, &snapshot));
             desktop_connected = connected;
             current_tasks = rows;
+            history_total = runtime.block_on(task_manager::history_count(&context));
+            if task_tab == tasks::Tab::History {
+                current_history = runtime.block_on(task_manager::history_rows(&context, &history_expanded));
+            }
             let task_cmd = task_motion.showcmd();
             tasks::draw(
                 &mut screen.0,
+                task_tab,
                 &current_tasks,
+                &current_history,
+                history_total,
+                &history_expanded,
                 desktop_connected,
                 &mut task_selected,
                 &mut task_offset,
@@ -399,12 +412,16 @@ fn terminal_app(
                 task_motion.clear();
                 continue;
             }
+            let list_len = match task_tab {
+                tasks::Tab::Live => current_tasks.len(),
+                tasks::Tab::History => current_history.len(),
+            };
             let page = tasks::page_size()?;
             match vim::apply_list_motion(
                 code,
                 modifiers,
                 ListView {
-                    len: current_tasks.len(),
+                    len: list_len,
                     offset: task_offset,
                     visible: page,
                     selected: task_selected,
@@ -422,12 +439,33 @@ fn terminal_app(
 
             match code {
                 KeyCode::Char('q') => break,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    task_tab = match task_tab {
+                        tasks::Tab::Live => tasks::Tab::History,
+                        tasks::Tab::History => tasks::Tab::Live,
+                    };
+                    task_selected = 0;
+                    task_offset = 0;
+                    task_motion.clear();
+                    message.clear();
+                }
+                KeyCode::Left if task_tab == tasks::Tab::History => {
+                    if let Some(row) = current_history.get(task_selected)
+                        && history_expanded.remove(&row.id)
+                    {
+                        message.clear();
+                    } else {
+                        show_tasks = false;
+                        task_motion.clear();
+                        message.clear();
+                    }
+                }
                 KeyCode::Esc | KeyCode::Left | KeyCode::Char('h' | 't') => {
                     show_tasks = false;
                     task_motion.clear();
                     message.clear();
                 }
-                KeyCode::Char('p') => {
+                KeyCode::Char('p') if task_tab == tasks::Tab::Live => {
                     if let Some(row) = current_tasks.get(task_selected)
                         && let Some(task) = row.local_task
                         && row.pausable
@@ -439,7 +477,7 @@ fn terminal_app(
                         }
                     }
                 }
-                KeyCode::Char('x') => {
+                KeyCode::Char('x') if task_tab == tasks::Tab::Live => {
                     if let Some(row) = current_tasks.get(task_selected)
                         && let Some(task) = row.local_task
                         && !row.stopping
@@ -450,12 +488,62 @@ fn terminal_app(
                         }
                     }
                 }
-                KeyCode::Char('o' | 'l') | KeyCode::Right | KeyCode::Enter => {
+                KeyCode::Char('o' | 'l') | KeyCode::Right | KeyCode::Enter if task_tab == tasks::Tab::Live => {
                     if let Some(url) = current_tasks.get(task_selected).and_then(|r| r.link.as_deref()) {
                         message = match ui::open_in_browser(url) {
                             Ok(()) => "Opened task link in browser.".into(),
                             Err(err) => err,
                         };
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ' | 'l') | KeyCode::Right if task_tab == tasks::Tab::History => {
+                    if let Some(row) = current_history.get(task_selected) {
+                        if row.has_children() {
+                            if !history_expanded.remove(&row.id) {
+                                history_expanded.insert(row.id);
+                            }
+                            message.clear();
+                        } else if let Some(url) = row.link() {
+                            message = match ui::open_in_browser(url) {
+                                Ok(()) => "Opened task link in browser.".into(),
+                                Err(err) => err,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('E') if task_tab == tasks::Tab::History => {
+                    if let Some(row) = current_history.get(task_selected) {
+                        let ids = runtime.block_on(task_manager::history_expandable_ids(&context, row.root_id));
+                        if !ids.is_empty() {
+                            let all_open = ids.iter().all(|id| history_expanded.contains(id));
+                            if all_open {
+                                for id in ids {
+                                    history_expanded.remove(&id);
+                                }
+                            } else {
+                                history_expanded.extend(ids);
+                            }
+                            message.clear();
+                        }
+                    }
+                }
+                KeyCode::Char('o') if task_tab == tasks::Tab::History => {
+                    if let Some(url) = current_history.get(task_selected).and_then(task_manager::HistoryRow::link) {
+                        message = match ui::open_in_browser(url) {
+                            Ok(()) => "Opened task link in browser.".into(),
+                            Err(err) => err,
+                        };
+                    }
+                }
+                KeyCode::Char('c') if task_tab == tasks::Tab::History && history_total > 0 => {
+                    match runtime.block_on(task_manager::clear_history(&context)) {
+                        Ok(said) => {
+                            history_expanded.clear();
+                            task_selected = 0;
+                            task_offset = 0;
+                            message = said;
+                        }
+                        Err(err) => message = err.message,
                     }
                 }
                 KeyCode::Char('d') => {

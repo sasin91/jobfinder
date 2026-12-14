@@ -1,8 +1,9 @@
 //! The task manager: what JobFinder runs now and for how long, for the window's Task manager
 //! screen, and stopping one of them. It lists the work in running_work (scans, matches, writing,
 //! model calls, browsers, PDF readers, downloads) with what the app keeps loaded: llama-server
-//! and Laya's model. A scan run by another JobFinder (the schedule's `jobfinder scan`) shows too,
-//! read from the scan's lock and the database, and is stopped through scan_lock's stop file.
+//! and Laya's model. A scan run in a background JobFinder process (`jobfinder scan`, manual or
+//! scheduled) shows too, read from the scan's lock and the database, and is stopped through
+//! scan_lock's stop file.
 //!
 //! Work that goes on in steps (a scan, a post's match, writing, a download) can be paused too, at
 //! the top of the list: it holds at its next step until resumed (running_work says how). A row's
@@ -12,10 +13,13 @@
 //! Task names what to set it on, a process's priority class goes on its process_id, and the
 //! in-app work of a WorkKind would wait on that kind's priority before it starts.
 
+pub mod history;
 pub mod running_work;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
+pub use self::history::{HistoryRow, TaskStatus};
 use self::running_work::{WorkId, WorkKind};
 use crate::context::Context;
 use crate::job_scan::{scan_lock, scan_service};
@@ -30,7 +34,7 @@ pub enum Task {
     LocalModelServer,
     /// Laya's model in memory.
     Laya,
-    /// A scan another JobFinder runs on this database.
+    /// A scan running in another JobFinder process on this database.
     ScanElsewhere,
 }
 
@@ -110,6 +114,42 @@ pub async fn rows(context: &Context) -> Vec<TaskRow> {
     rows
 }
 
+/// Recent finished jobs and any expanded subtrees underneath them, newest first.
+pub async fn history_rows(context: &Context, expanded: &HashSet<i64>) -> Vec<HistoryRow> {
+    match history::visible_rows(context.db(), expanded, history::DEFAULT_LIMIT).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            crate::log_line!("task_manager: couldn't read task history: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// Number of top-level jobs stored in Task Manager History.
+pub async fn history_count(context: &Context) -> i64 {
+    history::root_count(context.db()).await.unwrap_or(0)
+}
+
+/// All expandable node IDs under `root_id`, for expanding a job's full subtree at once.
+pub async fn history_expandable_ids(context: &Context, root_id: i64) -> Vec<i64> {
+    history::expandable_ids(context.db(), root_id).await.unwrap_or_default()
+}
+
+/// Clears all recorded Task Manager History.
+pub async fn clear_history(context: &Context) -> Result<String, ServiceError> {
+    let deleted = history::clear(context.db()).await.map_err(|err| {
+        crate::log_line!("task_manager: couldn't clear task history: {err}");
+        ServiceError::internal("task_manager", format!("Task history couldn't be cleared: {err}"))
+    })?;
+    let said = if deleted == 0 {
+        "Task history was already empty.".to_string()
+    } else {
+        "Task history cleared.".to_string()
+    };
+    crate::log_line!("task_manager: {said}");
+    Ok(said)
+}
+
 /// Tasks owned by this process, including its loaded models.
 pub(crate) fn local_rows(context: &Context) -> Vec<TaskRow> {
     let mut rows: Vec<_> = context.running.rows().into_iter().map(|row| TaskRow {
@@ -155,8 +195,20 @@ pub(crate) fn local_rows(context: &Context) -> Vec<TaskRow> {
     rows
 }
 
-/// The scan another JobFinder runs on this database, when one does: the lock is held, and not by
-/// a scan of this app's.
+/// What a background/external scan row shows, based on its search name and recorded origin.
+fn scan_elsewhere_what(search_name: &str, origin: Option<&str>) -> String {
+    match (search_name.is_empty(), origin) {
+        (true, Some("manual")) => "Manual scan".to_string(),
+        (true, Some("scheduled")) => "Scheduled scan".to_string(),
+        (true, _) => "Background scan".to_string(),
+        (false, Some("manual")) => format!("{search_name} (manual)"),
+        (false, Some("scheduled")) => format!("{search_name} (scheduled)"),
+        (false, _) => format!("{search_name} (background)"),
+    }
+}
+
+/// A scan running in another JobFinder process on this database, when one does: the lock is held,
+/// and not by a scan of this process's.
 async fn scan_elsewhere(context: &Context) -> Option<TaskRow> {
     if context.running.runs(WorkKind::Scan) {
         return None;
@@ -168,11 +220,13 @@ async fn scan_elsewhere(context: &Context) -> Option<TaskRow> {
             return None;
         }
     };
-    let what = if running.search_name.is_empty() {
-        "In another JobFinder (the schedule's)".to_string()
-    } else {
-        format!("{}, in another JobFinder (the schedule's)", running.search_name)
-    };
+    let origin: Option<String> = sqlx::query_scalar("SELECT origin FROM scan_preferences WHERE id=1")
+        .fetch_optional(context.db())
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let what = scan_elsewhere_what(&running.search_name, origin.as_deref());
     Some(TaskRow {
         task: Task::ScanElsewhere,
         depth: 0,
@@ -216,7 +270,7 @@ pub async fn stop(context: &Context, task: Task) -> Result<String, ServiceError>
             None => return Err(ServiceError::not_found()),
         },
         Task::ScanElsewhere => match scan_lock::ask_to_stop(context) {
-            Ok(true) => "The other JobFinder's scan is asked to stop; it stops within a few seconds.".to_string(),
+            Ok(true) => "The background scan is asked to stop; it stops within a few seconds.".to_string(),
             Ok(false) => return Err(ServiceError::not_found()),
             Err(e) => {
                 crate::log_line!("task_manager: the scan's stop file couldn't be written: {e}");
@@ -253,9 +307,9 @@ pub async fn pause(context: &Context, task: Task, paused: bool) -> Result<String
         }
         Task::ScanElsewhere => match scan_lock::ask_to_pause(context, paused) {
             Ok(true) if paused => {
-                "The other JobFinder's scan is asked to pause; it pauses within a few seconds.".to_string()
+                "The background scan is asked to pause; it pauses within a few seconds.".to_string()
             }
-            Ok(true) => "The other JobFinder's scan is asked to go on.".to_string(),
+            Ok(true) => "The background scan is asked to go on.".to_string(),
             Ok(false) => return Err(ServiceError::not_found()),
             Err(e) => {
                 crate::log_line!("task_manager: the scan's pause file couldn't be changed: {e}");
@@ -382,5 +436,68 @@ mod tests {
             Some("https://jobnet.dk/job/1")
         );
         assert_eq!(link_in("Every active search"), None);
+    }
+
+    #[test]
+    fn scan_elsewhere_label_reflects_origin_and_search_name() {
+        assert_eq!(scan_elsewhere_what("Backend", Some("manual")), "Backend (manual)");
+        assert_eq!(scan_elsewhere_what("Backend", Some("scheduled")), "Backend (scheduled)");
+        assert_eq!(scan_elsewhere_what("Backend", None), "Backend (background)");
+        assert_eq!(scan_elsewhere_what("", Some("manual")), "Manual scan");
+        assert_eq!(scan_elsewhere_what("", Some("scheduled")), "Scheduled scan");
+        assert_eq!(scan_elsewhere_what("", None), "Background scan");
+    }
+
+    #[tokio::test]
+    async fn finished_work_records_nested_history_with_rolled_up_resources() {
+        let context = context().await;
+        context
+            .running
+            .run(WorkKind::Scan, "Manual scan", async {
+                running_work::part(WorkKind::Matching, "https://example.com/jobs/42", async {
+                    running_work::part(WorkKind::PdfReader, "80 KB", async {
+                        running_work::record_bytes(81_920);
+                    })
+                    .await
+                    .unwrap();
+                    running_work::part(WorkKind::ModelCall, "gpt-5.4-mini", async {
+                        running_work::record_model("OpenAI", "gpt-5.4-mini");
+                        running_work::record_tokens("OpenAI", "gpt-5.4-mini", 2_400, 510);
+                    })
+                    .await
+                    .unwrap();
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(history_count(&context).await, 1);
+        let collapsed = history_rows(&context, &HashSet::new()).await;
+        assert_eq!(collapsed.len(), 1);
+        let root = &collapsed[0];
+        assert_eq!((root.kind.as_str(), root.what.as_str()), ("Job scan", "Manual scan"));
+        assert_eq!(root.status, TaskStatus::Completed);
+        assert_eq!(root.child_count, 3);
+        assert_eq!(root.model_calls, 1);
+        assert_eq!(root.input_tokens, 2_400);
+        assert_eq!(root.output_tokens, 510);
+        assert_eq!(root.bytes, 81_920);
+
+        let all_ids: HashSet<i64> = history_expandable_ids(&context, root.id).await.into_iter().collect();
+        let expanded = history_rows(&context, &all_ids).await;
+        assert_eq!(
+            expanded
+                .iter()
+                .map(|r| (r.depth, r.kind.as_str(), r.what.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "Job scan", "Manual scan"),
+                (1, "Matching", "https://example.com/jobs/42"),
+                (2, "PDF reader", "80 KB"),
+                (2, "Model call", "gpt-5.4-mini"),
+            ]
+        );
     }
 }

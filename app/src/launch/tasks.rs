@@ -2,8 +2,10 @@
 //! loaded models (`llama-server`, Laya), external/scheduled scans, and (when running) tasks from
 //! the desktop instance — with interactive Pause/Resume, Stop/Unload, and Open link.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 
+use chrono::Local;
 use crossterm::{
     cursor::MoveTo,
     queue,
@@ -14,10 +16,18 @@ use jobfinder::context::Context;
 use jobfinder::instance::LiveTask;
 use jobfinder::job_scan::scan_status::Snapshot;
 use jobfinder::matches::dates;
-use jobfinder::task_manager::{self, Task, TaskRow, running_work::WorkKind};
+use jobfinder::task_manager::{self, HistoryRow, Task, TaskRow, TaskStatus, running_work::WorkKind};
 use unicode_width::UnicodeWidthChar;
 
 use super::ui::Theme;
+
+/// Which tab of the TUI Task Manager is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Tab {
+    #[default]
+    Live,
+    History,
+}
 
 /// A unified row rendered in the TUI Task Manager.
 #[derive(Debug, Clone)]
@@ -174,7 +184,11 @@ pub(super) fn page_size() -> io::Result<usize> {
 
 pub(super) fn draw(
     out: &mut impl Write,
+    tab: Tab,
     tasks: &[Entry],
+    history: &[HistoryRow],
+    history_total: i64,
+    expanded: &HashSet<i64>,
     connected: bool,
     selected: &mut usize,
     offset: &mut usize,
@@ -184,19 +198,27 @@ pub(super) fn draw(
     let theme = Theme::load();
     let (width, height) = terminal::size()?;
     let count = usize::from(height.saturating_sub(6)).max(1);
-    if tasks.is_empty() {
+    let len = match tab {
+        Tab::Live => tasks.len(),
+        Tab::History => history.len(),
+    };
+    if len == 0 {
         *selected = 0;
         *offset = 0;
     } else {
-        *selected = (*selected).min(tasks.len() - 1);
+        *selected = (*selected).min(len - 1);
         if *selected < *offset {
             *offset = *selected;
         } else if *selected >= *offset + count {
             *offset = *selected + 1 - count;
         }
-        *offset = (*offset).min(tasks.len().saturating_sub(count));
+        *offset = (*offset).min(len.saturating_sub(count));
     }
 
+    let tabs_label = match tab {
+        Tab::Live => format!(" · Task Manager  [Live ({})]  History ({history_total})", tasks.len()),
+        Tab::History => format!(" · Task Manager  Live ({})  [History ({history_total})]", tasks.len()),
+    };
     queue!(
         out,
         MoveTo(0, 0),
@@ -210,23 +232,44 @@ pub(super) fn draw(
         Print(fit("Finder", width.saturating_sub(5))),
         SetAttribute(Attribute::Reset),
         SetForegroundColor(theme.muted),
-        Print(fit(" · Task Manager", width.saturating_sub(11))),
+        Print(fit(&tabs_label, width.saturating_sub(11))),
         ResetColor
     )?;
 
-    let (summary, summary_color) = if tasks.is_empty() {
-        ("○ No running tasks.", theme.muted)
-    } else if connected {
-        ("● Live JobFinder tasks (local + desktop)", theme.green)
-    } else {
-        ("● Live JobFinder tasks", theme.green)
+    let (summary, summary_color) = match tab {
+        Tab::Live => {
+            if tasks.is_empty() {
+                if history_total > 0 {
+                    (
+                        format!("○ No running tasks. Press [Tab] for History ({history_total})."),
+                        theme.muted,
+                    )
+                } else {
+                    ("○ No running tasks.".to_string(), theme.muted)
+                }
+            } else if connected {
+                ("● Live JobFinder tasks (local + desktop)".to_string(), theme.green)
+            } else {
+                ("● Live JobFinder tasks".to_string(), theme.green)
+            }
+        }
+        Tab::History => {
+            if history.is_empty() {
+                ("○ No finished tasks recorded yet.".to_string(), theme.muted)
+            } else {
+                (
+                    format!("● Task history ({history_total} jobs) — Enter/Space to expand, [E] expand subtree"),
+                    theme.green,
+                )
+            }
+        }
     };
     if height > 1 {
         queue!(
             out,
             MoveTo(0, 1),
             SetForegroundColor(summary_color),
-            Print(fit(summary, width)),
+            Print(fit(&summary, width)),
             ResetColor
         )?;
     }
@@ -241,59 +284,107 @@ pub(super) fn draw(
     }
 
     let now = chrono::Utc::now().timestamp();
-    for (idx, task) in tasks.iter().enumerate().skip(*offset).take(count) {
-        let row_y = (idx - *offset) as u16 + 3;
-        let is_selected = idx == *selected;
-        let (state, row_color) = if task.stopping {
-            (" (stopping)", theme.red)
-        } else if task.paused {
-            (" (paused)", theme.yellow)
-        } else if is_selected {
-            ("", theme.bright)
-        } else {
-            ("", theme.fg)
-        };
-        let started = task
-            .started_at
-            .map(|ts| format!(" {}", dates::clock(ts)))
-            .unwrap_or_default();
-        let age = task
-            .started_at
-            .map(|started| {
-                let elapsed = now.saturating_sub(started).max(0);
-                format!(" {:02}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
-            })
-            .unwrap_or_default();
-        let pid = task.process_id.map(|pid| format!(" PID {pid}")).unwrap_or_default();
-        let indent = "  ".repeat(task.depth.min(6));
-        let cursor = if is_selected { "▸ " } else { "  " };
-        let line = format!("{cursor}{indent}{}{state}{started}{age}{pid}  {}", task.kind, task.what);
+    match tab {
+        Tab::Live => {
+            for (idx, task) in tasks.iter().enumerate().skip(*offset).take(count) {
+                let row_y = (idx - *offset) as u16 + 3;
+                let is_selected = idx == *selected;
+                let (state, row_color) = if task.stopping {
+                    (" (stopping)", theme.red)
+                } else if task.paused {
+                    (" (paused)", theme.yellow)
+                } else if is_selected {
+                    ("", theme.bright)
+                } else {
+                    ("", theme.fg)
+                };
+                let started = task
+                    .started_at
+                    .map(|ts| format!(" {}", dates::clock(ts)))
+                    .unwrap_or_default();
+                let age = task
+                    .started_at
+                    .map(|started| {
+                        let elapsed = now.saturating_sub(started).max(0);
+                        format!(" {:02}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
+                    })
+                    .unwrap_or_default();
+                let pid = task.process_id.map(|pid| format!(" PID {pid}")).unwrap_or_default();
+                let indent = "  ".repeat(task.depth.min(6));
+                let cursor = if is_selected { "▸ " } else { "  " };
+                let line = format!("{cursor}{indent}{}{state}{started}{age}{pid}  {}", task.kind, task.what);
 
-        queue!(out, MoveTo(0, row_y))?;
-        if is_selected {
-            queue!(out, SetBackgroundColor(theme.selection_bg), SetAttribute(Attribute::Bold))?;
+                queue!(out, MoveTo(0, row_y))?;
+                if is_selected {
+                    queue!(out, SetBackgroundColor(theme.selection_bg), SetAttribute(Attribute::Bold))?;
+                }
+                queue!(
+                    out,
+                    SetForegroundColor(row_color),
+                    Print(fit(&line, width)),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            }
         }
-        queue!(
-            out,
-            SetForegroundColor(row_color),
-            Print(fit(&line, width)),
-            SetAttribute(Attribute::Reset),
-            ResetColor
-        )?;
+        Tab::History => {
+            let today = Local::now().date_naive();
+            for (idx, row) in history.iter().enumerate().skip(*offset).take(count) {
+                let row_y = (idx - *offset) as u16 + 3;
+                let is_selected = idx == *selected;
+                let (glyph, row_color) = match row.status {
+                    TaskStatus::Completed => ("✓", if is_selected { theme.bright } else { theme.fg }),
+                    TaskStatus::Failed => ("✗", theme.red),
+                    TaskStatus::Stopped => ("■", theme.yellow),
+                };
+                let toggle = if row.has_children() {
+                    if expanded.contains(&row.id) { "▾ " } else { "▸ " }
+                } else {
+                    "· "
+                };
+                let indent = "  ".repeat(row.depth.min(6));
+                let cursor = if is_selected { "▸ " } else { "  " };
+                let when = format_started(row.started_at, today);
+                let dur = row.duration_text();
+                let resources = row.resource_summary();
+                let prefix = format!("{cursor}{indent}{toggle}{glyph} {}  {when}  {dur}  ", row.kind);
+                let line = format_history_line(&prefix, &row.what, &resources, width);
+
+                queue!(out, MoveTo(0, row_y))?;
+                if is_selected {
+                    queue!(out, SetBackgroundColor(theme.selection_bg), SetAttribute(Attribute::Bold))?;
+                }
+                queue!(
+                    out,
+                    SetForegroundColor(row_color),
+                    Print(fit(&line, width)),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            }
+        }
     }
 
-    let current = tasks.get(*selected);
     if height > 3 {
         let status = if !showcmd.is_empty() {
             format!("[{showcmd}]  j/k move · gg/G top/end · Esc cancel")
         } else if !message.is_empty() {
             message.to_owned()
-        } else if tasks.len() > count {
+        } else if tab == Tab::History
+            && let Some(row) = history.get(*selected)
+        {
+            let res = row.resource_summary();
+            if res.is_empty() {
+                format!("{} · {} · {}", row.kind, row.what, row.duration_text())
+            } else {
+                format!("{} · {} · {} · {res}", row.kind, row.what, row.duration_text())
+            }
+        } else if len > count {
             format!(
                 "{}–{} of {} · j/k move · gg/G · Ctrl+d/u",
                 *offset + 1,
-                (*offset + count).min(tasks.len()),
-                tasks.len()
+                (*offset + count).min(len),
+                len
             )
         } else {
             String::new()
@@ -309,17 +400,42 @@ pub(super) fn draw(
 
     if height > 0 {
         let mut hints = Vec::new();
-        if let Some(row) = current {
-            if row.local_task.is_some() && row.pausable && !row.stopping {
-                hints.push(if row.paused { "[p] Resume" } else { "[p] Pause" });
+        match tab {
+            Tab::Live => {
+                hints.push("[Tab] History");
+                if let Some(row) = tasks.get(*selected) {
+                    if row.local_task.is_some() && row.pausable && !row.stopping {
+                        hints.push(if row.paused { "[p] Resume" } else { "[p] Pause" });
+                    }
+                    if row.local_task.is_some()
+                        && !row.stopping
+                        && let Some(label) = row.stop_label
+                    {
+                        hints.push(if label == "Unload" { "[x] Unload" } else { "[x] Stop" });
+                    }
+                    if row.link.is_some() {
+                        hints.push("[o/l] Open link");
+                    }
+                }
             }
-            if row.local_task.is_some() && !row.stopping
-                && let Some(label) = row.stop_label
-            {
-                hints.push(if label == "Unload" { "[x] Unload" } else { "[x] Stop" });
-            }
-            if row.link.is_some() {
-                hints.push("[o/l] Open link");
+            Tab::History => {
+                hints.push("[Tab] Live");
+                if let Some(row) = history.get(*selected) {
+                    if row.has_children() {
+                        hints.push(if expanded.contains(&row.id) {
+                            "[Enter] Collapse"
+                        } else {
+                            "[Enter] Expand"
+                        });
+                        hints.push("[E] Subtree");
+                    }
+                    if row.link().is_some() {
+                        hints.push("[o] Open link");
+                    }
+                }
+                if history_total > 0 {
+                    hints.push("[c] Clear");
+                }
             }
         }
         hints.push("[d] GUI");
@@ -335,6 +451,65 @@ pub(super) fn draw(
         )?;
     }
     out.flush()
+}
+
+fn format_started(ts: i64, today: chrono::NaiveDate) -> String {
+    let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    let local = dt.with_timezone(&Local);
+    if local.date_naive() == today {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m-%d %H:%M").to_string()
+    }
+}
+
+/// Builds a history row line so the resource summary stays visible even when `what` is a long URL.
+fn format_history_line(prefix: &str, what: &str, resources: &str, width: u16) -> String {
+    if resources.is_empty() {
+        return format!("{prefix}{what}");
+    }
+    let sep = "  │  ";
+    let max_cols = usize::from(width.saturating_sub(1));
+    let prefix_w = display_width(prefix);
+    let res_w = display_width(sep) + display_width(resources);
+    if prefix_w + display_width(what) + res_w <= max_cols {
+        return format!("{prefix}{what}{sep}{resources}");
+    }
+    let what_budget = max_cols.saturating_sub(prefix_w + res_w);
+    if what_budget >= 12 {
+        let short_what = truncate_ellipsis(what, what_budget);
+        format!("{prefix}{short_what}{sep}{resources}")
+    } else {
+        format!("{prefix}{what}{sep}{resources}")
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum()
+}
+
+fn truncate_ellipsis(text: &str, budget: usize) -> String {
+    if display_width(text) <= budget {
+        return text.to_string();
+    }
+    let target = budget.saturating_sub(1);
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        let w = ch.width().unwrap_or(0);
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn fit(text: &str, width: u16) -> String {

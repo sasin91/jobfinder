@@ -106,6 +106,7 @@ impl Openai {
             apply_local_sampling(&mut body, temperature);
         }
         let answer = self.post("/chat/completions", &body).await?;
+        record_chat_usage(&self.model, &answer);
         let content = self.extract_content(&answer)?;
         super::decoded(self.name, &content, &answer)
     }
@@ -134,6 +135,7 @@ impl Openai {
             apply_local_sampling(&mut body, temperature);
         }
         let answer = self.post("/chat/completions", &body).await?;
+        record_chat_usage(&self.model, &answer);
         self.extract_content(&answer)
     }
 
@@ -193,10 +195,18 @@ impl Openai {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Err(self.no_answer(answer));
         };
+        let input_tokens = response["usage"]["input_tokens"].as_i64().unwrap_or(0);
+        let output_tokens = response["usage"]["output_tokens"].as_i64().unwrap_or(0);
+        crate::task_manager::running_work::record_tokens(
+            "",
+            &self.model,
+            u64::try_from(input_tokens.max(0)).unwrap_or(0),
+            u64::try_from(output_tokens.max(0)).unwrap_or(0),
+        );
         Ok(WebSearchAnswer {
             answer: super::decoded(self.name, &text, &answer)?,
-            input_tokens: response["usage"]["input_tokens"].as_i64().unwrap_or(0),
-            output_tokens: response["usage"]["output_tokens"].as_i64().unwrap_or(0),
+            input_tokens,
+            output_tokens,
         })
     }
 
@@ -281,6 +291,21 @@ impl Openai {
 
     fn no_answer(&self, answer: LlmResponse) -> LlmException {
         LlmException::answered(format!("{} returned no answer.", self.name), false, answer)
+    }
+}
+
+fn record_chat_usage(model: &str, answer: &LlmResponse) {
+    let usage = &answer.json()["usage"];
+    let input = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["input_tokens"].as_u64())
+        .unwrap_or(0);
+    let output = usage["completion_tokens"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64())
+        .unwrap_or(0);
+    if input > 0 || output > 0 {
+        crate::task_manager::running_work::record_tokens("", model, input, output);
     }
 }
 

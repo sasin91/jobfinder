@@ -540,7 +540,15 @@ pub(crate) async fn download_file(
     to: &Path,
     downloads: &Downloads,
 ) -> Result<(), String> {
-    download_file_reporting(client, url, to, |done, total| downloads.set_bytes(done, total)).await
+    let result = download_file_reporting(client, url, to, |done, total| {
+        downloads.set_bytes(done, total);
+        running_work::set_bytes(done);
+    })
+    .await;
+    if result.is_err() {
+        running_work::mark_failed();
+    }
+    result
 }
 
 async fn download_file_reporting(

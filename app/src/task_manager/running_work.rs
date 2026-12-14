@@ -34,8 +34,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sqlx::SqlitePool;
 use tokio::sync::watch;
 
+use super::history::{self, CompletedWork, TaskStatus, WorkMetrics};
 use crate::task_scope;
 
 /// How long the innermost work that keeps the books (a document being written) may take to finish
@@ -150,6 +152,10 @@ struct Entry {
     started_at: i64,
     started: Instant,
     process_id: Option<u32>,
+    /// Last sampled `(pid, cumulative_cpu_ms)` for the current child process.
+    last_proc_sample: Option<(u32, u64)>,
+    metrics: WorkMetrics,
+    failed: bool,
     /// true once it is asked to stop.
     stop: watch::Sender<bool>,
     /// true while it is paused.
@@ -185,12 +191,26 @@ struct Entries {
     /// The number the next piece gets: only ever counts up.
     next_id: WorkId,
     rows: BTreeMap<WorkId, Entry>,
+    /// Finished children waiting for their still-running parent to finish and roll them up.
+    completed_children: BTreeMap<WorkId, Vec<CompletedWork>>,
 }
 
 /// The work running now. One per Context.
 #[derive(Default)]
 pub struct RunningWork {
     entries: Mutex<Entries>,
+    /// Database pool for persisting completed task trees to `task_history`.
+    db: Option<SqlitePool>,
+}
+
+impl RunningWork {
+    /// Creates a work tracker that persists completed task trees into `db`.
+    pub fn with_db(db: SqlitePool) -> Self {
+        Self {
+            entries: Mutex::default(),
+            db: Some(db),
+        }
+    }
 }
 
 /// The list, and the piece of work a task runs, inside run(), part() or within(); kept in the
@@ -213,11 +233,31 @@ struct Piece {
 struct Listed<'a> {
     list: &'a RunningWork,
     id: WorkId,
+    done: bool,
+}
+
+impl Listed<'_> {
+    fn finish(&mut self, stopped: bool) -> Option<CompletedWork> {
+        if self.done {
+            return None;
+        }
+        self.done = true;
+        self.list.finish_entry(self.id, stopped)
+    }
 }
 
 impl Drop for Listed<'_> {
     fn drop(&mut self) {
-        self.list.lock().rows.remove(&self.id);
+        if let Some(root) = self.finish(true)
+            && let Some(db) = self.list.db.clone()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                if let Err(err) = history::save(&db, &root).await {
+                    crate::log_line!("task_manager: couldn't save cancelled task history: {err}");
+                }
+            });
+        }
     }
 }
 
@@ -345,6 +385,9 @@ impl RunningWork {
             started_at: chrono::Utc::now().timestamp(),
             started: Instant::now(),
             process_id: None,
+            last_proc_sample: None,
+            metrics: WorkMetrics::default(),
+            failed: false,
             stop,
             pause,
             paused_since: None,
@@ -360,10 +403,129 @@ impl RunningWork {
     }
 
     fn set_process(&self, id: WorkId, process_id: Option<u32>) {
-        if let Some(entry) = self.lock().rows.get_mut(&id) {
+        let mut entries = self.lock();
+        if let Some(entry) = entries.rows.get_mut(&id) {
+            if let Some(old_pid) = entry.process_id {
+                sample_entry_process(entry, old_pid);
+            }
             entry.process_id = process_id;
+            if let Some(new_pid) = process_id {
+                entry.last_proc_sample = Some((new_pid, 0));
+                sample_entry_process(entry, new_pid);
+            } else {
+                entry.last_proc_sample = None;
+            }
         }
     }
+
+    fn sample_process(&self, id: WorkId) {
+        let mut entries = self.lock();
+        if let Some(entry) = entries.rows.get_mut(&id)
+            && let Some(pid) = entry.process_id
+        {
+            sample_entry_process(entry, pid);
+        }
+    }
+
+    fn update_metrics(&self, id: WorkId, f: impl FnOnce(&mut Entry)) {
+        if let Some(entry) = self.lock().rows.get_mut(&id) {
+            f(entry);
+        }
+    }
+
+    /// Removes `id` from active rows, rolls up its finished children, and either attaches it to
+    /// its still-running parent or returns it as a completed root tree ready to persist.
+    fn finish_entry(&self, id: WorkId, stopped: bool) -> Option<CompletedWork> {
+        let mut entries = self.lock();
+        let mut entry = entries.rows.remove(&id)?;
+        if let Some(pid) = entry.process_id {
+            sample_entry_process(&mut entry, pid);
+        }
+        let children = entries.completed_children.remove(&id).unwrap_or_default();
+        let status = if stopped || *entry.stop.borrow() {
+            TaskStatus::Stopped
+        } else if entry.failed {
+            TaskStatus::Failed
+        } else {
+            TaskStatus::Completed
+        };
+        let duration_ms = u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let paused_ms = u64::try_from(entry.paused_for().as_millis()).unwrap_or(u64::MAX);
+        let mut completed = CompletedWork {
+            kind: entry.kind.label(),
+            what: entry.what,
+            status,
+            started_at: entry.started_at,
+            finished_at: chrono::Utc::now().timestamp(),
+            duration_ms,
+            paused_ms: paused_ms.min(duration_ms),
+            provider: entry.metrics.provider,
+            model: entry.metrics.model,
+            input_tokens: entry.metrics.input_tokens,
+            output_tokens: entry.metrics.output_tokens,
+            bytes: entry.metrics.bytes,
+            cpu_ms: entry.metrics.cpu_ms,
+            peak_rss_kb: entry.metrics.peak_rss_kb,
+            child_count: 0,
+            model_calls: 0,
+            children,
+        };
+        completed.rollup_children(entry.kind == WorkKind::ModelCall);
+        if let Some(parent_id) = entry.parent
+            && entries.rows.contains_key(&parent_id)
+        {
+            entries.completed_children.entry(parent_id).or_default().push(completed);
+            None
+        } else {
+            Some(completed)
+        }
+    }
+}
+
+fn sample_entry_process(entry: &mut Entry, pid: u32) {
+    let Some((cpu_ms, peak_rss_kb)) = proc_usage(pid) else {
+        return;
+    };
+    let prev_cpu = match entry.last_proc_sample {
+        Some((prev_pid, prev_cpu)) if prev_pid == pid => prev_cpu,
+        _ => 0,
+    };
+    let delta_cpu = cpu_ms.saturating_sub(prev_cpu);
+    entry.metrics.cpu_ms = entry.metrics.cpu_ms.saturating_add(delta_cpu);
+    entry.metrics.peak_rss_kb = entry.metrics.peak_rss_kb.max(peak_rss_kb);
+    entry.last_proc_sample = Some((pid, cpu_ms.max(prev_cpu)));
+}
+
+#[cfg(target_os = "linux")]
+fn proc_usage(pid: u32) -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(") ")?.1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // After ") ", field 3 (state) is index 0, field 14 (utime) is 11, field 15 (stime) is 12.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    // Linux USER_HZ is 100 ticks/sec => 10 ms per tick.
+    let cpu_ms = utime.saturating_add(stime).saturating_mul(10);
+
+    let mut peak_rss_kb = 0u64;
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:").or_else(|| line.strip_prefix("VmRSS:"))
+                && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+            {
+                peak_rss_kb = peak_rss_kb.max(kb);
+                if line.starts_with("VmHWM:") {
+                    break;
+                }
+            }
+        }
+    }
+    Some((cpu_ms, peak_rss_kb))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_usage(_pid: u32) -> Option<(u64, u64)> {
+    None
 }
 
 /// The pieces directly under id.
@@ -406,13 +568,18 @@ async fn track<F: Future>(
     work: F,
 ) -> Result<F::Output, Stopped> {
     let piece = list.add(parent, kind, what);
-    let _listed = Listed {
+    let id = piece.id;
+    let mut listed = Listed {
         list: &list,
-        id: piece.id,
+        id,
+        done: false,
     };
     let mut asked = piece.stop.clone();
     // Started under a paused piece: it waits for that one to be resumed before it starts.
     if !wait_while_paused(&piece).await {
+        if let Some(root) = listed.finish(true) {
+            persist_root(&list, &root).await;
+        }
         return Err(Stopped);
     }
     let place = WorkPlace {
@@ -422,15 +589,43 @@ async fn track<F: Future>(
     // On the heap: the futures of work listed inside work listed (a model call in a post's match
     // in a scan) would otherwise nest too deep for the compiler to lay them out.
     let mut work = Box::pin(task_scope::with_work(place, work));
-    tokio::select! {
+    let sample_proc = matches!(kind, WorkKind::Browser | WorkKind::PdfReader | WorkKind::Transcribing);
+    let outcome = tokio::select! {
         biased;
-        done = &mut work => return Ok(done),
-        () = asked_to_stop(&mut asked) => {}
-    }
-    let Some(grace) = kind.grace() else {
-        return Err(Stopped);
+        done = &mut work => Ok(done),
+        () = asked_to_stop(&mut asked) => {
+            match kind.grace() {
+                Some(grace) => tokio::time::timeout(grace, work).await.map_err(|_| Stopped),
+                None => Err(Stopped),
+            }
+        }
+        () = sample_child_loop(&list, id, sample_proc) => unreachable!(),
     };
-    tokio::time::timeout(grace, work).await.map_err(|_| Stopped)
+    let was_stopped = outcome.is_err() || *asked.borrow();
+    if let Some(root) = listed.finish(was_stopped) {
+        persist_root(&list, &root).await;
+    }
+    outcome
+}
+
+async fn sample_child_loop(list: &RunningWork, id: WorkId, enabled: bool) {
+    if !enabled {
+        std::future::pending::<()>().await;
+    }
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        list.sample_process(id);
+    }
+}
+
+async fn persist_root(list: &RunningWork, root: &CompletedWork) {
+    if let Some(db) = &list.db
+        && let Err(err) = history::save(db, root).await
+    {
+        crate::log_line!("task_manager: couldn't save task history: {err}");
+    }
 }
 
 /// Waits until asked says stop; forever when it can't any more.
@@ -582,6 +777,69 @@ pub fn set_process(process_id: Option<u32>) {
     this_place(|place| {
         if let Some(piece) = &place.piece {
             place.list.set_process(piece.id, process_id);
+        }
+    });
+}
+
+/// Records the provider and model name on the current task manager piece.
+pub fn record_model(provider: &str, model: &str) {
+    this_place(|place| {
+        if let Some(piece) = &place.piece {
+            place.list.update_metrics(piece.id, |entry| {
+                entry.metrics.provider = Some(provider.to_string());
+                entry.metrics.model = Some(model.to_string());
+            });
+        }
+    });
+}
+
+/// Adds input/output token counts (and provider/model) to the current task manager piece.
+pub fn record_tokens(provider: &str, model: &str, input_tokens: u64, output_tokens: u64) {
+    this_place(|place| {
+        if let Some(piece) = &place.piece {
+            place.list.update_metrics(piece.id, |entry| {
+                if !provider.is_empty() {
+                    entry.metrics.provider = Some(provider.to_string());
+                }
+                if !model.is_empty() {
+                    entry.metrics.model = Some(model.to_string());
+                }
+                entry.metrics.input_tokens = entry.metrics.input_tokens.saturating_add(input_tokens);
+                entry.metrics.output_tokens = entry.metrics.output_tokens.saturating_add(output_tokens);
+            });
+        }
+    });
+}
+
+/// Adds processed/transferred bytes to the current task manager piece.
+pub fn record_bytes(bytes: u64) {
+    this_place(|place| {
+        if let Some(piece) = &place.piece {
+            place.list.update_metrics(piece.id, |entry| {
+                entry.metrics.bytes = entry.metrics.bytes.saturating_add(bytes);
+            });
+        }
+    });
+}
+
+/// Sets the cumulative transferred bytes on the current task manager piece (e.g. downloads).
+pub fn set_bytes(bytes: u64) {
+    this_place(|place| {
+        if let Some(piece) = &place.piece {
+            place.list.update_metrics(piece.id, |entry| {
+                entry.metrics.bytes = entry.metrics.bytes.max(bytes);
+            });
+        }
+    });
+}
+
+/// Marks the current task manager piece as failed in Task Manager History.
+pub fn mark_failed() {
+    this_place(|place| {
+        if let Some(piece) = &place.piece {
+            place.list.update_metrics(piece.id, |entry| {
+                entry.failed = true;
+            });
         }
     });
 }

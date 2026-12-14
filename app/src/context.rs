@@ -86,6 +86,7 @@ pub struct DatabaseFile {
 
 impl Context {
     pub fn new(db: SqlitePool, taxonomy: Arc<Taxonomy>, key_vault: KeyVault) -> Self {
+        let running = Arc::new(RunningWork::with_db(db.clone()));
         Context {
             db,
             taxonomy: RwLock::new(taxonomy),
@@ -101,7 +102,7 @@ impl Context {
             pdf_reader: std::env::current_exe().ok(),
             scan_in_memory: AtomicBool::new(false),
             signed_in: None,
-            running: Arc::default(),
+            running,
             llm_jobs: Arc::default(),
             game_mode: GameMode::default(),
             toasts: Toasts::default(),

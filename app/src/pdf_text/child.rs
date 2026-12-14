@@ -54,10 +54,18 @@ pub fn run() -> std::process::ExitCode {
 
 /// The PDF's text, read by `program read-pdf`, listed in the task manager while it reads.
 pub async fn text_of(program: &Path, bytes: Vec<u8>) -> Result<String, Failed> {
+    let byte_len = bytes.len() as u64;
     let what = format!("{} KB", bytes.len().div_ceil(KILOBYTE));
-    running_work::part(WorkKind::PdfReader, what, read_in_child(program, bytes))
-        .await
-        .unwrap_or_else(|Stopped| Err(Failed::Stopped(Stopped::SAID.to_string())))
+    running_work::part(WorkKind::PdfReader, what, async move {
+        running_work::record_bytes(byte_len);
+        let result = read_in_child(program, bytes).await;
+        if result.is_err() {
+            running_work::mark_failed();
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|Stopped| Err(Failed::Stopped(Stopped::SAID.to_string())))
 }
 
 /// Bytes in a kilobyte, which the task manager says a PDF's size in.

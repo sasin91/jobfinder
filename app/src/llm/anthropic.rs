@@ -73,6 +73,7 @@ impl Anthropic {
             "fallbacks": "default",
         });
         let answer = self.post(&body).await?;
+        record_usage(&self.model, &answer);
 
         let text = self.extract_text(&answer)?;
         super::decoded(NAME, &text, &answer)
@@ -102,6 +103,7 @@ impl Anthropic {
             "fallbacks": "default",
         });
         let answer = self.post(&body).await?;
+        record_usage(&self.model, &answer);
         self.extract_text(&answer)
     }
 
@@ -167,6 +169,19 @@ impl Anthropic {
             429 => rate_limited(answer),
             _ => super::failed(NAME, answer),
         })
+    }
+}
+
+fn record_usage(model: &str, answer: &LlmResponse) {
+    let usage = &answer.json()["usage"];
+    let input = usage["input_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))
+        .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0));
+    let output = usage["output_tokens"].as_u64().unwrap_or(0);
+    if input > 0 || output > 0 {
+        crate::task_manager::running_work::record_tokens("", model, input, output);
     }
 }
 

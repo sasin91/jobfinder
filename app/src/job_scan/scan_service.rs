@@ -418,15 +418,26 @@ pub const STOPPED_SCAN: &str = "The scan was stopped in the task manager.";
 pub async fn scan(context: Arc<Context>, started: Started) -> Result<ScanReport, ServiceError> {
     let scan_started_at = chrono::Utc::now().timestamp();
     let list = Arc::clone(&context.running);
+    let label = match started {
+        Started::ByHand => "Manual scan",
+        Started::BySchedule { .. } => "Scheduled scan",
+        Started::Setup => "Setup scan",
+    };
     let scanned = match list
         .run(
             WorkKind::Scan,
-            "Every active search",
+            label,
             async {
-                if started == Started::Setup {
+                let result = if started == Started::Setup {
                     running_work::timeout_unpaused(started.time_limit(), scan_holding_lock(Arc::clone(&context), started)).await
                         .map_err(|_| ServiceError::failed("setup/scan", "The five-minute trial ended. Saved results are kept. Review Job searches for progress and retry failed posts."))?
-                } else { scan_holding_lock(Arc::clone(&context), started).await }
+                } else {
+                    scan_holding_lock(Arc::clone(&context), started).await
+                };
+                if result.is_err() {
+                    running_work::mark_failed();
+                }
+                result
             },
         )
         .await

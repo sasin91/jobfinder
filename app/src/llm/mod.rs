@@ -228,13 +228,17 @@ impl Llm {
         answer
     }
 
-    async fn record_call(&self) -> transcript::Call {
-        let provider = match &self.adapter {
+    fn provider_label(&self) -> &'static str {
+        match &self.adapter {
             Adapter::Anthropic(_) => "Anthropic",
             Adapter::Openai(adapter) if adapter.name == "OpenAI" => "OpenAI",
             Adapter::Openai(_) if self.server_in_use.is_some() => "JobFinder local model",
             Adapter::Openai(_) => "OpenAI-compatible server",
-        };
+        }
+    }
+
+    async fn record_call(&self) -> transcript::Call {
+        let provider = self.provider_label();
         if let Some(db) = crate::task_scope::read(|s| s.scan.clone()).flatten() {
             if let Err(e) = sqlx::query("UPDATE scan_preferences SET last_provider=? WHERE id=1")
                 .bind(provider)
@@ -251,9 +255,18 @@ impl Llm {
     /// A call, listed in the task manager while it waits for its answer; stopped there, it fails
     /// saying so.
     async fn listed<T>(&self, asking: impl Future<Output = Result<T, LlmException>>) -> Result<T, LlmException> {
-        running_work::part(WorkKind::ModelCall, self.model(), asking)
-            .await
-            .unwrap_or_else(|Stopped| Err(LlmException::new(Stopped::SAID)))
+        let provider = self.provider_label();
+        let model = self.model().to_string();
+        running_work::part(WorkKind::ModelCall, model.clone(), async move {
+            running_work::record_model(provider, &model);
+            let answer = asking.await;
+            if answer.is_err() {
+                running_work::mark_failed();
+            }
+            answer
+        })
+        .await
+        .unwrap_or_else(|Stopped| Err(LlmException::new(Stopped::SAID)))
     }
 
     /// The model the calls run on.
