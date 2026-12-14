@@ -11,7 +11,7 @@
 <meta property="og:title" content="JobFinder screens">
 <meta property="og:description" content="Finds the jobs you'd have missed, tells you why they fit, and starts the application. Free, and it runs on your own PC.">
 <meta property="og:type" content="website">
-<meta property="og:image" content="media/dashboard-light.png">
+<meta property="og:image" content="media/terminal-dashboard.png">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -38,11 +38,17 @@
   <section class="page-head">
     <span class="eyebrow">Screens</span>
     <h1>Every screen, <em>one at a time.</em></h1>
-    <p class="lede">From the author's own JobFinder on a real job hunt, in light or dark to match your system.</p>
+    <p class="lede">These screenshots come from the author’s job hunt. The dashboard shows the new terminal interface. The other tabs show the earlier desktop app.</p>
   </section>
   <section style="border-top:0;padding-top:8px">
     <div class="viewer">
-      <div class="tabs" role="tablist" aria-label="Screens"><button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Overview</button><button role="tab" id="tab-saved" aria-controls="panel-saved" aria-selected="false" tabindex="-1">Saved matches</button><button role="tab" id="tab-match" aria-controls="panel-match" aria-selected="false" tabindex="-1">One match</button><button role="tab" id="tab-searches" aria-controls="panel-searches" aria-selected="false" tabindex="-1">Job searches</button><button role="tab" id="tab-tasks" aria-controls="panel-tasks" aria-selected="false" tabindex="-1">Task manager</button><button role="tab" id="tab-terms" aria-controls="panel-terms" aria-selected="false" tabindex="-1">Learned terms</button><button role="tab" id="tab-notes" aria-controls="panel-notes" aria-selected="false" tabindex="-1">Notifications</button></div>
+      <div class="tabs" role="tablist" aria-label="Screens"><button role="tab" id="tab-dashboard" aria-controls="panel-dashboard" aria-selected="true">Dashboard</button><button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="false" tabindex="-1">Overview</button><button role="tab" id="tab-saved" aria-controls="panel-saved" aria-selected="false" tabindex="-1">Saved matches</button><button role="tab" id="tab-match" aria-controls="panel-match" aria-selected="false" tabindex="-1">One match</button><button role="tab" id="tab-searches" aria-controls="panel-searches" aria-selected="false" tabindex="-1">Job searches</button><button role="tab" id="tab-tasks" aria-controls="panel-tasks" aria-selected="false" tabindex="-1">Task manager</button><button role="tab" id="tab-terms" aria-controls="panel-terms" aria-selected="false" tabindex="-1">Learned terms</button><button role="tab" id="tab-notes" aria-controls="panel-notes" aria-selected="false" tabindex="-1">Notifications</button></div>
+      <div role="tabpanel" id="panel-dashboard" aria-labelledby="tab-dashboard">
+        <figure>
+          <a class="frame dashboard-shot" href="media/terminal-dashboard.png" aria-label="Open the dashboard screenshot at full size"><img src="media/terminal-dashboard.png" width="1361" height="1390" alt="JobFinder’s terminal dashboard with 11 ranked jobs, a preview of the selected posting and keyboard shortcuts above neon waves"></a>
+          <figcaption class="cap"><b>Shortlist.</b> Use the arrow keys to preview each job. Select the image to see it at full size.</figcaption>
+        </figure>
+      </div>
       <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview"><figure><div class="frame"><picture><source srcset="media/dashboard-dark.png" media="(prefers-color-scheme: dark)"><img src="media/dashboard-light.png" width="1266" height="793" alt="The overview: status of the AI model, profile and job scan, counts of matches, and the best on the shortlist"></picture></div><figcaption class="cap"><b>Overview.</b> What's set up, what's running, and the best on your shortlist.</figcaption></figure></div>
       <div role="tabpanel" id="panel-saved" aria-labelledby="tab-saved"><figure><div class="frame"><picture><source srcset="media/saved-matches-dark.png" media="(prefers-color-scheme: dark)"><img src="media/saved-matches-light.png" width="1266" height="793" loading="lazy" alt="Saved matches on the shortlist, each with its score"></picture></div><figcaption class="cap"><b>Saved matches.</b> Your shortlist, with scores.</figcaption></figure></div>
       <div role="tabpanel" id="panel-match" aria-labelledby="tab-match"><figure><div class="frame"><picture><source srcset="media/match-why-dark.png" media="(prefers-color-scheme: dark)"><img src="media/match-why-light.png" width="1266" height="793" loading="lazy" alt="One match: its requirements and the verdict on each"></picture></div><figcaption class="cap"><b>One match.</b> Met, partly met or missing, and why.</figcaption></figure></div>

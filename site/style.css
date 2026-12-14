@@ -136,6 +136,9 @@ nav .links a[aria-current] { color: var(--ink); font-weight: 600; }
 .screens { display: grid; gap: 28px; margin-top: 36px; }
 .frame { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 8px; box-shadow: 0 24px 44px -34px rgba(10,30,40,.55); }
 .frame img, .frame video { border-radius: 8px; width: 100%; aspect-ratio: 1266 / 793; object-fit: cover; background: var(--wash); }
+.dashboard-shot { display: block; }
+.viewer .dashboard-shot { cursor: zoom-in; }
+.dashboard-shot img { aspect-ratio: auto; }
 figure { margin: 0; }
 figcaption.cap { margin-top: 10px; font-size: 15px; color: var(--soft); }
 figcaption.cap b { color: var(--ink); font-weight: 600; }
