@@ -27,9 +27,10 @@ function popup({ top = page(topUrl), frame = page(externalUrl, [[['email', 'emai
   const elements = new Map();
   const calls = [];
   top.getElementById = (id) => {
-    if (!elements.has(id)) elements.set(id, { value: '21', selectedOptions: [], listeners: {},
+    if (!elements.has(id)) elements.set(id, { value: '21', options: [], selectedOptions: [], listeners: {},
       addEventListener(event, listener) { this.listeners[event] = listener; },
       replaceChildren(...options) { this.options = options; },
+      reset() {},
     });
     return elements.get(id);
   };
