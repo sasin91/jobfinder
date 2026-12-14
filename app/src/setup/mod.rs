@@ -1,4 +1,4 @@
-//! setup: the first-run wizard, which the window opens (desktop::setup_screen) on a database
+//! setup: the first-run wizard, which the terminal opens on a database
 //! that hasn't been set up (setup_steps::is_first_run). Its steps, in order:
 //!
 //! 1. The database: made at start-up; the wizard says where it is.

@@ -1,4 +1,4 @@
-//! Language models (`desktop/language_models.rs`) and Local models (`desktop/local_model.rs`)
+//! Language models and Local models
 //! screens: API keys, per-use routing, per-task models, under-gaming standby provider,
 //! llama.cpp setup/downloads, hardware assessment, model folder move, and Laya setup.
 
@@ -366,7 +366,7 @@ async fn add_key_flow(context: &Arc<Context>) -> Result<Option<String>, String> 
     }
 }
 
-/// Local models screen (`desktop/local_model.rs` parity): hardware inventory, task plan,
+/// Local models screen: hardware inventory, task plan,
 /// llama.cpp runtime download, catalog downloads, base model, folder move, local checks.
 pub(super) async fn run_local_models(context: &Arc<Context>) -> Result<Option<String>, String> {
     let mut notice: Option<(Tone, String)> = None;

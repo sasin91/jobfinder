@@ -1,8 +1,5 @@
-//! Programs the app starts, started without a console window of their own. The desktop window
-//! has no console (main hides the one it was double-clicked with), so on Windows each console
-//! program it starts would otherwise open one: schtasks.exe on every status reload, llama-server
-//! for as long as it runs, the PDF reader on every upload. The heavy ones also start at
-//! below-normal priority (in_background).
+//! Keep background helpers such as llama-server and PDF readers out of the
+//! interactive terminal. Heavy work also runs at below-normal priority.
 
 /// Windows' CREATE_NO_WINDOW process flag.
 #[cfg(windows)]

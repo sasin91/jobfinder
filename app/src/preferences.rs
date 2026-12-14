@@ -4,7 +4,6 @@
 //! `$VISUAL` / `$EDITOR` / `nvim` / `nano`).
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use sqlx::SqlitePool;
 
@@ -12,11 +11,6 @@ use crate::service_error::{ErrorKind, ServiceError};
 
 const PDF_SAVE_DIR_KEY: &str = "pdf_save_dir";
 const PREFERRED_EDITOR_KEY: &str = "preferred_editor";
-
-/// Terminal editors that need a terminal emulator when launched from the desktop GUI.
-const TERMINAL_EDITORS: &[&str] = &[
-    "nvim", "vim", "vi", "nano", "hx", "helix", "kak", "micro", "joe", "mg", "jed",
-];
 
 /// The default directory offered when saving PDFs: the user's Documents folder (`~/Documents`).
 pub fn default_pdf_save_dir() -> PathBuf {
@@ -202,100 +196,6 @@ pub fn split_editor_command(command: &str) -> (&str, Vec<&str>) {
     (program, parts.collect())
 }
 
-/// Whether `command` invokes a terminal editor that requires a terminal window when launched from
-/// a GUI process.
-pub fn is_terminal_editor(command: &str) -> bool {
-    let (program, args) = split_editor_command(command);
-    let stem = Path::new(program)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    if TERMINAL_EDITORS.contains(&stem.as_str()) {
-        return true;
-    }
-    stem == "emacs" && args.iter().any(|arg| *arg == "-nw" || *arg == "--no-window-system")
-}
-
-/// Opens `initial` in the configured external editor from a GUI process, waits for the editor to
-/// close, and returns the updated text. On Linux, terminal editors like `nvim` are wrapped in the
-/// user's terminal emulator (`$TERMINAL`, `xdg-terminal-exec`, `ghostty`, `alacritty`, `kitty`,
-/// `foot`, `wezterm`, `x-terminal-emulator`).
-pub fn edit_text_from_gui(initial: &str, suffix: &str, editor_command: &str) -> Result<String, String> {
-    let mut temp = tempfile::Builder::new()
-        .prefix("jobfinder-")
-        .suffix(suffix)
-        .tempfile()
-        .map_err(|e| format!("Could not create a temporary file for the editor: {e}"))?;
-    std::io::Write::write_all(&mut temp, initial.as_bytes())
-        .and_then(|()| std::io::Write::flush(&mut temp))
-        .map_err(|e| format!("Could not write the draft to the temporary file: {e}"))?;
-    let path = temp.path().to_path_buf();
-
-    let (program, args) = split_editor_command(editor_command);
-    let status = if !cfg!(windows) && is_terminal_editor(editor_command) {
-        run_in_terminal_window(program, &args, &path)?
-    } else {
-        Command::new(program)
-            .args(&args)
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("Could not launch editor \"{program}\": {e}"))?
-    };
-
-    if !status.success() {
-        return Err(format!("Editor \"{program}\" exited with status {status}."));
-    }
-    std::fs::read_to_string(&path).map_err(|e| format!("Could not read back the edited draft: {e}"))
-}
-
-fn run_in_terminal_window(program: &str, args: &[&str], path: &Path) -> Result<std::process::ExitStatus, String> {
-    let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(term) = std::env::var("TERMINAL")
-        && !term.trim().is_empty()
-    {
-        let (bin, extra) = split_editor_command(term.trim());
-        let mut targs: Vec<String> = extra.into_iter().map(String::from).collect();
-        targs.push("-e".to_string());
-        candidates.push((bin.to_string(), targs));
-    }
-    for (bin, flag) in [
-        ("xdg-terminal-exec", None),
-        ("ghostty", Some("-e")),
-        ("alacritty", Some("-e")),
-        ("kitty", Some("-e")),
-        ("foot", None),
-        ("wezterm", Some("start")),
-        ("x-terminal-emulator", Some("-e")),
-    ] {
-        let mut targs = Vec::new();
-        if let Some(f) = flag {
-            targs.push(f.to_string());
-            if bin == "wezterm" {
-                targs.push("--".to_string());
-            }
-        }
-        candidates.push((bin.to_string(), targs));
-    }
-
-    for (term, term_args) in candidates {
-        if !program_on_path(&term) {
-            continue;
-        }
-        let mut cmd = Command::new(&term);
-        cmd.args(&term_args).arg(program).args(args).arg(path);
-        return cmd
-            .status()
-            .map_err(|e| format!("Could not open {program} in {term}: {e}"));
-    }
-    Err(format!(
-        "\"{program}\" is a terminal editor, but no terminal emulator was found on PATH. Set $TERMINAL or choose a GUI editor (e.g. code --wait) in Settings."
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,15 +248,11 @@ mod tests {
     }
 
     #[test]
-    fn preferred_editor_parsing_and_terminal_detection() {
+    fn preferred_editor_parsing() {
         assert_eq!(parse_preferred_editor("  "), Ok(None));
         assert_eq!(parse_preferred_editor(" nvim "), Ok(Some("nvim".into())));
         assert!(parse_preferred_editor("nvim\nrm").is_err());
-        assert!(is_terminal_editor("nvim"));
-        assert!(is_terminal_editor("/usr/bin/nvim -u NONE"));
-        assert!(is_terminal_editor("emacs -nw"));
-        assert!(!is_terminal_editor("code --wait"));
-        assert!(!is_terminal_editor("zed --wait"));
+        assert_eq!(split_editor_command("code --wait"), ("code", vec!["--wait"]));
     }
 
     #[tokio::test]

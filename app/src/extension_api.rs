@@ -240,7 +240,7 @@ pub async fn submit_page(State(state): State<Arc<AppState>>, Json(page): Json<Se
 pub async fn not_here() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
-        "The JobFinder app has no web pages: open it from its window.",
+        "JobFinder runs in a terminal and has no web pages.",
     )
 }
 

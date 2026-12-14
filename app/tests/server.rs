@@ -105,7 +105,7 @@ async fn other_sites_cant_ask_and_nothing_else_is_here() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // The web pages are gone: the window is the app.
+    // The web pages are gone: the app runs in a terminal.
     for path in [
         "/",
         "/match",
@@ -117,7 +117,7 @@ async fn other_sites_cant_ask_and_nothing_else_is_here() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(
             answer,
-            r#"{"error":"The JobFinder app has no web pages: open it from its window."}"#
+            r#"{"error":"JobFinder runs in a terminal and has no web pages."}"#
         );
     }
 }
@@ -386,9 +386,9 @@ async fn the_extension_marks_a_match_as_on_jobnet() {
 }
 
 #[tokio::test]
-async fn a_second_start_brings_the_window_to_the_front_or_is_told_there_is_none() {
+async fn a_second_start_routes_navigation_to_the_running_session() {
     let front = || post_json("/instance/front", "");
-    // Before the window is open, there is none to bring to the front.
+    // The browser-only server has no terminal navigation channel.
     assert_eq!(send(front()).await.0, StatusCode::NOT_FOUND);
 
     let db = seeded().await;

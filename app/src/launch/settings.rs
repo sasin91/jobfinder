@@ -1,4 +1,4 @@
-//! Settings & App Updates screen (`desktop/settings_screen.rs` + `desktop/updates.rs` parity).
+//! Settings & App Updates screen.
 
 use jobfinder::app_update::{self, Update};
 use jobfinder::context::Context;
@@ -8,10 +8,9 @@ use jobfinder::preferences;
 use super::ui::{self, Abort, Choice, Tone};
 
 /// Navigation destination requested from Settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     Back,
-    QuitForUpdate,
+    Install(app_update::Staged),
     Email,
     Writing,
     LanguageModels,
@@ -25,8 +24,7 @@ pub(super) enum Target {
     DesktopIntegration,
 }
 
-pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), String> {
-    let mut available: Option<Update> = None;
+pub(super) async fn run(context: &Context, mut available: Option<Update>) -> Result<(Target, Option<String>), String> {
     let mut notice: Option<(Tone, String)> = None;
 
     loop {
@@ -187,15 +185,7 @@ pub(super) async fn run(context: &Context) -> Result<(Target, Option<String>), S
                     )
                     .await
                     {
-                        Ok(staged) => match staged.apply() {
-                            Ok(()) => {
-                                return Ok((
-                                    Target::QuitForUpdate,
-                                    Some("Update installed. Restart JobFinder.".into()),
-                                ));
-                            }
-                            Err(why) => notice = Some((Tone::Err, why)),
-                        },
+                        Ok(staged) => return Ok((Target::Install(staged), None)),
                         Err(why) => notice = Some((Tone::Err, why)),
                     }
                 }

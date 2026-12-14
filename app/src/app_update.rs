@@ -189,12 +189,23 @@ fn restart(program: &Path, args: impl IntoIterator<Item = std::ffi::OsString>) -
             command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
         }
     }
-    crate::no_window::hide_std(&mut command).spawn()?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows::Win32::System::Threading::CREATE_NEW_CONSOLE.0);
+    }
+    #[cfg(unix)]
+    {
+        // Replace this process so the shell keeps the TUI in the foreground.
+        use std::os::unix::process::CommandExt;
+        Err(command.exec())
+    }
+    #[cfg(not(unix))]
+    command.spawn().map(|_| ())
 }
 
 impl Staged {
-    /// Called after the window, services and database locks have shut down.
+    /// Called after the terminal, services and database locks have shut down.
     pub fn apply(self) -> Result<(), String> {
         let args = std::env::args_os().skip(1);
         #[cfg(windows)]

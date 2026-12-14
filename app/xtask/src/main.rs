@@ -2,7 +2,7 @@
 //!
 //!   cargo dev [jobfinder options]
 //!       builds the app and starts it under watchexec, which rebuilds and restarts it on every
-//!       change to its code, queries, assets or extension. The window opens again with each
+//!       change to its code, queries, assets or extension. The terminal interface opens again with each
 //!       restart. Ctrl+C stops it.
 //!
 //!   cargo dev runs the app through `xtask run-app`, not cargo directly: on Windows, an app that
@@ -61,7 +61,7 @@ fn dev(app_args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    println!("Building and starting JobFinder; its window opens when it is built.");
+    println!("Building and starting JobFinder; its terminal interface opens when it is built.");
     let status = Command::new("watchexec")
         .current_dir(app_folder())
         .args(watchexec_args(&this_program, app_args))
@@ -105,7 +105,7 @@ fn watchexec_args(this_program: &Path, app_args: &[String]) -> Vec<String> {
 fn run_app(app_args: &[String]) -> ExitCode {
     let status = Command::new("cargo")
         .current_dir(app_folder())
-        .args(["run", "--", "--desktop"])
+        .args(["run", "--", "tui"])
         .args(app_args)
         .status();
     let code = match status {

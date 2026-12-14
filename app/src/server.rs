@@ -1,5 +1,5 @@
 //! The app's local web server on 127.0.0.1: what the Jobnet extension asks for (extension_api)
-//! and how a second start finds this one (instance). The app itself is its window (desktop);
+//! and how a second start finds this one (instance). The app runs in the terminal and
 //! there are no web pages.
 //!
 //! Only this computer can reach it, but any web page open in a browser here could send it
@@ -35,13 +35,13 @@ const SENT_PAGE_JSON_ROOM: usize = 64 * 1024;
 /// Most bytes of a page the extension sends (job_scan/submit_page): its HTML, and its JSON.
 const SENT_PAGE_BYTES: usize = job_scan::scan_service::MAX_SENT_HTML + SENT_PAGE_JSON_ROOM;
 
-/// What every request shares: the app's work (Context, which the desktop window shares too), the
-/// port, and how to bring the window to the front.
+/// What every request shares: the app's work (Context, which the terminal shares too), the
+/// port, and the navigation channel.
 pub struct AppState {
     pub context: Arc<Context>,
     pub(crate) port: u16,
     extension_only: bool,
-    /// Tells the desktop window to come to the front (instance::front), once it is open.
+    /// Forwards navigation requests to the terminal dashboard.
     pub front: Option<tokio::sync::mpsc::UnboundedSender<instance::FrontTarget>>,
 }
 
@@ -83,7 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// The app's port on 127.0.0.1, taken before the window opens, so a taken port is said at start.
+/// The app's port on 127.0.0.1, taken before setup opens, so a taken port is said at start.
 pub async fn bind(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
 }

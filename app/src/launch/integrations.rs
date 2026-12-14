@@ -736,7 +736,8 @@ impl IntegrationCategory for ExtensionCategory {
                 &[
                     "1. Open edge://extensions (or chrome://extensions) and enable Developer mode.".into(),
                     "2. Click 'Load unpacked' and select the folder path shown above.".into(),
-                    "3. Use it on Jobnet to log applied shortlist matches and send job posts straight to JobFinder."
+                    "3. Keep JobFinder running while using Jobnet.".into(),
+                    "4. Use it on Jobnet to log applied shortlist matches and send job posts straight to JobFinder."
                         .into(),
                 ],
                 Tone::Normal,
@@ -835,6 +836,7 @@ impl IntegrationCategory for DevicesCategory {
                 .clone();
 
             ui::draw_banner(Some("Integrations · Paired devices"));
+            ui::notice(Tone::Normal, "Keep JobFinder running for device sync.");
             if let Some(why) = &not_listening {
                 ui::notice(Tone::Warn, why);
                 println!();
@@ -886,9 +888,6 @@ impl IntegrationCategory for DevicesCategory {
                 println!();
                 let minutes = PAIRING_CODE_SECONDS / 60;
                 let host = PairingLink::parse(link).map(|l| l.address()).unwrap_or_default();
-                if let Some(qr) = ui::render_qr(link) {
-                    println!("{qr}");
-                }
                 ui::card(
                     Some("One-time pairing link"),
                     &[
@@ -935,7 +934,9 @@ impl IntegrationCategory for DevicesCategory {
                 Ok(Pick::Refresh) => {}
                 Ok(Pick::Pair) => match device_service::new_pairing_link(env.context, now) {
                     Ok(link) => {
-                        pairing_link = Some(link.to_link());
+                        let link = link.to_link();
+                        let _ = ui::show_pairing_qr(&link);
+                        pairing_link = Some(link);
                         notice = Some((Tone::Ok, "Generated one-time pairing code.".into()));
                     }
                     Err(err) => notice = Some((Tone::Err, err.message)),

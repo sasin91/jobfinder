@@ -5,7 +5,7 @@ mod notifications;
 mod omarchy;
 mod searches;
 mod settings;
-mod setup;
+pub(super) mod setup;
 mod shortlist;
 mod tasks;
 mod taxonomy;
@@ -16,7 +16,7 @@ mod writing;
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use crossterm::{
 };
 use jobfinder::context::Context;
 use jobfinder::dashboard::{self, Health};
-use jobfinder::extension;
+use jobfinder::instance::FrontTarget;
 use jobfinder::job_scan::scan_status;
 use jobfinder::laya::laya_client::LayaState;
 use jobfinder::matches::match_model::{LISTS, SHORTLIST};
@@ -58,74 +58,45 @@ pub(super) fn hold_widget_session() -> Option<std::fs::File> {
     omarchy::hold_session()
 }
 
-pub(super) fn offer_widget(database: &Path, port: u16) {
-    if !omarchy::available() {
-        return;
-    }
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
-    let answer = MessageDialog::new()
-        .set_title("JobFinder")
-        .set_description(INSTALL_QUESTION)
-        .set_buttons(MessageButtons::YesNo)
-        .show();
-    if answer == MessageDialogResult::Yes
-        && let Err(error) = omarchy::install(database, Some(port))
+/// Graphical Linux launches (including the AppImage and widget) have no TTY.
+pub(super) fn open_terminal() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+        && std::env::var_os("JOBFINDER_TERMINAL_LAUNCH").is_none()
     {
-        MessageDialog::new()
-            .set_title("JobFinder widget")
-            .set_level(MessageLevel::Error)
-            .set_description(error)
-            .show();
-    }
-}
-
-pub(super) fn tui(args: &[String]) -> ExitCode {
-    if !terminal_launch() {
-        eprintln!("JobFinder's TUI needs an interactive terminal.");
-        return super::ended_by_hand(ExitCode::FAILURE);
-    }
-    if super::own_console() {
-        let _ = crossterm::execute!(io::stdout(), crossterm::terminal::SetTitle("JobFinder"));
-    }
-    let mut database = None;
-    let mut port = None;
-    for pair in args.chunks(2) {
-        match pair {
-            [flag, file] if flag == "--database" && database.is_none() => database = Some(PathBuf::from(file)),
-            [flag, value] if flag == "--port" && port.is_none() => {
-                port = value.parse::<u16>().ok().filter(|port| *port != 0);
-                if port.is_none() {
-                    eprintln!("--port needs a number between 1 and 65535.");
-                    return super::ended_by_hand(ExitCode::FAILURE);
+        let program = app_command().map_err(|e| e.to_string())?;
+        for (name, flag) in [
+            ("xdg-terminal-exec", "--"),
+            ("ghostty", "-e"),
+            ("foot", "-e"),
+            ("x-terminal-emulator", "-e"),
+            ("gnome-terminal", "--"),
+            ("konsole", "-e"),
+            ("kitty", "-e"),
+            ("alacritty", "-e"),
+            ("xterm", "-e"),
+        ] {
+            let mut command = Command::new(name);
+            command.env("JOBFINDER_TERMINAL_LAUNCH", "1");
+            for (key, value) in program.get_envs() {
+                if let Some(value) = value {
+                    command.env(key, value);
+                } else {
+                    command.env_remove(key);
                 }
             }
-            _ => {
-                eprintln!("Usage: jobfinder tui [--database <file>] [--port <port>]");
-                return super::ended_by_hand(ExitCode::FAILURE);
+            if command
+                .arg(flag)
+                .arg(program.get_program())
+                .args(std::env::args_os().skip(1))
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
             }
         }
     }
-    let use_saved_location = database.is_none();
-    let (database, remember) = match super::launch_database(database, setup::choose_database) {
-        Ok(Some(choice)) => choice,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("JobFinder: {error}");
-            return super::ended_by_hand(ExitCode::FAILURE);
-        }
-    };
-    match terminal_app(
-        &database,
-        use_saved_location,
-        remember,
-        port.unwrap_or(jobfinder::server::DEFAULT_PORT),
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("JobFinder: {error}");
-            super::ended_by_hand(ExitCode::FAILURE)
-        }
-    }
+    Err("JobFinder needs an interactive terminal. Run jobfinder from a terminal.".into())
 }
 
 struct DashboardData {
@@ -226,53 +197,27 @@ impl DashboardData {
     }
 }
 
-struct QuietConsole;
-
-impl QuietConsole {
-    fn enter() -> Self {
-        jobfinder::app_log::set_console_quiet(true);
-        Self
-    }
-}
-
-impl Drop for QuietConsole {
-    fn drop(&mut self) {
-        jobfinder::app_log::set_console_quiet(false);
-    }
-}
-
-fn terminal_app(
-    database: &Path,
-    use_saved_location: bool,
-    remember: bool,
+pub(super) fn terminal_app(
+    runtime: &tokio::runtime::Runtime,
+    context: Arc<Context>,
+    database: PathBuf,
     port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    super::said_move(jobfinder::from_recruiter::move_data_folder(database))?;
-    let data_folder = database.parent().unwrap_or(Path::new("."));
-    super::open_log(data_folder);
-    let _quiet_console = QuietConsole::enter();
-    let _widget_session = hold_widget_session();
-    refresh_widget();
-    let _held = jobfinder::cleanup::hold(database, jobfinder::cleanup::Hold::Running)
-        .map_err(|_| format!("JobFinder's cleanup is running on {}.", database.display()))?;
-    let runtime = super::runtime().ok_or("The app's runtime couldn't start.")?;
-
-    let mut context = super::app_context(runtime.handle(), database, None, None)?;
-    let ext_folder = data_folder.join(extension::FOLDER);
-    context.extension_folder = extension::write(&ext_folder)
-        .map_err(|e| format!("It couldn't be written to {}: {e}", ext_folder.display()));
-    let database = std::fs::canonicalize(database)?;
-    if remember {
-        super::remember_database(&database)?;
+    initial: FrontTarget,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<FrontTarget>,
+) -> Result<Option<jobfinder::app_update::Staged>, Box<dyn std::error::Error>> {
+    let (updates, mut available) = tokio::sync::watch::channel(None);
+    if jobfinder::app_update::supported() {
+        runtime.spawn(async move {
+            loop {
+                if let Ok(update) = jobfinder::app_update::check().await {
+                    updates.send_replace(update);
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+            }
+        });
     }
-    let context = Arc::new(context);
-    runtime.spawn(jobfinder::idle::unload_when_idle(Arc::clone(&context)));
-
-    let database_name = jobfinder::db::shown_path(&database);
-    let client = jobfinder::instance::live_task_client()?;
     let mut manual_scan: Option<Child> = None;
-    let mut desktop_launch: Option<Child> = None;
-    let mut show_tasks = false;
+    let mut show_tasks = matches!(initial, FrontTarget::TaskManager);
     let mut task_tab = tasks::Tab::Live;
     let mut task_selected = 0usize;
     let mut task_offset = 0usize;
@@ -283,7 +228,7 @@ fn terminal_app(
 
     let mut message = String::new();
     if !runtime.block_on(progress::read(context.db()))?.completed
-        && setup::run(&runtime, &context, &database, port, None)?
+        && setup::run(runtime, &context, &database, port, None)?
     {
         message = "Setup complete.".into();
     }
@@ -291,12 +236,23 @@ fn terminal_app(
     let mut dash = runtime.block_on(DashboardData::load(&context));
     let mut last_dash_refresh = Instant::now();
     let mut last_llm_version = context.llm_jobs.version();
-    let mut pending_link: Option<String> = None;
+    let mut pending_link = match initial {
+        FrontTarget::Page(link) => Some(link),
+        _ => None,
+    };
 
     let mut screen = Screen::open()?;
     loop {
+        if pending_link.is_none()
+            && let Ok(target) = requests.try_recv()
+        {
+            show_tasks = matches!(target, FrontTarget::TaskManager);
+            if let FrontTarget::Page(link) = target {
+                pending_link = Some(link);
+            }
+        }
         if let Some(link) = pending_link.take() {
-            let (next, note) = screen.suspend(|| open_deep_link(&link, &runtime, &context, &database, port))?;
+            let (next, note) = screen.suspend(|| open_deep_link(&link, runtime, &context, &database, port))?;
             screen = next;
             offer = omarchy::available();
             dash = runtime.block_on(DashboardData::load(&context));
@@ -321,13 +277,10 @@ fn terminal_app(
                 format!("Manual scan exited with {status}. Press [f] for Job searches details.")
             };
         }
-        if let Some(child) = &mut desktop_launch
-            && let Some(status) = child.try_wait()?
+        if available.has_changed().unwrap_or(false)
+            && let Some(update) = available.borrow_and_update().as_ref()
         {
-            desktop_launch = None;
-            if !status.success() {
-                message = format!("Desktop Task Manager exited with {status}.");
-            }
+            message = format!("JobFinder v{} available. Press [o] for Settings.", update.version);
         }
         let llm_version = context.llm_jobs.version();
         if llm_version != last_llm_version {
@@ -350,15 +303,11 @@ fn terminal_app(
         }
 
         let snapshot = runtime.block_on(scan_status::snapshot(context.db(), &database))?;
-        let mut desktop_connected = false;
         let mut current_tasks: Vec<tasks::Entry> = Vec::new();
         let mut current_history: Vec<task_manager::HistoryRow> = Vec::new();
         let mut history_total = 0i64;
         if show_tasks {
-            let live = runtime.block_on(jobfinder::instance::live_tasks(&client, port, &database_name));
-            let (rows, connected) = runtime.block_on(tasks::collect(&context, live, &snapshot));
-            desktop_connected = connected;
-            current_tasks = rows;
+            current_tasks = runtime.block_on(tasks::collect(&context, &snapshot));
             history_total = runtime.block_on(task_manager::history_count(&context));
             if task_tab == tasks::Tab::History {
                 current_history = runtime.block_on(task_manager::history_rows(&context, &history_expanded));
@@ -366,12 +315,13 @@ fn terminal_app(
             let task_cmd = task_motion.showcmd();
             tasks::draw(
                 &mut screen.0,
-                task_tab,
-                &current_tasks,
-                &current_history,
-                history_total,
-                &history_expanded,
-                desktop_connected,
+                tasks::View {
+                    tab: task_tab,
+                    tasks: &current_tasks,
+                    history: &current_history,
+                    history_total,
+                    expanded: &history_expanded,
+                },
                 &mut task_selected,
                 &mut task_offset,
                 &message,
@@ -549,19 +499,6 @@ fn terminal_app(
                         Err(err) => message = err.message,
                     }
                 }
-                KeyCode::Char('d') => {
-                    if desktop_connected && runtime.block_on(jobfinder::instance::bring_to_front(port, true)) {
-                        message = "Desktop Task Manager opened.".into();
-                    } else if desktop_launch.is_none() {
-                        message = match open_desktop("task-manager", Some(&database), port) {
-                            Ok(child) => {
-                                desktop_launch = Some(child);
-                                "Opening desktop Task Manager…".into()
-                            }
-                            Err(error) => format!("Could not open desktop Task Manager: {error}"),
-                        };
-                    }
-                }
                 KeyCode::Char('?') | KeyCode::F(1) => {
                     let (next, _) =
                         screen.suspend(|| ui::pager("Vim navigation & keybindings", vim::HELP_TEXT))?;
@@ -736,35 +673,32 @@ fn terminal_app(
                 }
             }
             KeyCode::Char('o') => {
-                let (next, answer) = screen.suspend(|| runtime.block_on(settings::run(&context)))?;
+                let update = available.borrow().clone();
+                let (next, answer) = screen.suspend(|| runtime.block_on(settings::run(&context, update)))?;
                 screen = next;
                 dash = runtime.block_on(DashboardData::load(&context));
                 last_dash_refresh = Instant::now();
                 match answer {
-                    Ok((settings::Target::QuitForUpdate, msg)) => {
-                        drop(screen);
-                        if let Some(m) = msg {
-                            println!("{m}");
-                        }
-                        break;
-                    }
+                    Ok((settings::Target::Install(staged), _)) => return Ok(Some(staged)),
                     Ok((settings::Target::Back, msg)) => message = msg.unwrap_or_default(),
                     Ok((target, _)) => {
-                        pending_link = Some(match target {
-                            settings::Target::Email => "email",
-                            settings::Target::Writing => "writing",
-                            settings::Target::LanguageModels => "account",
-                            settings::Target::LocalModels => "llama_setup",
-                            settings::Target::Taxonomy => "taxonomy",
-                            settings::Target::JobSearches => "job_scan",
-                            settings::Target::Companies => "companies",
-                            settings::Target::Setup => "setup",
-                            settings::Target::Extension => "joblog_extension",
-                            settings::Target::Devices => "devices",
-                            settings::Target::DesktopIntegration => "desktop_integration",
-                            settings::Target::Back | settings::Target::QuitForUpdate => "",
-                        }
-                        .to_string());
+                        pending_link = Some(
+                            match target {
+                                settings::Target::Email => "email",
+                                settings::Target::Writing => "writing",
+                                settings::Target::LanguageModels => "account",
+                                settings::Target::LocalModels => "llama_setup",
+                                settings::Target::Taxonomy => "taxonomy",
+                                settings::Target::JobSearches => "job_scan",
+                                settings::Target::Companies => "companies",
+                                settings::Target::Setup => "setup",
+                                settings::Target::Extension => "joblog_extension",
+                                settings::Target::Devices => "devices",
+                                settings::Target::DesktopIntegration => "desktop_integration",
+                                settings::Target::Back | settings::Target::Install(_) => unreachable!(),
+                            }
+                            .to_string(),
+                        );
                     }
                     Err(err) => message = err,
                 }
@@ -786,7 +720,7 @@ fn terminal_app(
                 message.clear();
             }
             KeyCode::Char('s') | KeyCode::F(2) => {
-                let (next, answer) = screen.suspend(|| setup::run(&runtime, &context, &database, port, None))?;
+                let (next, answer) = screen.suspend(|| setup::run(runtime, &context, &database, port, None))?;
                 screen = next;
                 offer = omarchy::available();
                 dash = runtime.block_on(DashboardData::load(&context));
@@ -799,7 +733,7 @@ fn terminal_app(
             }
             KeyCode::Char('i') => {
                 let (next, answer) =
-                    screen.suspend(|| integrations::run(&runtime, &context, &database, port))?;
+                    screen.suspend(|| integrations::run(runtime, &context, &database, port))?;
                 screen = next;
                 offer = omarchy::available();
                 dash = runtime.block_on(DashboardData::load(&context));
@@ -814,12 +748,7 @@ fn terminal_app(
                 runtime.block_on(scan_status::snooze(context.db()))?;
                 message = "Scheduled scans snoozed for one hour.".into();
             }
-            KeyCode::Char('d') => {
-                match open_desktop("--desktop", (!use_saved_location).then_some(database.as_path()), port) {
-                    Ok(_) => break,
-                    Err(error) => message = format!("Could not open the desktop app: {error}"),
-                }
-            }
+            KeyCode::Char('d') => pending_link = Some("devices".into()),
             KeyCode::Char('m') if snapshot.origin.is_none() && manual_scan.is_none() => {
                 match app_command()?
                     .args(["scan", "--manual", "--database"])
@@ -839,10 +768,10 @@ fn terminal_app(
             _ => {}
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Deep-link router matching `desktop/mod.rs::place_for` for notifications & cross-screen jumps.
+/// Deep-link router for notifications & cross-screen jumps.
 fn open_deep_link(
     link: &str,
     runtime: &tokio::runtime::Runtime,
@@ -918,19 +847,6 @@ fn open_deep_link(
         }
         _ => Ok(Some(format!("Unknown link: {link}"))),
     }
-}
-
-fn open_desktop(action: &str, database: Option<&Path>, port: u16) -> io::Result<Child> {
-    let mut command = app_command()?;
-    command.arg(action).arg("--port").arg(port.to_string());
-    if let Some(database) = database {
-        command.arg("--database").arg(database);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
 }
 
 fn app_command() -> io::Result<Command> {
@@ -1234,7 +1150,7 @@ impl Screen {
 
         // A DOS-style shortcut strip stays visible even when the action labels are clipped.
         let shortcuts = if layout.width >= 58 {
-            " F1 Help    F2 Setup    Enter Open    d Desktop    q Quit "
+            " F1 Help    F2 Setup    Enter Open    d Devices    q Quit "
         } else {
             " F1 Help  F2 Setup  q Quit "
         };
@@ -1244,7 +1160,11 @@ impl Screen {
             Print(&pad),
             SetBackgroundColor(theme.selection_bg),
             SetForegroundColor(theme.bright),
-            Print(format!("{:^width$}", ui::fit_width(shortcuts, layout.width), width = layout.width)),
+            Print(format!(
+                "{:^width$}",
+                ui::fit_width(shortcuts, layout.width),
+                width = layout.width
+            )),
             ResetColor,
             Print("\r\n")
         )?;
@@ -1278,7 +1198,7 @@ impl Screen {
             ("m", scan_label.into()),
             ("z", "Snooze scans (1h)".into()),
             ("t", "Task Manager".into()),
-            ("d", "Open desktop app".into()),
+            ("d", "Paired devices".into()),
         ];
         let right: Vec<(&str, String)> = vec![
             ("M", "Language & local models".into()),

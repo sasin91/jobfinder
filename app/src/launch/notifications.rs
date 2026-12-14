@@ -1,4 +1,4 @@
-//! Notifications screen (`desktop/notification_drawer.rs` parity):
+//! Notifications screen:
 //! lists newest notifications, marks them read on open, lets user open their target screen
 //! or inline web links.
 

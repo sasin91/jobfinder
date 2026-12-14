@@ -1,14 +1,14 @@
-# JobFinder (desktop)
+# JobFinder terminal app
 
-JobFinder: Recruiter's CV match as a standalone desktop app in Rust: one program with SQLite, Laya
-built in and one local user, in its own window (iced). Its matching core is checked against a
-fixed snapshot of expected answers (tests/parity.rs).
+One Rust executable runs the terminal interface, local SQLite database, Laya
+and the loopback APIs. The matching core is checked against a fixed snapshot
+of expected answers in `tests/parity.rs`.
 
 ## What is where
 
 | Rust | What |
 | --- | --- |
-| `src/desktop/` | the window: its screens, which print what the services give them |
+| `src/launch/` | terminal dashboard, setup, navigation and task manager |
 | `src/matches/match_service.rs`, `src/job_scan/search_service.rs`, `scan_service.rs`, `src/account/account_service.rs`, `llama_setup_service.rs`, `src/setup/setup_steps.rs`, `src/dashboard.rs` | the work the screens call |
 | `src/taxonomy.rs` | the lexical taxonomy lookup (match ranks without an embedding model) |
 | `src/matches/free_reader.rs` | the free reading of a post and a CV, with the words it ignores and the soft skills |
@@ -37,39 +37,21 @@ fonts); the Jobnet extension lives in `../extension/jobnet-joblog`.
 
     cargo run --release
 
-opens the terminal dashboard from an interactive terminal. Navigate everywhere
-with Vim bindings (`j`/`k`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `l`/`Enter` to open,
-`h`/`q`/`Esc` to go back, `/` to search, `?` for keybindings help). Use it to
-view scan status, start a manual scan, snooze scheduled scans, or open the
-desktop app. Press `z` to snooze scheduled scans for one hour.
-First launch opens Setup. Press `s` to return to Setup and `b` to browse saved
-matches in Best match order. Setup progress and ranking priorities are shared
-with the desktop app.
-Press `t` for the live Task Manager and `d` there to open its full desktop view.
-The terminal also shows an active scan when the desktop is closed. For a desktop
-on a custom port, start the terminal with `jobfinder tui --port <port>`.
-On Omarchy, the dashboard offers to install the scan widget.
+Use the arrow keys and Enter, or Vim movement keys. F1 shows help, F2 opens
+setup, `b` browses matches, `t` shows live tasks and history, `m` scans, and
+`z` snoozes scheduled scans. Press `d` to pair a device or `i` for integrations.
 
-    cargo run --release -- --desktop
+JobFinder serves the browser extension at 127.0.0.1:8765 and paired devices at
+127.0.0.1:8766 while running. The extension port can be changed with `--port`.
+The device port is fixed. Other options include `--database file`, `--laya folder`
+and `--llama folder`. A second launch with `task-manager` or `open <link>`
+for the same database and port routes to the existing terminal when it returns
+to the dashboard. Linux graphical launches need an installed terminal emulator.
 
-opens the app's window (`src/desktop/`): Match, with the dashboard's status rows and your
-best matches, the Task manager (what JobFinder runs now and for how long: scans, matches, model
-calls, browsers, PDF readers, downloads, llama-server and Laya; right-click a row to pause, resume or stop it;
-a row's link opens in the browser),
-and Settings, with a status line for Laya and the local model under both. The
-app is also served on http://127.0.0.1:8765/match, for the Jobnet extension and for what the
-window can't do yet, which its buttons open in your default browser. Starting it again on the
-same database brings the window to the front.
-(`--port`, `--database file`, `--laya folder`, `--browser` for the page instead of the window,
-`--no-browser` for neither, and `--tailscale-name` for your phone:
-see [../docs/phone.md](../docs/phone.md)). The served page is the match page,
-with its CSS and JS (`assets/match/css`, `js`, and Trongate MX from `assets/js`, built into the exe), for
-one local user who is always signed in:
-calls, browsers, PDF readers, downloads, llama-server and Laya; right-click a row to stop it),
-and Settings (Language models, Local model, Job searches, Setup, Jobnet extension, Learned
-terms), with a status line for Laya and the local model under them. Starting it again on the
-same database brings the window to the front. Its options are `--port`, `--database file`,
-`--laya folder` and `--llama folder`. For one local user, always signed in, the window has:
+To test both listeners with a temporary database on Linux, close JobFinder and
+run `python3 tests/terminal_services.py target/release/jobfinder`.
+
+Features include
 
 - the saved matches by list (Shortlist, All, Applied not on Jobnet yet, On Jobnet, Rejected),
   best first, with Show more and the 30-second refresh;
@@ -155,13 +137,13 @@ answer that follows a schema. `openai` speaks Chat Completions (and the Response
 search), also for a local server at its `base_url`; `anthropic` speaks the Messages API with
 structured output, effort and server-side refusal fallbacks. With no model named, a key runs on
 gpt-5.4-mini (OpenAI) or claude-sonnet-5-5 (Anthropic). A call waits up to 180 seconds; errors
-come back in the provider's own words for the window, and the log gets the status, the rate-limit
+come back in the provider's own words for the terminal, and the log gets the status, the rate-limit
 headers and the body, with any key in it cut to its prefix.
 
 The Match screen runs each AI step on the key picked for that use: evaluating job
 posts (extract_job, extract_cv, the judging in match), writing applications, tailoring résumés.
 With no key picked for evaluating, the free reader reads the post and CV instead, so a match is still
-saved and can have its application and résumé written. Without a key for a use, the window says
+saved and can have its application and résumé written. Without a key for a use, the terminal says
 why (none saved, none picked for the use, or its key no longer kept or sealed with another key file) and goes to Language models.
 
 ## The Jobnet extension
@@ -255,7 +237,7 @@ the same commit, so the diff shows what moved.
 entry and its status, the PDFs, a post sent from the browser, a second start, and requests from
 other sites. `tests/ai_work.rs` runs the AI match and writing against a stand-in for a local
 model on 127.0.0.1; `tests/match_service.rs`, `job_scan_service.rs` and `account_service.rs`
-call the rest of the work the window calls. `tests/llm.rs` calls each adapter against a stand-in for its API on
+call the rest of the work the terminal calls. `tests/llm.rs` calls each adapter against a stand-in for its API on
 127.0.0.1 and checks the request it sends and how it reads the answers and failures.
 
 CI (`.github/workflows/app.yml`) runs fmt, clippy and the tests on Windows, and checks `.sqlx/` is what the queries are.

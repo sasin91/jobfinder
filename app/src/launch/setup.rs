@@ -488,7 +488,7 @@ async fn models(context: &Arc<Context>, mut notice: Option<(Tone, String)>) -> R
 async fn save_and_download_local(context: &Arc<Context>, choices: &[(String, String)]) -> Result<String> {
     if choices.is_empty() {
         return Err(Flow::Error(
-            "No tasks are assigned to JobFinder's local runtime. Use Models in the desktop app to change existing task assignments.".into(),
+            "No tasks are assigned to JobFinder's local runtime. Use Language models to change existing task assignments.".into(),
         ));
     }
     model_plan::save_choices(context, choices).await?;

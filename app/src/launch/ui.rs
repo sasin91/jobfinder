@@ -21,7 +21,6 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use jobfinder::dashboard::Health;
-use jobfinder::desktop::style as gui_style;
 use jobfinder::setup::setup_steps::Step;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -92,27 +91,25 @@ impl Default for Theme {
 
 impl Theme {
     /// Load the active Omarchy theme palette live so theme switches take effect immediately,
-    /// while deriving JobFinder's brand mark colors from the desktop GUI palette.
+    /// while keeping the wordmark legible on light and dark backgrounds.
     pub(super) fn load() -> Self {
         let mut theme = Self::default();
         if let Some(omarchy) = read_omarchy_colors_toml() {
             theme.apply_map(&omarchy.colors);
-            theme.apply_gui_brand(omarchy.light_mode);
+            theme.apply_omarchy_brand(omarchy.light_mode);
             return theme;
         }
         theme.apply_gum_env();
         theme
     }
 
-    fn apply_gui_brand(&mut self, light_mode: bool) {
-        let gui = if light_mode {
-            &gui_style::LIGHT
+    fn apply_omarchy_brand(&mut self, light_mode: bool) {
+        let rgb = |r, g, b| Color::Rgb { r, g, b };
+        [self.brand_primary, self.brand_secondary, self.brand_spark] = if light_mode {
+            [rgb(31, 92, 138), rgb(46, 107, 91), rgb(138, 90, 18)]
         } else {
-            &gui_style::DARK
+            [rgb(125, 182, 227), rgb(111, 181, 156), rgb(240, 185, 82)]
         };
-        self.brand_primary = iced_to_crossterm(gui.link);
-        self.brand_secondary = iced_to_crossterm(gui.accent);
-        self.brand_spark = iced_to_crossterm(gui.warning);
     }
 
     fn apply_map(&mut self, colors: &HashMap<String, Color>) {
@@ -915,24 +912,44 @@ pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
     webbrowser::open(url).map_err(|e| format!("Couldn't open the browser ({e}). Open {url} yourself."))
 }
 
-/// Render a Unicode QR code in the terminal using `qrencode` if installed.
-pub(super) fn render_qr(content: &str) -> Option<String> {
-    let mut child = Command::new("qrencode")
-        .args(["-t", "UTF8", "-m", "1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(content.as_bytes());
+/// Keep the entire pairing code visible until dismissed, even on a short terminal.
+pub(super) fn show_pairing_qr(content: &str) -> UiResult<()> {
+    use qrcode::{QrCode, render::unicode::Dense1x2};
+
+    let Ok(code) = QrCode::new(content) else {
+        return Ok(());
+    };
+    let qr = code.render::<Dense1x2>().module_dimensions(1, 1).build();
+    let (cols, rows) = terminal::size()?;
+    if code.width() + 8 >= usize::from(cols) || qr.lines().count() > usize::from(rows) {
+        return Ok(()); // The devices menu also shows the link and offers Copy.
     }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
+    let _raw = RawGuard::enter()?;
+    let mut out = io::stdout();
+    execute!(
+        out,
+        Clear(ClearType::All),
+        SetForegroundColor(Color::Black),
+        SetBackgroundColor(Color::White)
+    )?;
+    for (row, line) in qr.lines().enumerate() {
+        queue!(out, MoveTo(0, row as u16), Print(line))?;
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    (!text.trim().is_empty()).then_some(text)
+    execute!(out, ResetColor)?;
+    if qr.lines().count() < usize::from(rows) {
+        execute!(
+            out,
+            MoveTo(0, qr.lines().count() as u16),
+            Print("Scan to pair · Esc to return")
+        )?;
+    }
+    loop {
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            return Ok(());
+        }
+    }
 }
 
 /// Present an interactive Vim-driven file or directory browser (or path input when non-interactive).
@@ -2606,14 +2623,6 @@ struct OmarchyPalette {
     light_mode: bool,
 }
 
-fn iced_to_crossterm(color: iced::Color) -> Color {
-    Color::Rgb {
-        r: (color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-        g: (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-        b: (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-    }
-}
-
 fn draw_wordmark(out: &mut io::Stdout, theme: &Theme, layout: &Layout, compact_title: &str) {
     let pad = layout.pad();
     if layout.show_logo() {
@@ -2862,7 +2871,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_omarchy_colors_toml_and_derives_gui_brand_colors() {
+    fn parses_omarchy_colors_toml_and_derives_omarchy_brand_colors() {
         let sample = r##"
 mode = "light"
 accent = "#7aa2f7"
@@ -2879,13 +2888,13 @@ invalid = "not-a-color"
         assert!(!parsed.colors.contains_key("invalid"));
 
         let mut light = Theme::default();
-        light.apply_gui_brand(true);
+        light.apply_omarchy_brand(true);
         assert_eq!(light.brand_primary, Color::Rgb { r: 0x1F, g: 0x5C, b: 0x8A });
         assert_eq!(light.brand_secondary, Color::Rgb { r: 0x2E, g: 0x6B, b: 0x5B });
         assert_eq!(light.brand_spark, Color::Rgb { r: 0x8A, g: 0x5A, b: 0x12 });
 
         let mut dark = Theme::default();
-        dark.apply_gui_brand(false);
+        dark.apply_omarchy_brand(false);
         assert_eq!(dark.brand_primary, Color::Rgb { r: 0x7D, g: 0xB6, b: 0xE3 });
         assert_eq!(dark.brand_secondary, Color::Rgb { r: 0x6F, g: 0xB5, b: 0x9C });
         assert_eq!(dark.brand_spark, Color::Rgb { r: 0xF0, g: 0xB9, b: 0x52 });

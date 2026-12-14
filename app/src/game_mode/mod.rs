@@ -40,7 +40,6 @@ use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 
 /// How often the desktop checks for games and a waiting scan checks whether it can resume.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(30);
@@ -118,7 +117,6 @@ pub struct GameMode {
     manual: AtomicBool,
     manual_file: Option<std::path::PathBuf>,
     manual_hold: Mutex<Option<std::fs::File>>,
-    detected: watch::Sender<Option<Playing>>,
 }
 
 /// The last look, and the GPU counters, whose shares are averaged since the look before.
@@ -200,10 +198,6 @@ impl GameMode {
         self.manual.store(enabled, Ordering::Relaxed);
     }
 
-    pub(crate) fn detected(&self) -> watch::Receiver<Option<Playing>> {
-        self.detected.subscribe()
-    }
-
     #[cfg(test)]
     pub(crate) fn cache_detection_for_test(&self, playing: Option<Playing>) {
         self.watch.lock().unwrap().last_look = Some(Look {
@@ -246,13 +240,6 @@ impl GameMode {
         watch.last_look = Some(Look {
             at: Instant::now(),
             playing: playing.clone(),
-        });
-        self.detected.send_if_modified(|last| {
-            if *last == playing {
-                return false;
-            }
-            last.clone_from(&playing);
-            true
         });
         playing
     }

@@ -1,6 +1,5 @@
 //! Live Task Manager screen for the terminal dashboard: lists local in-process tasks,
-//! loaded models (`llama-server`, Laya), external/scheduled scans, and (when running) tasks from
-//! the desktop instance — with interactive Pause/Resume, Stop/Unload, and Open link.
+//! loaded models and external or scheduled scans.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -13,7 +12,6 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use jobfinder::context::Context;
-use jobfinder::instance::LiveTask;
 use jobfinder::job_scan::scan_status::Snapshot;
 use jobfinder::matches::dates;
 use jobfinder::task_manager::{self, HistoryRow, Task, TaskRow, TaskStatus, running_work::WorkKind};
@@ -64,58 +62,10 @@ impl From<TaskRow> for Entry {
     }
 }
 
-impl From<LiveTask> for Entry {
-    fn from(task: LiveTask) -> Self {
-        let link = task
-            .what
-            .split_whitespace()
-            .find(|word| word.starts_with("https://") || word.starts_with("http://"))
-            .map(|word| word.trim_end_matches([',', '.', ')', ';']).to_owned());
-        Self {
-            local_task: None,
-            depth: task.depth,
-            kind: task.kind,
-            what: task.what,
-            process_id: task.process_id,
-            started_at: task.started_at,
-            stop_label: None,
-            stopping: task.stopping,
-            pausable: false,
-            paused: task.paused,
-            link,
-        }
-    }
-}
-
-/// Collect controllable local tasks plus any extra tasks reported by a running desktop instance.
-pub(super) async fn collect(
-    context: &Context,
-    desktop_tasks: Option<Vec<LiveTask>>,
-    snapshot: &Snapshot,
-) -> (Vec<Entry>, bool) {
-    let connected = desktop_tasks.is_some();
-    let local = task_manager::rows(context).await;
-    let mut entries: Vec<Entry> = local.into_iter().map(Entry::from).collect();
-
-    if let Some(remote) = desktop_tasks {
-        let has_local_scan = entries
-            .iter()
-            .any(|e| e.kind == WorkKind::Scan.label() && e.depth == 0);
-        for task in remote {
-            if task.kind == WorkKind::Scan.label() && task.depth == 0 && has_local_scan {
-                continue;
-            }
-            if let Some(pid) = task.process_id
-                && entries.iter().any(|e| e.process_id == Some(pid))
-            {
-                continue;
-            }
-            entries.push(Entry::from(task));
-        }
-    }
-
+pub(super) async fn collect(context: &Context, snapshot: &Snapshot) -> Vec<Entry> {
+    let mut entries = task_manager::rows(context).await.into_iter().map(Entry::from).collect();
     include_external_scan(&mut entries, snapshot);
-    (entries, connected)
+    entries
 }
 
 pub(super) fn include_external_scan(tasks: &mut Vec<Entry>, snapshot: &Snapshot) {
@@ -182,19 +132,29 @@ pub(super) fn page_size() -> io::Result<usize> {
     Ok(usize::from(terminal::size()?.1.saturating_sub(6)).max(1))
 }
 
+pub(super) struct View<'a> {
+    pub tab: Tab,
+    pub tasks: &'a [Entry],
+    pub history: &'a [HistoryRow],
+    pub history_total: i64,
+    pub expanded: &'a HashSet<i64>,
+}
+
 pub(super) fn draw(
     out: &mut impl Write,
-    tab: Tab,
-    tasks: &[Entry],
-    history: &[HistoryRow],
-    history_total: i64,
-    expanded: &HashSet<i64>,
-    connected: bool,
+    view: View<'_>,
     selected: &mut usize,
     offset: &mut usize,
     message: &str,
     showcmd: &str,
 ) -> io::Result<()> {
+    let View {
+        tab,
+        tasks,
+        history,
+        history_total,
+        expanded,
+    } = view;
     let theme = Theme::load();
     let (width, height) = terminal::size()?;
     let count = usize::from(height.saturating_sub(6)).max(1);
@@ -247,8 +207,6 @@ pub(super) fn draw(
                 } else {
                     ("○ No running tasks.".to_string(), theme.muted)
                 }
-            } else if connected {
-                ("● Live JobFinder tasks (local + desktop)".to_string(), theme.green)
             } else {
                 ("● Live JobFinder tasks".to_string(), theme.green)
             }
@@ -438,7 +396,6 @@ pub(super) fn draw(
                 }
             }
         }
-        hints.push("[d] GUI");
         hints.push("[h/Esc] Back");
         hints.push("[?] Keys");
         hints.push("[q] Quit");

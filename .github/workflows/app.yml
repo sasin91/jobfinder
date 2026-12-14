@@ -1,6 +1,6 @@
 name: app
 
-# The desktop app in app/, with laya-server/'s model built in. Its parity tests compare it with
+# The terminal app in app/, with laya-server/'s model built in. Its parity tests compare it with
 # the fixed expected answers in tests/fixtures/parity.json.
 on:
   push:

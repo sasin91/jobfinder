@@ -1,4 +1,4 @@
-//! Taxonomy screen (`desktop/taxonomy_screen.rs`): search labels, filter by status,
+//! Taxonomy screen: search labels, filter by status,
 //! sort, inspect sightings ("Why"), approve, reject, rename/edit, and copy.
 
 use std::sync::Arc;

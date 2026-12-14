@@ -2,7 +2,7 @@
 name = "jobfinder"
 version = "0.1.4"
 edition = "2024"
-description = "JobFinder: Recruiter's CV match as a local desktop app"
+description = "JobFinder: Recruiter's CV match as a local terminal app"
 license = "BSD-2-Clause"
 publish = false
 
@@ -78,15 +78,13 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 device-protocol = { path = "device-protocol" }
 # Pairing codes and device tokens, from the system's random source.
 getrandom = "0.3"
-# The desktop window (desktop/), pinned: its releases come about yearly and change the API.
-iced = { version = "=0.14.0", features = ["qr_code", "canvas", "svg"] }
 # A recording's sound (recordings::audio): the phone's call recordings (m4a/AAC), mp3, wav, flac
 # and ogg, decoded for whisper.cpp. Pure Rust, so no codec library to build or ship.
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "wav", "pcm", "flac", "ogg", "vorbis"] }
-# The window's Open file dialog: Windows' own, and the desktop portal on Linux (no GTK to build).
-rfd = "0.17"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 unicode-width = "0.2"
+# Device pairing works without an external QR utility or image libraries.
+qrcode = { version = "0.13", default-features = false }
 rpassword = "7"
 
 # The memory and graphics card a llama.cpp model is weighed against (DXGI), the data key's DPAPI
@@ -113,8 +111,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Whether Feral's gamemode runs a game (game_mode), on the session D-Bus; the window's theme
-# detection already builds it.
+# Whether Feral's gamemode runs a game (game_mode), on the session D-Bus.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 

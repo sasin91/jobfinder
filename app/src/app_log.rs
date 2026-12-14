@@ -122,7 +122,7 @@ enum Priority {
 
 /// Writes line to stderr (unless console output is muted for the TUI) and, once open, to the log.
 pub fn error(line: &str) {
-    // Written, not eprintln!: the desktop window has no console, and a write that fails must
+    // Written, not eprintln!: background commands may have no console, and a write that fails must
     // not end the app.
     if !CONSOLE_QUIET.load(Ordering::Relaxed) {
         let _ = writeln!(std::io::stderr(), "{line}");

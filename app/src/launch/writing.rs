@@ -1,4 +1,4 @@
-//! Writing preferences, Writing Style Wizard (`desktop/writing_screen.rs`), and CV/profile review.
+//! Writing preferences, Writing Style Wizard, and CV/profile review.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -332,7 +332,7 @@ async fn edit_preference(
     Ok(Some(format!("Saved {label}.")))
 }
 
-/// Interactive 4-prompt Writing Style Wizard matching `desktop/writing_screen.rs`.
+/// Interactive 4-prompt Writing Style Wizard.
 async fn style_wizard(context: &Arc<Context>) -> Result<Option<(Tone, String)>, String> {
     const PROMPTS: [(&str, &str); 4] = [
         (

@@ -314,17 +314,17 @@ Dashboard shortcuts
   c                        Companies
   m                        Start manual scan
   z                        Snooze scheduled scans (1h)
-  t                        Task Manager (p pause · x stop · o/l link · d GUI · h/Esc back)
+  t                        Task Manager (p pause · x stop · o/l link · h/Esc back)
   M                        Language & local models
   w                        Writing & profile
   x                        Taxonomy
   n                        Notifications
   i                        Integrations
   p                        Toggle manual game mode
-  s                        Setup wizard
+  s / F2                   Setup wizard
   o                        Settings & updates
-  d                        Open desktop app
-  ?                        This keybindings help
+  d                        Paired devices
+  ? / F1                   This keybindings help
   q / Esc / Ctrl+c         Quit
 ";
 

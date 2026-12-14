@@ -493,7 +493,7 @@ where
 }
 
 /// Emits a generation-done or generation-failed notification (bell + OS toast) for callers that
-/// manage their own background task (e.g. Desktop `iced` tasks) while keeping identical UX.
+/// manage their own background task while keeping identical UX.
 pub async fn notify(context: &Context, ok: bool, title: impl Into<String>, text: impl Into<String>, link: impl Into<String>) {
     notifications::tell(
         context,

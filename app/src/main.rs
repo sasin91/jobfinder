@@ -1,12 +1,6 @@
-//! jobfinder: the terminal and desktop entry points.
+//! JobFinder terminal and command-line entry points.
 //!
-//!   jobfinder [--port 8765] [--database path\to\jobfinder.sqlite] [--laya path\to\laya]
-//!             [--llama path\to\llama]
-//!       opens the TUI in a console (including Explorer launches). The desktop fallback serves on
-//!       127.0.0.1 beside it (server); with Laya's model from the laya folder next to the
-//!       database unless --laya names another; with the app's own llama.cpp model (llama-server
-//!       and models\*.gguf) from the llama folder next to the database unless --llama names
-//!       another
+//! The interactive app hosts the Jobnet extension and paired devices while it runs.
 //!
 //!   jobfinder scan [--database path\to\jobfinder.sqlite]
 //!       the job scan: every active job search is searched for new posts, which are matched with
@@ -21,7 +15,7 @@
 //!       re-enables scheduled scan prompts (clearing manual_only and snooze_until) or shows status
 //!
 //!   jobfinder tui [--database path\to\jobfinder.sqlite]
-//!       runs setup, reviews the shortlist, scans, and full desktop workflows in the terminal
+//!       opens the terminal dashboard
 //!
 //!   jobfinder cleanup [--database path\to\jobfinder.sqlite]
 //!       removes what the app keeps outside its own file, after saying what it found and asking:
@@ -55,20 +49,18 @@ use jobfinder::server::{self, AppState};
 use jobfinder::taxonomy::Taxonomy;
 use jobfinder::taxonomy_store;
 use jobfinder::whisper::{self, Whisper};
-use jobfinder::{cleanup, db, desktop, extension};
+use jobfinder::{cleanup, db, extension};
 
 mod browser_service;
 mod launch;
 
 /// Options of the web pages, which are gone: a shortcut or login task that still gives one starts
-/// the window anyway, and the log says the option is ignored.
+/// the terminal anyway, and the log says the option is ignored.
 const GONE_FLAGS: [&str; 3] = ["--browser", "--no-browser", "--dev"];
 /// The same, with a value after it.
 const GONE_FLAG_WITH_VALUE: &str = "--tailscale-name";
 
-const USAGE: &str = "usage: jobfinder [--database <file>]
-       jobfinder tui [--database <file>] [--port <port>]
-       jobfinder --desktop [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
+const USAGE: &str = "usage: jobfinder [tui] [--port <port>] [--database <file>] [--laya <folder>] [--llama <folder>]
        jobfinder scan [--database <file>]
        jobfinder prompt [--stale-hours <hours>] [--snooze-hours <hours>] [--dismiss-minutes <minutes>] [--database <file>]
        jobfinder schedule --enable | --reset-prompt | status [--database <file>]
@@ -90,7 +82,7 @@ const USAGE: &str = "usage: jobfinder [--database <file>]
        jobfinder mail status | draft <match-id> [--dry-run] | inbox [replies|alerts|<query>] | sync-replies | digest [--dry-run] [--database <file>]
        jobfinder read-pdf   (a PDF on stdin, its text on stdout; the app runs it)
 
-Windows double-clicks and interactive terminals open the TUI. Use --desktop for the desktop app.
+Windows double-clicks and interactive terminals open the TUI.
 Use scan --scheduled for a timer or scan --manual for an interactive run.
 JobFinder uses one local SQLite database. --database overrides the saved location for this run.";
 
@@ -108,9 +100,9 @@ fn main() -> ExitCode {
         Some("check-open") => run_check_open(&args[1..]),
         Some("mark-unavailable") => run_mark_unavailable(&args[1..]),
         Some("re-evaluate" | "reevaluate") => run_reevaluate(&args[1..]),
-        Some("tui") => launch::tui(&args[1..]),
-        Some("--desktop") => run_server(&args[1..], instance::FrontTarget::Window),
-        Some("task-manager") => run_server(&args[1..], instance::FrontTarget::TaskManager),
+        // Old shortcuts may still pass --desktop.
+        Some("tui" | "--desktop") => run_tui(&args[1..], instance::FrontTarget::Window),
+        Some("task-manager") => run_tui(&args[1..], instance::FrontTarget::TaskManager),
         Some("open") => open_page(&args[1..]),
         Some("live-tasks") => live_tasks(&args[1..]),
         Some("browser-service") => browser_service::run(&args[1..]),
@@ -126,12 +118,13 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some(jobfinder::app_update::FINISH_UPDATE) => match jobfinder::app_update::finish_windows_update() {
             Ok(()) => ExitCode::SUCCESS,
-            Err(why) => update_failed(why),
+            Err(why) => {
+                eprintln!("JobFinder update: {why}");
+                ended_by_hand(ExitCode::FAILURE)
+            }
         },
         Some(jobfinder::pdf_text::child::SUBCOMMAND) => jobfinder::pdf_text::child::run(),
-        None | Some("--database") if launch::terminal_launch()
-            && (args.is_empty() || args.len() == 2) => launch::tui(&args),
-        _ => run_server(&args, instance::FrontTarget::Window),
+        _ => run_tui(&args, instance::FrontTarget::Window),
     }
 }
 
@@ -207,33 +200,6 @@ fn launch_database(
     }))
 }
 
-fn choose_database(default: &Path) -> Option<PathBuf> {
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
-
-    loop {
-        let answer = MessageDialog::new()
-            .set_title("JobFinder setup")
-            .set_description(format!(
-                "JobFinder will keep your database and app data in {}.\n\nWould you like to choose a different folder?",
-                default.parent().unwrap_or(default).display(),
-            ))
-            .set_buttons(MessageButtons::YesNoCancel)
-            .show();
-        match answer {
-            MessageDialogResult::Yes => {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Choose a folder for your JobFinder database and app data")
-                    .pick_folder()
-                {
-                    return Some(folder.join(db::FILE));
-                }
-            }
-            MessageDialogResult::No => return Some(default.to_path_buf()),
-            _ => return None,
-        }
-    }
-}
-
 /// code, after waiting for Enter when this program has its console to itself: double-clicked in
 /// Explorer, whose window would otherwise close before what it said could be read.
 fn ended_by_hand(code: ExitCode) -> ExitCode {
@@ -257,27 +223,6 @@ fn own_console() -> bool {
 fn own_console() -> bool {
     false
 }
-
-/// Closes the console when this program has it to itself (double-clicked in Explorer), and
-/// points stdout and stderr nowhere, so nothing writes to a console that is gone.
-#[cfg(windows)]
-fn hide_own_console() {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Console::{FreeConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
-    if !own_console() {
-        return;
-    }
-    // SAFETY: plain calls with no pointers; a null handle is how Windows says "no stdout".
-    unsafe {
-        let _ = FreeConsole();
-        let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE::default());
-        let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE::default());
-    }
-}
-
-/// Only Windows opens a console for a double-clicked program.
-#[cfg(not(windows))]
-fn hide_own_console() {}
 
 /// CLI entry point for email workflows (`jobfinder mail ...`).
 fn run_mail(args: &[String]) -> ExitCode {
@@ -447,7 +392,7 @@ fn run_mail(args: &[String]) -> ExitCode {
     }
 }
 
-/// The desktop's read-only task list for the widget. No desktop on this database yields null.
+/// Read-only task list for the widget. No running instance on this database yields null.
 fn live_tasks(args: &[String]) -> ExitCode {
     let (port, args) = match args {
         [flag, value, rest @ ..] if flag == "--port" => {
@@ -481,7 +426,7 @@ fn live_tasks(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Opens the desktop window (or brings the running one to the front) on a JobFinder link.
+/// Route a link to the current terminal session, starting one if needed.
 fn open_page(args: &[String]) -> ExitCode {
     let Some((raw_link, rest)) = args.split_first() else {
         jobfinder::log_line!("{USAGE}");
@@ -497,7 +442,7 @@ fn open_page(args: &[String]) -> ExitCode {
         jobfinder::log_line!("{USAGE}");
         return ExitCode::FAILURE;
     }
-    run_server(rest, instance::FrontTarget::Page(link))
+    run_tui(rest, instance::FrontTarget::Page(link))
 }
 
 /// Lightweight widget notifications read/acknowledge commands: never initialize model services.
@@ -1445,7 +1390,7 @@ fn run_cleanup(args: &[String]) -> ExitCode {
     // Held until the database's files are removed, so no JobFinder starts on it meanwhile.
     let Ok(held) = cleanup::hold(&database, cleanup::Hold::Cleanup) else {
         jobfinder::log_line!(
-            "JobFinder is running on {}. Close its window, then run the cleanup again.",
+            "JobFinder is running on {}. Quit JobFinder, then run cleanup again.",
             database.display()
         );
         return ended_by_hand(ExitCode::FAILURE);
@@ -1571,7 +1516,7 @@ async fn former_user_id_in(database: &std::path::Path) -> Option<i64> {
     id
 }
 
-fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
+fn run_tui(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
     let mut port = server::DEFAULT_PORT;
     let mut database = None;
     let mut laya_folder = None;
@@ -1589,9 +1534,9 @@ fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
         };
         match flag.as_str() {
             "--port" => match value.parse() {
-                Ok(value) => port = value,
-                Err(_) => {
-                    jobfinder::log_line!("--port needs a number\n{USAGE}");
+                Ok(value) if value != 0 => port = value,
+                _ => {
+                    jobfinder::log_line!("--port needs a number from 1 to 65535\n{USAGE}");
                     return ExitCode::FAILURE;
                 }
             },
@@ -1605,144 +1550,127 @@ fn run_server(args: &[String], open_target: instance::FrontTarget) -> ExitCode {
             }
         }
     }
-    // Double-clicked, the console would stand open behind the window; what the app says goes to
-    // the log instead. Started from a terminal, it keeps printing there.
-    hide_own_console();
-    let (database, remember) = match launch_database(database, |default| Ok(choose_database(default))) {
-        Ok(Some(choice)) => choice,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(why) => return failed(why),
+    let session = TerminalSession {
+        database,
+        port,
+        laya_folder,
+        llama_folder,
+        open_target,
+        ignored,
     };
-    let moved = from_recruiter::move_data_folder(&database);
-    let data_folder = database.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-    open_log(&data_folder);
-    if !ignored.is_empty() {
-        jobfinder::log_line!(
-            "Ignored {}: JobFinder has no web pages any more, only its window. Take them out of the shortcut or task that starts it.",
-            ignored.join(", ")
-        );
-    }
-    if let Err(why) = said_move(moved) {
-        return failed(why);
-    }
-    launch::refresh_widget();
-    let Some(runtime) = runtime() else {
-        return failed("The app's runtime couldn't start (see the log).".to_string());
-    };
-    match runtime.block_on(instance::running_on(port, &db::shown_path(&database))) {
-        Running::None => {}
-        Running::Same => {
-            if runtime.block_on(instance::bring_to_front_target(port, &open_target)) {
-                jobfinder::say!("JobFinder is already running; its window is brought to the front.");
-                return ExitCode::SUCCESS;
-            }
-            return failed(
-                "JobFinder is already running, but its window couldn't be brought to the front. Find it on the taskbar, or close it and start JobFinder again.".to_string(),
-            );
-        }
-        Running::Other { database: running } => {
-            return failed(format!(
-                "Port {port} is taken by a JobFinder on another database ({running}). Close it, or start this one with --port and another number."
-            ));
-        }
-    }
-    // Held while the app runs, so `jobfinder cleanup` won't remove the database under it.
-    let Ok(_held) = cleanup::hold(&database, cleanup::Hold::Running) else {
-        return failed(format!(
-            "JobFinder's cleanup is running on {}. Let it finish, then start JobFinder again.",
-            database.display()
-        ));
-    };
-    let widget_session = launch::hold_widget_session();
-    launch::offer_widget(&database, port);
-    let handle = runtime.handle().clone();
-    let startup = runtime.spawn_blocking(move || {
-        start_services(handle, port, &database, laya_folder, llama_folder, remember, open_target)
-    });
-    let (staged, update) = std::sync::mpsc::channel();
-    let shown = desktop::run(startup, staged);
-    runtime.shutdown_timeout(SHUTDOWN_WAIT);
-    drop(widget_session);
-    drop(_held);
-    match shown {
-        Ok(ExitCode::SUCCESS) => match update.try_recv() {
-            Ok(staged) => match staged.apply() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(why) => update_failed(why),
-            },
-            Err(_) => ExitCode::SUCCESS,
-        },
-        Ok(code) => code,
-        Err(e) => {
-            jobfinder::log_line!("The window couldn't open: {e}.");
-            ExitCode::FAILURE
+    match session.run().and_then(|update| match update {
+        Some(staged) => staged.apply(),
+        None => Ok(()),
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("JobFinder: {why}");
+            ended_by_hand(ExitCode::FAILURE)
         }
     }
 }
 
-fn update_failed(why: String) -> ExitCode {
-    jobfinder::log_line!("{why}");
-    rfd::MessageDialog::new()
-        .set_title("JobFinder update")
-        .set_level(rfd::MessageLevel::Error)
-        .set_description(why)
-        .show();
-    ExitCode::FAILURE
-}
-
-/// Prepares the app and its servers on a worker while the desktop window shows the splash.
-fn start_services(
-    runtime: Handle,
+struct TerminalSession {
+    database: Option<PathBuf>,
     port: u16,
-    database: &Path,
     laya_folder: Option<PathBuf>,
     llama_folder: Option<PathBuf>,
-    remember: bool,
     open_target: instance::FrontTarget,
-) -> Result<desktop::Launch, String> {
-    let mut context = app_context(&runtime, database, laya_folder, llama_folder)?;
-    let data_folder = database.parent().unwrap_or(Path::new("."));
-    let folder = data_folder.join(extension::FOLDER);
-    context.extension_folder = extension::write(&folder).map_err(|e| {
-        jobfinder::log_line!("Couldn't write the Jobnet extension to {}: {e}", folder.display());
-        format!("It couldn't be written to {}: {e}", folder.display())
-    });
-    let listener = runtime.block_on(server::bind(port)).map_err(|e| {
-        format!(
-            "Couldn't serve on port {port}: {e}. Is another program using it? Then start JobFinder with --port and another number."
-        )
-    })?;
-    if remember {
-        remember_database(database)?;
+    ignored: Vec<String>,
+}
+
+impl TerminalSession {
+    /// Release the listeners and database locks before returning a staged update.
+    fn run(self) -> Result<Option<jobfinder::app_update::Staged>, String> {
+        let Self {
+            database,
+            port,
+            laya_folder,
+            llama_folder,
+            open_target,
+            ignored,
+        } = self;
+        let runtime = runtime().ok_or("Could not start the async runtime.")?;
+        let path = match &database {
+            Some(path) => path.clone(),
+            None => saved_database()?.unwrap_or_else(db::default_path),
+        };
+        match runtime.block_on(instance::running_on(port, &db::shown_path(&path))) {
+            Running::Same => {
+                if runtime.block_on(instance::bring_to_front_target(port, &open_target)) {
+                    println!("JobFinder is already running. Switch to its terminal.");
+                    return Ok(None);
+                }
+                return Err("The running JobFinder session did not accept the request.".into());
+            }
+            Running::Other { database } => {
+                return Err(format!(
+                    "JobFinder on port {port} uses {database}. Choose a different --port."
+                ));
+            }
+            Running::None => {}
+        }
+        if !launch::terminal_launch() {
+            return launch::open_terminal().map(|()| None);
+        }
+        if own_console() {
+            let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("JobFinder"));
+        }
+        let Some((database, remember)) = launch_database(database, launch::setup::choose_database)? else {
+            return Ok(None);
+        };
+        let moved = from_recruiter::move_data_folder(&database);
+        let folder = database.parent().unwrap_or(Path::new("."));
+        open_log(folder);
+        if !ignored.is_empty() {
+            jobfinder::log_line!("Ignored obsolete options: {}", ignored.join(", "));
+        }
+        said_move(moved)?;
+        let _held = cleanup::hold(&database, cleanup::Hold::Running)
+            .map_err(|_| format!("Cleanup is running on {}.", database.display()))?;
+        let _widget = launch::hold_widget_session();
+        launch::refresh_widget();
+        jobfinder::app_log::set_console_quiet(true);
+        let result = (|| {
+            let mut context = app_context(runtime.handle(), &database, laya_folder, llama_folder)?;
+            context.extension_folder = extension::write(&folder.join(extension::FOLDER))
+                .map_err(|e| format!("It couldn't be written to {}: {e}", folder.display()));
+            let database = std::fs::canonicalize(&database).map_err(|e| e.to_string())?;
+            if remember {
+                remember_database(&database)?;
+            }
+            let context = Arc::new(context);
+            let front = start_services(runtime.handle(), port, &context)?;
+            launch::terminal_app(&runtime, context, database, port, open_target, front).map_err(|e| e.to_string())
+        })();
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        jobfinder::app_log::set_console_quiet(false);
+        result
     }
-    let context = Arc::new(context);
-    let show_setup = runtime.block_on(jobfinder::setup::first_run_or_logged(&context));
-    let mut state = AppState::new(Arc::clone(&context), port);
-    let (front_sender, front) = tokio::sync::mpsc::unbounded_channel();
-    state.front = Some(front_sender);
-    let state = Arc::new(state);
-    runtime.spawn(jobfinder::idle::unload_when_idle(Arc::clone(&context)));
-    let serving = runtime.spawn(server::serve_on(listener, state));
-    // A server that stops while the window is open is logged; the window goes on without it.
+}
+
+fn start_services(
+    runtime: &Handle,
+    port: u16,
+    context: &Arc<Context>,
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<instance::FrontTarget>, String> {
+    let listener = runtime
+        .block_on(server::bind(port))
+        .map_err(|e| format!("Could not listen on port {port}: {e}. Try another --port."))?;
+    let mut state = AppState::new(Arc::clone(context), port);
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    state.front = Some(sender.clone());
+    context.toasts.on_click(Arc::new(move |link| {
+        let _ = sender.send(instance::FrontTarget::Page(link));
+    }));
+    runtime.spawn(jobfinder::idle::unload_when_idle(Arc::clone(context)));
     runtime.spawn(async move {
-        match serving.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => jobfinder::log_line!("The server stopped: {e}"),
-            Err(e) => jobfinder::log_line!("The server stopped: {e}"),
+        if let Err(e) = server::serve_on(listener, Arc::new(state)).await {
+            jobfinder::log_line!("The server stopped: {e}");
         }
     });
-    serve_devices(&runtime, &context);
-    jobfinder::say!(
-        "JobFinder is running, with the Jobnet extension's address at http://127.0.0.1:{port}/ (data in {}).",
-        database.display()
-    );
-    Ok(desktop::Launch {
-        context,
-        runtime,
-        show_setup,
-        open_target,
-        front,
-    })
+    serve_devices(runtime, context);
+    Ok(receiver)
 }
 
 /// Answers paired devices (a phone, a tablet) on their own port, and reads the computer's
@@ -1775,19 +1703,6 @@ fn serve_devices(runtime: &Handle, context: &Arc<Context>) {
     runtime.spawn(async move {
         tailscale::state(&reading, port, chrono::Utc::now().timestamp()).await;
     });
-}
-
-/// How long closing the window waits for the app's work to end (a match being written, Laya
-/// loading) before the program ends anyway.
-const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Says why the app couldn't start (and logs it), in a small window.
-fn failed(why: String) -> ExitCode {
-    jobfinder::log_line!("{why}");
-    if let Err(e) = desktop::show_failure(why) {
-        jobfinder::log_line!("The window couldn't open to say so: {e}");
-    }
-    ExitCode::FAILURE
 }
 
 /// What the app's work runs on, for the server and `jobfinder scan`: the database (made when

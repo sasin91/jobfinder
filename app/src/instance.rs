@@ -1,7 +1,7 @@
 //! One JobFinder per database: a second start on the same database opens the one that runs
 //! instead of failing on its port. The running app says which database it runs on at
 //! GET instance; a start asks that first (running_on). A start on the same database then asks
-//! the running one's window to come to the front (bring_to_front, POST instance/front).
+//! the running terminal to navigate (bring_to_front, POST instance/front).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,10 +16,10 @@ use crate::server::AppState;
 /// Where the running app answers which database it runs on.
 pub const PATH: &str = "/instance";
 
-/// Where a start asks the running app to bring its window to the front.
+/// Where a start sends a navigation request to the running app.
 pub const FRONT_PATH: &str = "/instance/front";
 
-/// Where JobFinder's terminal UI reads the desktop's live tasks.
+/// Where the widget reads the app's live tasks.
 pub const TASKS_PATH: &str = "/instance/tasks";
 
 /// What instance answers as app, so another program on the port isn't taken for JobFinder.
@@ -56,7 +56,7 @@ pub async fn answer(State(state): State<Arc<AppState>>) -> Json<Instance> {
     })
 }
 
-/// What bringing the desktop window to the front should show.
+/// What a second launch asks the running terminal to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontTarget {
     Window,
@@ -64,8 +64,7 @@ pub enum FrontTarget {
     Page(String),
 }
 
-/// POST instance/front: brings the window to the front; 404 when this app runs without one (in
-/// the browser), so the start opens the page instead.
+/// POST instance/front: routes to a terminal session, or returns 404 for the browser-only service.
 #[derive(Deserialize)]
 pub struct FrontRequest {
     #[serde(default)]
@@ -144,7 +143,7 @@ pub fn live_task_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-/// Polls the selected desktop directly over loopback.
+/// Polls the selected instance directly over loopback.
 pub async fn live_tasks(client: &reqwest::Client, port: u16, database: &str) -> Option<Vec<LiveTask>> {
     const MAX_RESPONSE_BYTES: usize = 512 * 1024;
     let origin = format!("http://127.0.0.1:{port}");
@@ -169,8 +168,7 @@ pub async fn live_tasks(client: &reqwest::Client, port: u16, database: &str) -> 
     serde_json::from_slice(&body).ok()
 }
 
-/// Asks the JobFinder on 127.0.0.1:port to bring its window to the front; false when it has no
-/// window or didn't answer.
+/// Asks the JobFinder on 127.0.0.1:port to show the dashboard or task manager.
 pub async fn bring_to_front(port: u16, task_manager: bool) -> bool {
     let target = if task_manager {
         FrontTarget::TaskManager
@@ -180,7 +178,7 @@ pub async fn bring_to_front(port: u16, task_manager: bool) -> bool {
     bring_to_front_target(port, &target).await
 }
 
-/// Asks the JobFinder on 127.0.0.1:port to bring its window to the front and navigate to target.
+/// Asks the JobFinder on 127.0.0.1:port to navigate to target.
 pub async fn bring_to_front_target(port: u16, target: &FrontTarget) -> bool {
     let Ok(client) = reqwest::Client::builder().no_proxy().timeout(ASK_TIMEOUT).build() else {
         return false;
