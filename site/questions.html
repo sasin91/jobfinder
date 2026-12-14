@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>JobFinder questions</title>
-<meta name="description" content="Why JobFinder and not ChatGPT, whether your CV leaves your PC, whether it applies for you, and what it costs.">
+<title>Questions · JobFinder</title>
+<meta name="description" content="Answers on JobFinder: why not ChatGPT, CV privacy, watching specific companies, auto-applying, and pricing.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
-<meta property="og:title" content="JobFinder questions">
-<meta property="og:description" content="Finds the jobs you'd have missed, tells you why they fit, and starts the application. Free, and it runs on your own PC.">
+<meta property="og:title" content="Questions · JobFinder">
+<meta property="og:description" content="Answers on JobFinder: why not ChatGPT, CV privacy, watching specific companies, auto-applying, and pricing.">
 <meta property="og:type" content="website">
-<meta property="og:image" content="media/dashboard-light.png">
+<meta property="og:image" content="https://jobfinder.sasin91.xyz/media/terminal-dashboard.png">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -39,22 +39,22 @@
     <span class="eyebrow">Questions</span>
     <h1>Fair questions.</h1>
     <div class="faq">
-      <details open><summary>Why would I need this? ChatGPT already does this.</summary>
-        <p>ChatGPT can run a scheduled task that searches for jobs, and that's a fine start. But it searches the web, so it finds what a search engine has indexed, not every post on Jobnet and Jobindex, and it can't sign in to LinkedIn or Indeed as you. Its results arrive as a message, not a list that remembers which jobs you've seen, rejected, applied to and logged. JobFinder reads the sites themselves, keeps that list, scores every post the same way, and can do it all without your CV leaving your PC.</p></details>
-      <details><summary>Is my CV sent anywhere?</summary>
-        <p>Only if you choose a cloud model. With JobFinder's own model, your CV, matches and applications stay in one file on your PC. There is no JobFinder server and no account.</p></details>
-      <details><summary>Can it keep an eye on one company?</summary>
-        <p>Yes. Add it under Companies with its career page, its LinkedIn page or both, and the job scan looks in once a day. It only asks the model about a career page when the page has changed, so a quiet company costs nothing. A business with no website, like a shop or café that just opened, can be kept as a lead: where it is, who to talk to, your notes and a day to follow up, which JobFinder reminds you of.</p></details>
+      <details open><summary>Why not just use ChatGPT?</summary>
+        <p>Scheduled ChatGPT searches only return what search engines have indexed, and can’t sign in to LinkedIn or Indeed as you. Results land in a chat thread that forgets what you’ve reviewed, rejected, or logged. JobFinder reads the boards directly, tracks every post consistently, and runs locally so your CV never leaves your PC.</p></details>
+      <details><summary>Does my CV leave my PC?</summary>
+        <p>Only if you choose a cloud model. With the built-in local model, everything stays in one SQLite file on your PC. No server, no account.</p></details>
+      <details><summary>Can it watch specific companies?</summary>
+        <p>Yes. Add a company’s career page, LinkedIn page, or both, and JobFinder checks daily, only calling the model when a page changes. No website yet? Save a shop or café as a lead with notes, a contact, and a follow-up date, and JobFinder reminds you.</p></details>
       <details><summary>Does it apply for me?</summary>
-        <p>No, on purpose. It finds, scores and drafts. You read the draft, change what you want and send it yourself.</p></details>
+        <p>No, by design. JobFinder finds, scores, and drafts. You review, edit what you want, and send it yourself.</p></details>
       <details><summary>Is it free?</summary>
-        <p>Yes, completely. It's open source under the BSD licence, with no paid tier and no ads.</p></details>
+        <p>Yes, completely. Open source under BSD 2-Clause, with no paid tiers and no ads.</p></details>
     </div>
   </section>
 
-  <section><div class="next"><a href="tour.html"><b>How it works</b><span>The scan, why a job fits, the letter and the joblog, in four steps.</span><i>Read more →</i></a><a href="phone.html"><b>The phone app</b><span>Your shortlist in your pocket, over a private line.</span><i>Read more →</i></a></div></section>
+  <section><div class="next"><a href="tour.html"><b>How it works</b><span>Scanning, scoring, drafting, and Jobnet joblog in four steps.</span><i>Take the tour →</i></a><a href="phone.html"><b>Phone app</b><span>Your shortlist in your pocket, straight from your PC.</span><i>See how →</i></a></div></section>
   <footer id="download">
-    <span>JobFinder · free and open source · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with help from Claude.</span>
+    <span>JobFinder · Free, open source (BSD 2-Clause) · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with Claude.</span>
     <span style="display:flex;gap:20px;flex-wrap:wrap"><a href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a><a href="https://github.com/sasin91/jobfinder">Source on GitHub</a></span>
   </footer>
 </div>

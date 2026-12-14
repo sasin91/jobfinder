@@ -5,7 +5,7 @@
 JobFinder checks the job sites for you while your PC is on, matches each post with your CV, and
 starts the application: one program for Windows or Linux, with your data in one
 SQLite file on your PC. Free and open source (BSD 2-Clause). Web page:
-https://sasin91.github.io/jobfinder/
+https://jobfinder.sasin91.xyz/
 
 ## Download
 

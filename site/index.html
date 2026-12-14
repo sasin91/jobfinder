@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>JobFinder: job hunting, without the grind</title>
-<meta name="description" content="JobFinder checks Jobnet, Jobindex, LinkedIn and Indeed for you while your PC is on, picks out the few posts that fit your CV, tells you why, and starts the application. Free, open source, and runs on your own PC.">
+<meta name="description" content="JobFinder scans Jobnet, Jobindex, LinkedIn, and Indeed in the background, ranks openings against your CV with clear reasons, and drafts your application. Free, open source, local.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
 <meta property="og:title" content="JobFinder: job hunting, without the grind">
-<meta property="og:description" content="Finds the jobs you'd have missed, tells you why they fit, and starts the application. Free, and it runs on your own PC.">
+<meta property="og:description" content="Scans job boards in the background, ranks openings against your CV with clear reasons, and drafts your application. Free, open source, and local.">
 <meta property="og:type" content="website">
-<meta property="og:image" content="media/terminal-dashboard.png">
+<meta property="og:image" content="https://jobfinder.sasin91.xyz/media/terminal-dashboard.png">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -37,12 +37,12 @@
   <div class="hero split">
     <div class="stack">
       <h1>Find tomorrow’s job <em>with yesterday’s interface.</em></h1>
-      <p class="lede">JobFinder checks job sites, ranks openings against your CV and starts your application. The next Windows release opens straight into a DOS-inspired menu. Just double-click and use the arrow keys.</p>
+      <p class="lede">Scans job boards, ranks matches against your CV, and drafts your application. The next release opens in a DOS-inspired terminal: double-click and steer with the arrow keys.</p>
       <a id="desktop-downloads" class="btn" href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download>Download for Windows</a>
-      <p class="small">Completely free, and runs locally while staying out of your way. No AI subscription required.<br>Also available for <a href="https://github.com/sasin91/jobfinder/releases/latest/download/JobFinder-x86_64.AppImage" data-other-desktop-download>Linux (AppImage)</a>. Nothing to install. <a href="omarchy.html" hreflang="da">See the Omarchy demo</a>.</p>
+      <p class="small">Free, open source, and local. No installer, no account, no AI subscription.<br>Also for <a href="https://github.com/sasin91/jobfinder/releases/latest/download/JobFinder-x86_64.AppImage" data-other-desktop-download>Linux (AppImage)</a> · <a href="omarchy.html" hreflang="da">Omarchy demo (da)</a>.</p>
     </div>
     <a class="frame dashboard-shot" href="screens.html" aria-label="Explore JobFinder screenshots">
-      <img src="media/terminal-dashboard.png" width="1361" height="1390" alt="JobFinder’s terminal dashboard with 11 ranked jobs, a preview of the selected posting and keyboard shortcuts above neon waves">
+      <img src="media/terminal-dashboard.png" width="1361" height="1390" alt="JobFinder’s terminal dashboard showing 11 ranked matches, a preview of the selected posting, and keyboard shortcuts above neon waves">
     </a>
   </div>
 
@@ -50,22 +50,22 @@
   <section class="split">
     <div style="display:grid;gap:16px">
       <span class="eyebrow">What you come back to</span>
-      <h2>Kick back and relax. <em>Let JobFinder handle the chores.</em></h2>
-      <p class="lede">While your PC is on, it reads Jobnet, Jobindex, LinkedIn and Indeed every two hours, quietly, in the background. When you sit down, the few posts worth your time are waiting, each with a reason.</p>
+      <h2>Skip the scroll. <em>Come back to a shortlist.</em></h2>
+      <p class="lede">While your PC is on, JobFinder quietly checks Jobnet, Jobindex, LinkedIn, and Indeed. You sit down to the few posts worth reading, each with a reason.</p>
     </div>
     <div class="digest">
       <h3>Today, while you were away</h3>
-      <p class="meta">6 scans · 41 new posts read · 3 worth a look</p>
-      <div class="job"><b>Lagerkoordinator</b><span class="score">82</span><span class="why">You meet 5 of 6 requirements · Aarhus N</span></div>
-      <div class="job"><b>Logistikplanlægger</b><span class="score">74</span><span class="why">A title you didn't search for · Viby J</span></div>
-      <div class="job"><b>Indkøbsassistent</b><span class="score mid">69</span><span class="why">Your SAP years count here too · Aarhus C</span></div>
-      <p class="hand">38 others weren't worth your evening.</p>
+      <p class="meta">6 scans · 41 new posts · 3 worth a look</p>
+      <div class="job"><b>Lagerkoordinator</b><span class="score">82</span><span class="why">5 of 6 requirements met · Aarhus N</span></div>
+      <div class="job"><b>Logistikplanlægger</b><span class="score">74</span><span class="why">Title you didn’t search for · Viby J</span></div>
+      <div class="job"><b>Indkøbsassistent</b><span class="score mid">69</span><span class="why">Your SAP experience counts here · Aarhus C</span></div>
+      <p class="hand">38 others weren’t worth your evening.</p>
     </div>
   </section>
 
   <section id="how">
-    <span class="eyebrow">What it does for you</span>
-    <h2 style="margin-top:12px">The checking, the sorting and the first draft.</h2>
+    <span class="eyebrow">What it does</span>
+    <h2 style="margin-top:12px">The scanning, the sorting, <em>and the first draft.</em></h2>
     <div class="feats">
       <div class="feat">
         <div class="scene">
@@ -80,10 +80,10 @@
             <path d="M167 113 l20 20" stroke="var(--ink)" stroke-width="9" stroke-linecap="round"/>
             <path d="M190 40 l4 10 l10 4 l-10 4 l-4 10 l-4 -10 l-10 -4 l10 -4 z" fill="var(--clay)"/>
           </svg>
-          <span class="note">the one you'd have scrolled past</span>
+          <span class="note">the one you’d have missed</span>
         </div>
-        <h3>Finds the jobs you'd have missed</h3>
-        <p>You search for your last job title. JobFinder reads every new post and judges it against your whole CV, so a "planner" job you never searched for still turns up.</p>
+        <h3>Finds jobs you’d have missed</h3>
+        <p>Keyword searches only return your last title. JobFinder reads every new post against your full CV, catching strong roles you never searched for.</p>
       </div>
       <div class="feat">
         <div class="scene">
@@ -100,10 +100,10 @@
             <path d="M176 120 l22 -60 l9 3 l-22 60 l-9 6 z" fill="var(--clay)"/>
             <path d="M198 60 l9 3 l3 -8 l-9 -3 z" fill="var(--ink)"/>
           </svg>
-          <span class="note">5 of 6, and here's why</span>
+          <span class="note">5 of 6, and why</span>
         </div>
         <h3>Tells you why</h3>
-        <p>Every match lists the post's requirements, which ones you meet and what on your CV shows it. Ten seconds tells you whether it's worth a look.</p>
+        <p>Each match maps every requirement to the line on your CV that proves it. Know in ten seconds if a post is worth your time.</p>
       </div>
       <div class="feat">
         <div class="scene">
@@ -119,38 +119,38 @@
             <path d="M130 108 l-4 12 l12 -6 z" fill="var(--clay)"/>
             <rect x="170" y="50" width="22" height="8" rx="2" fill="var(--clay)" transform="rotate(40 181 54)"/>
           </svg>
-          <span class="note">first draft, done</span>
+          <span class="note">first draft, ready</span>
         </div>
         <h3>Starts the application</h3>
-        <p>For any match, it drafts the letter and a résumé tailored to the post. You change what you like and send it yourself.</p>
+        <p>Drafts a cover letter and tailored résumé for any match. You edit what you want and send it yourself.</p>
       </div>
     </div>
   </section>
 
   <section class="split" id="companies">
     <div style="display:grid;gap:16px">
-      <span class="eyebrow">The places you'd love to work</span>
+      <span class="eyebrow">Places you want to work</span>
       <h2>Follow the companies you want. <em>Even the café that just opened.</em></h2>
-      <p class="lede">Add a company's career page or LinkedIn page, and JobFinder looks in once a day. When an opening or a "we're hiring" post shows up, it is matched like any other job. No website yet? Keep it as a lead, with who to talk to and a day to follow up, and JobFinder reminds you.</p>
-      <p class="lede">You can even tell it how much a company counts for you: a job at the place you've wanted to work for years can be a top match, whatever your CV says.</p>
+      <p class="lede">Add a career page or LinkedIn profile, and JobFinder checks it daily. New openings and “we’re hiring” posts are matched automatically. No website yet? Save it as a lead with a contact and a follow-up reminder.</p>
+      <p class="lede">Set how much a company matters to you, and its openings move straight to the top of your shortlist.</p>
     </div>
     <div class="digest">
       <h3>Companies you follow</h3>
-      <p class="meta">4 followed · looked in this morning</p>
-      <div class="job"><b>Nordlys Software</b><span class="score">81</span><span class="why">New on their career page · Backend developer</span></div>
-      <div class="job"><b>Kodehuset</b><span class="score">74</span><span class="why">A "we're hiring" post on LinkedIn</span></div>
-      <div class="job"><b>Havnens Café</b><span class="score">Top</span><span class="why">A lead you added · counts as a top match</span></div>
+      <p class="meta">4 followed · checked this morning</p>
+      <div class="job"><b>Nordlys Software</b><span class="score">81</span><span class="why">New on career page · Backend developer</span></div>
+      <div class="job"><b>Kodehuset</b><span class="score">74</span><span class="why">“We’re hiring” post on LinkedIn</span></div>
+      <div class="job"><b>Havnens Café</b><span class="score">Top</span><span class="why">Saved lead · boosted to top match</span></div>
       <p class="hand">Follow up with Havnens Café on Tuesday.</p>
     </div>
   </section>
 
   <section>
-    <span class="eyebrow">Read on</span>
-    <h2 style="margin-top:12px">See it for yourself.</h2>
-    <div class="next"><a href="tour.html"><b>How it works</b><span>The scan, why a job fits, the letter and the joblog, in four steps.</span><i>Read more →</i></a><a href="screens.html"><b>Screens</b><span>Every screen of the app, one at a time.</span><i>Have a look →</i></a><a href="phone.html"><b>The phone app</b><span>Your shortlist in your pocket, over a private line.</span><i>Read more →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Is my CV sent anywhere? Is it free?</span><i>Read more →</i></a></div>
+    <span class="eyebrow">Explore</span>
+    <h2 style="margin-top:12px">See it in action.</h2>
+    <div class="next"><a href="tour.html"><b>How it works</b><span>Scanning, scoring, drafting, and Jobnet joblog in four steps.</span><i>Take the tour →</i></a><a href="screens.html"><b>Screens</b><span>The terminal dashboard and every view, one at a time.</span><i>Browse screens →</i></a><a href="phone.html"><b>Phone app</b><span>Your shortlist in your pocket, straight from your PC.</span><i>See how →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div>
   </section>
   <footer id="download">
-    <span>JobFinder · free and open source · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with help from Claude.</span>
+    <span>JobFinder · Free, open source (BSD 2-Clause) · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with Claude.</span>
     <span style="display:flex;gap:20px;flex-wrap:wrap"><a href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a><a href="https://github.com/sasin91/jobfinder">Source on GitHub</a></span>
   </footer>
 </div>

@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>The JobFinder phone app</title>
-<meta name="description" content="See your matches on the phone and send it posts to check, over a private Tailscale line straight to your PC. No server in between.">
+<title>Phone app · JobFinder</title>
+<meta name="description" content="Browse your shortlist on Android and send postings straight to your PC over a private Tailscale connection, with no cloud server in between.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#eef1ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1b24" media="(prefers-color-scheme: dark)">
-<meta property="og:title" content="The JobFinder phone app">
-<meta property="og:description" content="Finds the jobs you'd have missed, tells you why they fit, and starts the application. Free, and it runs on your own PC.">
+<meta property="og:title" content="Phone app · JobFinder">
+<meta property="og:description" content="Browse your shortlist on Android and send postings straight to your PC over a private Tailscale connection, with no cloud server in between.">
 <meta property="og:type" content="website">
-<meta property="og:image" content="media/dashboard-light.png">
+<meta property="og:image" content="https://jobfinder.sasin91.xyz/media/terminal-dashboard.png">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -85,21 +85,21 @@
       </div>
     </figure>
     <div style="display:grid;gap:16px">
-      <span class="soon">Coming soon: the Android app</span>
+      <span class="soon">Coming soon · Android</span>
       <h1>Your shortlist in your pocket. <em>Your data stays home.</em></h1>
-      <p class="lede">See today's matches on the bus, or send a post you just spotted to your PC to be checked. The phone talks straight to your PC over Tailscale, a free private network for your own devices.</p>
+      <p class="lede">Check today’s matches on the go, or share a posting straight to your PC to score. Connected directly over Tailscale, your own free private network.</p>
       <div class="whys">
-        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>Nothing in the cloud.</b><p>There's no JobFinder server. Your CV and matches never leave your PC, and the phone only asks the PC for them. Tailscale introduces the two devices but can't read what they say to each other.</p></div></div>
-        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>Works away from home.</b><p>Not just on your home Wi-Fi: wherever the phone has a connection, it can reach your PC, as long as the PC is on.</p></div></div>
-        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--clay)" stroke-width="3"/></svg><div><b>Paired with a QR code, once.</b><p>The code works one time, for five minutes. After that the phone has its own key. Lose the phone, press Remove, and the key stops working right away.</p></div></div>
-        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--clay)" stroke-width="3"/></svg><div><b>Never on the open internet.</b><p>Only your own devices can reach your PC, and only a paired phone gets an answer.</p></div></div>
+        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>No cloud server.</b><p>There is no JobFinder backend. Your CV and matches stay on your PC; Tailscale links your devices directly without reading the traffic.</p></div></div>
+        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--sage)" stroke-width="3"/></svg><div><b>Works anywhere.</b><p>Reach your PC over mobile data or any Wi-Fi, as long as your computer is on.</p></div></div>
+        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--clay)" stroke-width="3"/></svg><div><b>One-time QR pairing.</b><p>Scan a code valid for five minutes to issue a device key. Lose your phone? Click Remove to revoke it instantly.</p></div></div>
+        <div><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="var(--clay)" stroke-width="3"/></svg><div><b>Off the public internet.</b><p>Only devices on your Tailscale network can reach your PC, and only paired phones get a response.</p></div></div>
       </div>
     </div>
   </section>
 
-  <section><div class="next"><a href="tour.html"><b>How it works</b><span>The scan, why a job fits, the letter and the joblog, in four steps.</span><i>Read more →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Is my CV sent anywhere? Is it free?</span><i>Read more →</i></a></div></section>
+  <section><div class="next"><a href="tour.html"><b>How it works</b><span>Scanning, scoring, drafting, and Jobnet joblog in four steps.</span><i>Take the tour →</i></a><a href="questions.html"><b>Questions</b><span>Why not ChatGPT? Does my CV leave my PC? Is it free?</span><i>Read answers →</i></a></div></section>
   <footer id="download">
-    <span>JobFinder · free and open source · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with help from Claude.</span>
+    <span>JobFinder · Free, open source (BSD 2-Clause) · Windows 11 and Linux<br>Made by Jonas Kerwin Hansen, built with Claude.</span>
     <span style="display:flex;gap:20px;flex-wrap:wrap"><a href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download aria-label="Download JobFinder for Windows">Download</a><a href="https://github.com/sasin91/jobfinder">Source on GitHub</a></span>
   </footer>
 </div>
