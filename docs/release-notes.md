@@ -1,11 +1,11 @@
 JobFinder checks the job sites for you while your PC is on, matches each post with your CV, and starts the application. Free and open source (BSD 2-Clause).
 
-## New in 0.1.3
+## JobFinder now runs in a terminal
 
-- **Startup screen.** See JobFinder's progress while the desktop app opens.
-- **Storage and model downloads.** Choose where to keep your data and models during setup. Local model downloads continue in the background while you work through setup, with progress in the status bar.
-- **Setup progress and CV privacy.** See which setup steps are still pending from the dashboard. The dashboard and setup explain when a hosted provider, remote model server, or cloud fallback can receive your CV and profile data.
-- **Direct website downloads.** The JobFinder website offers the latest Windows and Linux builds directly and selects a download for your desktop platform when it can.
+Double-click the Windows executable to open the menu. Use the arrow keys and Enter
+to choose, F1 for dashboard help and F2 for setup. Your saved data stays in place.
+The terminal replaces the graphical interface. Keep it open for the Jobnet
+extension and paired devices. Press `t` for tasks or `d` for devices.
 
 ## Download
 

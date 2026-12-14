@@ -8,32 +8,29 @@ the scan is waiting. The widget polls locally every two seconds during a scan
 or while the card is open, and every ten seconds while idle.
 
 Use the card to start a manual scan, pause, resume or stop the active scan,
-snooze scheduled scans, view and mark notifications read, or open the desktop
+snooze scheduled scans, view and mark notifications read, or open the terminal
 Task Manager. Unread notifications also appear as a count beside the bar icon;
-clicking a notification opens its page in the desktop app and marks it read. The
-card also shows the live desktop task
+clicking a notification opens its page in the terminal app and marks it read. The
+card also shows the live terminal task
 tree for this database, including subtasks, elapsed time and pause or stop
 state. The list refreshes every two seconds while the card is open. An
 in-flight step can finish before the scan pauses. The Task Manager shortcut uses
-the desktop port saved at installation
-or the default port. Set the widget's `port` option for a custom desktop port.
+the terminal port saved at installation
+or the default port. Set the widget's `port` option for a custom terminal port.
 
-The card shows the same top three shortlisted matches as the desktop dashboard,
+The card shows the same top three shortlisted matches as the terminal dashboard,
 with company and score. Click **Open shortlist** to jump straight to the
-shortlist in the desktop app, click a job to open that match in JobFinder, use
+shortlist in the terminal app, click a job to open that match in JobFinder, use
 its web-link button to open the posting in the browser, or reject a match
 directly (with inline Undo). The shortlist is read locally and is available while
-the desktop is closed.
+the terminal is closed.
 
-On a running Omarchy session, JobFinder offers to install the widget on startup.
-In the terminal dashboard, press `i` and confirm with `y`. On the desktop, accept
-the install prompt. JobFinder adds the widget to the right side of the bar and
-configures it for the executable and database you started with. Desktop and
-terminal launches refresh app-installed widget files from the running build
-while preserving the widget's saved configuration.
+On Omarchy, press `i` on the dashboard, choose Desktop and install the widget.
+JobFinder configures it for the executable and database you started with.
+Later launches refresh the widget files while preserving its configuration.
 
 By default, the widget appears in its saved bar position while a JobFinder
-desktop window, terminal dashboard, scheduled prompt, or scheduled scan is
+terminal dashboard, scheduled prompt, or scheduled scan is
 active. It unloads when the last one ends. The bar can take up to two seconds to
 detect the change.
 
@@ -57,7 +54,7 @@ scan with scheduled origin to stop through the existing cooperative stop path.
 Completed matches remain saved. A post interrupted mid-match can be retried.
 A manual scan can start or continue during the snooze. For command-line testing,
 use `jobfinder scan --manual`, `jobfinder scan --scheduled`, or `jobfinder prompt` with
-`--database <file>`. The GUI's Scan now button starts a manual run.
+`--database <file>`. Press `m` on the dashboard to start a manual run.
 
 Scheduled systemd triggers run `jobfinder prompt` so boot/login timers ask before scanning.
 If you choose **I'll do it manually**, re-enable scheduled prompts with

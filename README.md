@@ -1,7 +1,9 @@
 # JobFinder
 
+**Find tomorrow’s job with yesterday’s interface.**
+
 JobFinder checks the job sites for you while your PC is on, matches each post with your CV, and
-starts the application: one program for Windows or Linux, in its own window, with your data in one
+starts the application: one program for Windows or Linux, with your data in one
 SQLite file on your PC. Free and open source (BSD 2-Clause). Web page:
 https://sasin91.github.io/jobfinder/
 
@@ -12,7 +14,7 @@ Take the newest [release](https://github.com/sasin91/jobfinder/releases/latest):
 keep the file where you like and double-click it. The release notes say what Windows may ask the
 first time. The rest of this README is for building and developing it.
 
-JobFinder checks for updates on launch and every six hours while open. **Settings** shows when an
+On Windows and in the Linux AppImage, JobFinder checks for updates on launch and every six hours while open. **Settings** shows when an
 update is available and lets you check manually. **Update and restart** downloads and verifies
 the release, replaces the program file, and opens JobFinder again.
 
@@ -20,9 +22,9 @@ the release, replaces the program file, and opens JobFinder again.
 
 | Folder | What |
 | --- | --- |
-| `app/` | the app (`jobfinder.exe`): the matching, the window, the database. See its README. |
+| `app/` | the app (`jobfinder.exe`): the terminal interface, matching and database. See its README. |
 | `laya-server/` | Laya on ONNX Runtime in Rust: the model the app runs in-process, and a `/v1/systemone` HTTP server |
-| `assets/` | what the app builds in: the taxonomy index, the Danish postcodes, DejaVu Sans 2.37 for the PDFs, and Figtree and Bricolage Grotesque for the window and the phone app (`fonts`) |
+| `assets/` | what the app builds in: the taxonomy index, the Danish postcodes, DejaVu Sans 2.37 for the PDFs, and Figtree and Bricolage Grotesque for the phone app (`fonts`) |
 | `extension/jobnet-joblog/` | the Jobnet extension the app ships and you load once in Edge or Chrome |
 
 ## Setting it up on Windows
@@ -44,14 +46,13 @@ The first build downloads ONNX Runtime for Laya (from cdn.pyke.io) and links it 
 
 ### Starting it
 
-    .\target\release\jobfinder.exe --desktop
+    .\target\release\jobfinder.exe
 
-On the first start the app makes an empty database, `%APPDATA%\JobFinder\jobfinder.sqlite`,
-writes the Jobnet extension next to it and opens its window on Setup. After that it opens on the
-Match screen: an alert while no AI model is in use, and a row each for the AI model, your profile,
-Laya, the job scan and the Jobnet extension, saying what is set up and going to what is missing.
-Under them are how many matches each list holds and the shortlist's best three, then the match
-form.
+Choose a data folder on first launch. The default database is
+`%APPDATA%\JobFinder\jobfinder.sqlite`. JobFinder writes the Jobnet extension
+next to the database and guides you through setup. Use the arrow keys to move
+and Enter to choose. On the dashboard press F1 for help, F2 for setup, `b`
+for your shortlist, `t` for tasks or `q` to quit.
 
 The app was called Recruiter before. On the default database, the first start of JobFinder moves
 the app's files in `%APPDATA%\Recruiter` to `%APPDATA%\JobFinder` (renaming `recruiter.sqlite`
@@ -87,9 +88,10 @@ Setup (also under Settings) guides you through six steps and remembers your plac
    remains resumable until you finish explicitly. Existing users also review
    onboarding once, with their saved models, profile, searches and matches kept.
 
-Run `jobfinder tui` to follow the same setup steps in the terminal. Press `s` to reopen
-Setup or `j` to review ranked matches. Use `--database <file>` to open a specific database.
-Setup progress and preferences are shared with the desktop app.
+Keep JobFinder running for the browser extension and paired devices. The TUI
+hosts the extension on loopback port 8765 and the device API on 8766. Press
+`i` for integrations or `d` for paired devices. Use `--database <file>` for a
+specific database.
 
 **Evaluate again** in Models refreshes hardware and fit estimates without changing
 assignments or downloading anything. **Run local check** loads the assigned downloaded
@@ -193,8 +195,8 @@ Linux), then delete the file. The cleanup lists what the app keeps outside its f
 removing it: the job scan's schedule, any API keys still left in Credential Manager (or the keyring)
 from before they moved into the database, and the Jobnet extension's files, llama.cpp and Laya next to the database. It then asks separately whether
 to delete the database too, with its key file and the keys sealed in it (no unless you type y), and says that the extension itself is removed
-in Edge. Give it `--database` for a database elsewhere. When it can't start (the port is taken, the database can't be opened), a small
-window says why.
+in Edge. Give it `--database` for a database elsewhere. When it can't start (the port is taken, the database can't be opened), the terminal
+shows the error.
 
 ### On Linux (and WSL)
 
@@ -231,7 +233,7 @@ What the app says in its console is kept too. On Windows it goes to `jobfinder.l
 database (`%APPDATA%\JobFinder\jobfinder.log`), which moves to `jobfinder.old.log` once it passes
 5 MB. On Linux it goes to the systemd journal: `journalctl --user -t jobfinder` (add `-f` to
 follow it). The job scan's timer logs there too, under `jobfinder-scan.service`. Starting the app
-again on the same database opens the one that runs.
+again on the same database routes requests to the running terminal.
 
 ### Starting it at login
 
@@ -241,13 +243,13 @@ In Task Scheduler, create a task that runs at log on:
   `<repo>\app\target\release\jobfinder.exe` with argument `prompt` (it exits silently if a scan
   ran within 24 hours, is snoozed, or is set to manual-only; re-enable with
   `jobfinder.exe schedule --enable`).
-- To open the desktop window at log on, run `<repo>\app\target\release\jobfinder.exe --desktop`
+- To open the terminal dashboard at log on, run `<repo>\app\target\release\jobfinder.exe`
   (with `--laya ...` or `--llama ...` if you use them).
 
 ## Developing
 
-One command, on Windows and Linux alike, builds the app, opens its window, and rebuilds and
-restarts it on every change (the window opens again):
+One command, on Windows and Linux alike, builds the app, opens the terminal dashboard and
+restarts it on every change:
 
     cd app
     cargo dev
@@ -257,13 +259,13 @@ It needs [watchexec](https://github.com/watchexec/watchexec) once:
 
 - `cargo dev` is an alias (`app/.cargo/config.toml`) for the small program in `app/xtask/`, the
   usual Rust stand-in for npm or Composer scripts. It runs watchexec, which runs a debug build
-  (`cargo run -- --desktop`).
+  (`cargo run -- tui`).
 - A change to `src/`, `queries/`, `migrations/`, `.sqlx/`, `Cargo.toml`, `../assets/`,
   `../extension/` or `../laya-server/src/` restarts it, as soon as it is built.
 - It uses your real database unless you give it another, for example
   `cargo dev --database $env:TEMP\jobfinder-dev.sqlite` (or `/tmp/jobfinder-dev.sqlite` on
-  Linux). Other `jobfinder` options go on to the app the same way, and `--port 8766` runs it
-  beside a running release build (the Jobnet extension only talks to 8765).
+  Linux). Other `jobfinder` options go on to the app the same way, and `--port 8767` runs it
+  beside a running release build (the Jobnet extension uses 8765 and only one process can serve devices on 8766).
 
 Stop it with Ctrl+C.
 
@@ -283,12 +285,9 @@ With a real key saved on Language models, check these by hand after a change:
       database with a scheduled scan. It lists it, removes it on y (the task is gone from Task
       Scheduler), and keeps the database and its key file unless the second question gets a y.
       With the app open it refuses.
-- [ ] **The Match screen and Setup:** start with `--database` naming a new file. The window
-      opens on Setup, which suggests the app's own model on a PC with a good graphics card, else
-      an OpenAI key. Set one up and land back on Setup; read a PDF CV into the profile; pick how
-      often to check for new jobs, and `JobFinder\Job scan` shows in Task Scheduler (run it once:
-      no console window opens). Finish: the Match screen has no alert, the rows say which model
-      and whose profile, and the match form has the CV filled in.
+- [ ] **Setup and dashboard** — start with `--database` naming a new file.
+      Choose your AI model, read a PDF CV into the profile, save a search
+      and choose a schedule. Check the dashboard and reopen setup with F2.
 - [ ] **The job scan on the local model:** with the app's own model (or any key but OpenAI's)
       picked for evaluating job posts, make a job search under Job searches, and press Scan now.
       The search lists posts from jobnet.dk and jobindex.dk, matched. Add thehub.io to its Sites
@@ -297,7 +296,7 @@ With a real key saved on Language models, check these by hand after a change:
       JavaScript. Edge (or Chrome) reads it headless in the background, and the post is matched;
       `jobfinder.log` says so if no browser was found.
 - [ ] **The job scan:** with your OpenAI key picked for evaluating job posts, make a job search
-      under Job searches, then press Scan now on the Match screen. The Job scan row says
+      under Job searches, then press `m` on the dashboard. The Job scan row says
       "Scanning now", and after a few minutes the last scan's result; the search lists the posts it
       found, matched, with a tailored résumé and application from its score up. Run
       `jobfinder.exe scan` right after: it says every search was scanned less than an hour ago.
@@ -336,7 +335,7 @@ With a real key saved on Language models, check these by hand after a change:
       longer has `JobFinder` entries for that database.
 - [ ] **Errors:** rename `jobfinder.sqlite-key` away (the app makes a new one), or switch a use
       off, and try a match.
-      The window says why and goes to Language models, and `jobfinder.log` logs it.
+      The terminal says why and goes to Language models, and `jobfinder.log` logs it.
 - [ ] **Nothing else on 8765:** http://127.0.0.1:8765/match in a browser says the app has no
       web pages.
 

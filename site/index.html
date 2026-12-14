@@ -37,31 +37,32 @@
   <!-- Hero: A2 type, A5 drawing -->
   <div class="hero split">
     <div class="stack">
-      <h1>Job hunting, <em>without the grind.</em></h1>
-      <p class="lede">JobFinder checks the job sites for you while your PC is on, picks out the few that fit your CV, and starts the application.</p>
+      <h1>Find tomorrow’s job <em>with yesterday’s interface.</em></h1>
+      <p class="lede">JobFinder checks job sites, ranks openings against your CV and starts your application. The next Windows release opens straight into a DOS-inspired menu. Just double-click and use the arrow keys.</p>
       <a id="desktop-downloads" class="btn" href="https://github.com/sasin91/jobfinder/releases/latest/download/jobfinder.exe" data-desktop-download>Download for Windows</a>
       <p class="small">Completely free, and runs locally while staying out of your way. No AI subscription required.<br>Also available for <a href="https://github.com/sasin91/jobfinder/releases/latest/download/JobFinder-x86_64.AppImage" data-other-desktop-download>Linux (AppImage)</a>. Nothing to install. <a href="omarchy.html" hreflang="da">See the Omarchy demo</a>.</p>
     </div>
-    <svg viewBox="0 0 400 300" role="img" aria-label="A drawing of a mug of coffee beside a laptop showing three job cards">
-      <rect width="400" height="300" rx="24" fill="var(--wash)"/>
-      <rect x="20" y="226" width="360" height="12" rx="6" fill="var(--line)"/>
-      <rect x="96" y="70" width="210" height="140" rx="10" fill="var(--ink)"/>
-      <rect x="106" y="80" width="190" height="120" rx="5" fill="var(--paper)"/>
-      <rect x="80" y="210" width="242" height="16" rx="5" fill="var(--soft)"/>
-      <rect x="118" y="92" width="166" height="28" rx="6" fill="var(--bg)"/>
-      <rect x="126" y="101" width="70" height="10" rx="3" fill="var(--sage)"/>
-      <circle cx="268" cy="106" r="9" fill="var(--sage)"/>
-      <rect x="118" y="126" width="166" height="28" rx="6" fill="var(--bg)"/>
-      <rect x="126" y="135" width="88" height="10" rx="3" fill="var(--sage)"/>
-      <circle cx="268" cy="140" r="9" fill="var(--sage)"/>
-      <rect x="118" y="160" width="166" height="28" rx="6" fill="var(--bg)"/>
-      <rect x="126" y="169" width="60" height="10" rx="3" fill="var(--clay)"/>
-      <circle cx="268" cy="174" r="9" fill="var(--clay)"/>
-      <rect x="318" y="168" width="44" height="58" rx="8" fill="var(--clay)"/>
-      <path d="M362 182 q18 0 18 14 q0 14 -18 14" fill="none" stroke="var(--clay)" stroke-width="7" stroke-linecap="round"/>
-      <path d="M332 158 q-6 -10 0 -20 M346 158 q-6 -10 0 -20" fill="none" stroke="var(--soft)" stroke-width="3" stroke-linecap="round"/>
-      <path d="M40 226 q4 -40 24 -60 q6 22 -4 60 z" fill="var(--sage)"/>
-      <path d="M58 226 q16 -30 40 -38 q-8 24 -26 38 z" fill="var(--sage)" opacity=".7"/>
+    <svg viewBox="0 0 400 300" role="img" aria-label="JobFinder terminal concept with a striped sunset over a neon grid and keyboard shortcuts">
+      <defs>
+        <linearGradient id="sky" x2="0" y2="1">
+          <stop stop-color="#110f2b"/><stop offset="1" stop-color="#612066"/>
+        </linearGradient>
+        <linearGradient id="sun" x2="0" y2="1">
+          <stop stop-color="#ffdc81"/><stop offset="1" stop-color="#ff4caa"/>
+        </linearGradient>
+        <clipPath id="bands">
+          <path d="M120 32h160v65H120z M120 101h160v13H120z M120 120h160v10H120z M120 137h160v7H120z M120 152h160v5H120z"/>
+        </clipPath>
+      </defs>
+      <rect width="400" height="300" rx="20" fill="#110f2b"/>
+      <path d="M0 160V20Q0 0 20 0H380Q400 0 400 20V160Z" fill="url(#sky)"/>
+      <circle cx="200" cy="111" r="68" fill="url(#sun)" clip-path="url(#bands)"/>
+      <path d="M0 160H400M0 166H400M0 178H400M0 200H400M0 237H400M200 160V237M150 160L40 237M175 160L120 237M225 160L280 237M250 160L360 237M125 160L0 218M275 160L400 218" stroke="#81378f" fill="none"/>
+      <path d="M42 54h12m-6-6v12m285 24h10m-5-5v10M95 112h8m-4-4v8" stroke="#ffdc81" stroke-width="2"/>
+      <g text-anchor="middle" font-family="monospace" font-weight="bold">
+        <text x="200" y="214" font-size="52" letter-spacing="3" stroke="#110f2b" stroke-width="7" paint-order="stroke" fill="#ff9e5f">JOB<tspan fill="#ff6eb8">FINDER</tspan></text>
+        <text x="200" y="274" font-size="16" fill="#e7e3ff"><tspan fill="#5ee9ff">F1</tspan> Help   ·   <tspan fill="#5ee9ff">F2</tspan> Setup   ·   <tspan fill="#5ee9ff">d</tspan> Devices</text>
+      </g>
     </svg>
   </div>
 
