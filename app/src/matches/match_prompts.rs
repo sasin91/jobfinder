@@ -70,7 +70,7 @@ A language requirement is about the languages the candidate speaks, judged from 
 - "partial" when the CV gives it at a lower level than asked, or the line names a closely related language the candidate could work in (Norwegian or Swedish for Danish),
 - "missing" otherwise: a language is no skill to infer, and Danish is no Finnish.
 
-Be strict: a guess is "missing". For each met or partial qualification, evidence is one brief verbatim excerpt in the CV's original language. Copy it exactly, without a preamble, translation or ellipsis. For location and language, use the candidate information given above the CV. Leave evidence empty when missing. reason is one short sentence in English."#;
+Be strict: a guess is "missing". For each met or partial qualification, evidence must be a short verbatim substring copied directly from the CV text below — no surrounding quotes, bullets, preamble, translation, paraphrase, or ellipsis. For location and language, use the candidate information given above the CV. Leave evidence empty when missing. reason is one short sentence in English."#;
 
 /// The longest answer each read may write, in tokens: about twice the longest a local model wrote
 /// for it in the model bake-off, so one that repeats a list until its context is full stops in a
@@ -354,7 +354,10 @@ fn judge_schema() -> Value {
                     "properties": {
                         "id": { "type": "string" },
                         "verdict": { "type": "string", "enum": ["met", "partial", "missing"] },
-                        "evidence": { "type": "string" },
+                        "evidence": {
+                            "type": "string",
+                            "description": "Short verbatim substring copied directly from the CV text below (no quotes, bullets, preamble, or ellipsis); empty string when verdict is missing."
+                        },
                         "reason": { "type": "string" },
                     },
                 },

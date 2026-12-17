@@ -72,11 +72,22 @@ fn finished(report: &ScanReport) -> Option<Notice> {
         1 => "Job scan: 1 new post".to_string(),
         new => format!("Job scan: {new} new posts"),
     };
+    let link = if report.posts_new > 0 && !report.run_ids.is_empty() {
+        let ids = report
+            .run_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("job_scan/posts?runs={ids}")
+    } else {
+        SEARCHES_LINK.to_string()
+    };
     Some(Notice {
         kind: Kind::ScanFinished,
         title,
         text: report.summary(),
-        link: SEARCHES_LINK.to_string(),
+        link,
         pops_up: report.posts_new > 0,
     })
 }
@@ -118,17 +129,23 @@ mod tests {
 
     #[test]
     fn a_scan_with_new_posts_pops_up() {
-        let notices = scan_ended(&Ok(report(2, 5)));
+        let mut r = report(2, 5);
+        r.run_ids = vec![11, 12];
+        let notices = scan_ended(&Ok(r));
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, Kind::ScanFinished);
         assert_eq!(notices[0].title, "Job scan: 5 new posts");
+        assert_eq!(notices[0].link, "job_scan/posts?runs=11,12");
         assert!(notices[0].pops_up);
     }
 
     #[test]
     fn a_scan_with_nothing_new_is_only_kept_for_the_bell() {
-        let notices = scan_ended(&Ok(report(2, 0)));
+        let mut r = report(2, 0);
+        r.run_ids = vec![11, 12];
+        let notices = scan_ended(&Ok(r));
         assert_eq!(notices[0].title, "Job scan: nothing new");
+        assert_eq!(notices[0].link, "job_scan");
         assert!(!notices[0].pops_up);
     }
 

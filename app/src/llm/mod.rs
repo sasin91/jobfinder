@@ -16,6 +16,7 @@ pub mod billing;
 pub mod llm_exception;
 pub mod llm_response;
 pub mod openai;
+pub(crate) mod stream_format;
 pub mod transcript;
 
 use std::error::Error as _;

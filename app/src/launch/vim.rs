@@ -315,6 +315,7 @@ Dashboard shortcuts
   m                        Start manual scan
   z                        Snooze scheduled scans (1h)
   t                        Task Manager (p pause · x stop · o/l link · h/Esc back)
+  v                        Live AI output modal (scroll, follow, copy, switch jobs)
   M                        Language & local models
   w                        Writing & profile
   x                        Taxonomy

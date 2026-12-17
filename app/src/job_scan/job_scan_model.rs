@@ -2,7 +2,9 @@
 //! they found (scanned_job_posts), as recruiter's Job_scan_model reads and writes them. There is
 //! one local user, so nothing here takes a user id.
 
-use sqlx::SqlitePool;
+use std::collections::HashSet;
+
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use super::job_search_rules::{self, MAX_ERROR, MAX_FIELD, MAX_URL};
 use crate::companies::company_model;
@@ -109,6 +111,27 @@ pub struct Run {
     pub posts_found: i64,
     pub posts_new: i64,
     pub error: String,
+}
+
+/// Summary of one search's run within a scan, for the scan posts view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanRunSummary {
+    pub id: i64,
+    pub job_search_id: i64,
+    pub search_name: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub posts_found: i64,
+    pub posts_new: i64,
+    pub error: String,
+}
+
+/// A post found during one or more scan runs, together with the search that found it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanPost {
+    pub job_search_id: i64,
+    pub search_name: String,
+    pub post: FoundPost,
 }
 
 /// What a search's scans cost over a while.
@@ -796,6 +819,157 @@ pub async fn active_count(db: &SqlitePool) -> sqlx::Result<i64> {
         .await
 }
 
+/// Summaries for a set of scan run ids, in chronological order.
+pub async fn runs_by_ids(db: &SqlitePool, run_ids: &[i64]) -> sqlx::Result<Vec<ScanRunSummary>> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT r.id, r.job_search_id, s.name, r.started_at, r.finished_at, \
+                r.posts_found, r.posts_new, r.error \
+         FROM job_search_runs r \
+         JOIN job_searches s ON s.id = r.job_search_id \
+         WHERE r.id IN (",
+    );
+    {
+        let mut separated = qb.separated(", ");
+        for id in run_ids {
+            separated.push_bind(*id);
+        }
+    }
+    qb.push(") ORDER BY r.started_at ASC, r.id ASC");
+
+    let rows = qb.build().fetch_all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ScanRunSummary {
+            id: row.get(0),
+            job_search_id: row.get(1),
+            search_name: row.get(2),
+            started_at: row.get(3),
+            finished_at: row.get(4),
+            posts_found: row.get(5),
+            posts_new: row.get(6),
+            error: row.get(7),
+        })
+        .collect())
+}
+
+/// All posts discovered across a set of scan runs, best match score first.
+pub async fn posts_for_runs(db: &SqlitePool, run_ids: &[i64], dismissed: bool) -> sqlx::Result<Vec<ScanPost>> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dismissed_flag = i64::from(dismissed);
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT p.id, p.job_search_id, s.name, p.url, p.title, p.company, p.location, \
+                p.status, p.error, p.found_at, p.match_id, m.score, m.tag, \
+                EXISTS ( \
+                  SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id \
+                  WHERE md.match_id = p.match_id AND d.kind = 'application' \
+                ), \
+                EXISTS ( \
+                  SELECT 1 FROM match_documents md JOIN documents d ON d.id = md.document_id \
+                  WHERE md.match_id = p.match_id AND d.kind = 'resume' \
+                ), \
+                ( \
+                  SELECT i.text FROM match_items i \
+                  WHERE i.match_id = m.id \
+                    AND i.criterion IN ('location', 'language', 'level') \
+                    AND i.verdict = 'missing' \
+                  ORDER BY i.sort_order LIMIT 1 \
+                ) \
+         FROM scanned_job_posts p \
+         JOIN job_searches s ON s.id = p.job_search_id \
+         LEFT JOIN matches m ON m.id = p.match_id \
+         WHERE p.job_search_run_id IN (",
+    );
+    {
+        let mut separated = qb.separated(", ");
+        for id in run_ids {
+            separated.push_bind(*id);
+        }
+    }
+    qb.push(") AND (");
+    qb.push_bind(dismissed_flag);
+    qb.push(" = 1 OR p.status <> 'dismissed') ORDER BY COALESCE(m.ranking_score, m.score, ");
+    qb.push_bind(NO_SCORE);
+    qb.push(") DESC, p.found_at DESC, p.id DESC");
+
+    let rows = qb.build().fetch_all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ScanPost {
+            job_search_id: row.get(1),
+            search_name: row.get(2),
+            post: FoundPost {
+                id: row.get(0),
+                url: row.get(3),
+                title: row.get(4),
+                company: row.get(5),
+                location: row.get(6),
+                status: row.get(7),
+                error: row.get(8),
+                found_at: row.get(9),
+                match_id: row.get(10),
+                score: row.get(11),
+                tag: row.get(12),
+                has_application: row.get::<i64, _>(13) != 0,
+                has_resume: row.get::<i64, _>(14) != 0,
+                missed_disqualifier: row.get(15),
+            },
+        })
+        .collect())
+}
+
+/// Finds the `job_search_runs` belonging to a scan that finished at `ended_at` (after an
+/// optional previous scan notification at `after`), used for older scan notifications that
+/// predate explicit `job_scan/posts?runs=...` links.
+pub async fn run_ids_around(db: &SqlitePool, ended_at: i64, after: Option<i64>) -> sqlx::Result<Vec<i64>> {
+    const MAX_GAP_SECONDS: i64 = 4 * 3600;
+    const MAX_LOOKBACK_SECONDS: i64 = 24 * 3600;
+
+    let rows = sqlx::query(
+        "SELECT id, job_search_id, started_at, finished_at \
+         FROM job_search_runs \
+         WHERE started_at <= ?1 AND (?2 IS NULL OR started_at > ?2) \
+         ORDER BY started_at DESC, id DESC",
+    )
+    .bind(ended_at)
+    .bind(after)
+    .fetch_all(db)
+    .await?;
+
+    let mut ids = Vec::new();
+    let mut seen_searches = HashSet::new();
+    let mut last_started: Option<i64> = None;
+
+    for row in rows {
+        let id: i64 = row.get(0);
+        let search_id: i64 = row.get(1);
+        let started_at: i64 = row.get(2);
+        let finished_at: Option<i64> = row.get(3);
+        let row_end = finished_at.unwrap_or(started_at);
+
+        // Each search runs at most once per scan; a duplicate means we stepped into an earlier scan.
+        if !seen_searches.insert(search_id) {
+            break;
+        }
+        if let Some(prev_start) = last_started {
+            if prev_start.saturating_sub(row_end) > MAX_GAP_SECONDS {
+                break;
+            }
+        } else if ended_at.saturating_sub(row_end) > MAX_LOOKBACK_SECONDS {
+            break;
+        }
+        ids.push(id);
+        last_started = Some(started_at);
+    }
+
+    ids.reverse();
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,5 +1109,136 @@ mod tests {
         let last = last_run(&db, None).await.unwrap().unwrap();
         assert_eq!((last.finished_at, last.error.as_str()), (Some(4700), "Stopped."));
         assert_eq!(stop_unfinished_runs(&db, "Stopped.", 4800).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn posts_for_runs_and_run_ids_around_group_one_scans_posts() {
+        let db = db::open_in_memory().await.unwrap();
+        let backend = save(&db, 0, &fields("Backend"), 100).await.unwrap();
+        let platform = save(&db, 0, &fields("Platform"), 100).await.unwrap();
+
+        // Scan 1 across both searches (t = 1000..1050, notified at 1100).
+        let r1 = start_run(&db, backend, 0, 1000).await.unwrap().unwrap();
+        let p1 = add_post(
+            &db,
+            backend,
+            Some(r1),
+            &NewPost {
+                url: "https://example.com/old-1",
+                title: "Old Backend",
+                company: "OldCo",
+                location: "Aarhus",
+            },
+            1010,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        finish_run(
+            &db,
+            r1,
+            &RunEnd { posts_found: 5, posts_new: 1, ..RunEnd::default() },
+            1020,
+        )
+        .await
+        .unwrap();
+
+        let r2 = start_run(&db, platform, 0, 1030).await.unwrap().unwrap();
+        finish_run(
+            &db,
+            r2,
+            &RunEnd { posts_found: 4, posts_new: 0, ..RunEnd::default() },
+            1050,
+        )
+        .await
+        .unwrap();
+
+        // Scan 2 across both searches (t = 5000..5060, notified at 5100).
+        let r3 = start_run(&db, backend, 5000 - 1800, 5000).await.unwrap().unwrap();
+        let p2 = add_post(
+            &db,
+            backend,
+            Some(r3),
+            &NewPost {
+                url: "https://example.com/new-1",
+                title: "New Backend",
+                company: "Acme",
+                location: "Odense",
+            },
+            5010,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let p3 = add_post(
+            &db,
+            backend,
+            Some(r3),
+            &NewPost {
+                url: "https://example.com/new-2",
+                title: "Dismissed Backend",
+                company: "Acme",
+                location: "Odense",
+            },
+            5015,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        dismiss(&db, p3, false).await.unwrap();
+        finish_run(
+            &db,
+            r3,
+            &RunEnd { posts_found: 10, posts_new: 2, ..RunEnd::default() },
+            5020,
+        )
+        .await
+        .unwrap();
+
+        let r4 = start_run(&db, platform, 5030 - 1800, 5030).await.unwrap().unwrap();
+        let p4 = add_post(
+            &db,
+            platform,
+            Some(r4),
+            &NewPost {
+                url: "https://example.com/new-3",
+                title: "New Platform",
+                company: "Beta",
+                location: "Copenhagen",
+            },
+            5040,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        finish_run(
+            &db,
+            r4,
+            &RunEnd { posts_found: 8, posts_new: 1, ..RunEnd::default() },
+            5060,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run_ids_around(&db, 5100, Some(1100)).await.unwrap(), vec![r3, r4]);
+        // Even without an explicit lower bound, duplicate job_search_id stops before Scan 1.
+        assert_eq!(run_ids_around(&db, 5100, None).await.unwrap(), vec![r3, r4]);
+        assert_eq!(run_ids_around(&db, 1100, None).await.unwrap(), vec![r1, r2]);
+
+        let summaries = runs_by_ids(&db, &[r3, r4]).await.unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].search_name, "Backend");
+        assert_eq!(summaries[1].search_name, "Platform");
+
+        let active_posts = posts_for_runs(&db, &[r3, r4], false).await.unwrap();
+        let active_ids: Vec<i64> = active_posts.iter().map(|p| p.post.id).collect();
+        assert_eq!(active_ids.len(), 2);
+        assert!(active_ids.contains(&p2));
+        assert!(active_ids.contains(&p4));
+        assert!(!active_ids.contains(&p1));
+        assert!(!active_ids.contains(&p3));
+
+        let all_posts = posts_for_runs(&db, &[r3, r4], true).await.unwrap();
+        assert_eq!(all_posts.len(), 3);
     }
 }

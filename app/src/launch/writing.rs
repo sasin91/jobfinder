@@ -9,7 +9,8 @@ use jobfinder::llm_jobs::{self, JobKey, JobOutcome, JobPayload, StartOutcome};
 use jobfinder::matches::document_box::APPLICATION;
 use jobfinder::matches::document_writer::{WritingPreference, WritingPreferences};
 use jobfinder::matches::{llm_key, match_service};
-use jobfinder::profile;
+use jobfinder::preferences;
+use jobfinder::profile::{self, profile_model};
 use jobfinder::setup::setup_steps;
 use jobfinder::task_manager::running_work::{Stopped, WorkKind};
 
@@ -116,6 +117,7 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
             EditStyle,
             ClearStyle,
             StyleWizard,
+            EditProfileDataset,
             ViewProfile,
             ImportCvFile,
             EditYears,
@@ -146,6 +148,10 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
             options.push(Choice::new(Pick::ClearStyle, "Clear Writing style profile"));
         }
         if profile_text.is_some() {
+            options.push(Choice::new(
+                Pick::EditProfileDataset,
+                "Edit CV dataset (add skills, languages, certs, bullets, about)…",
+            ));
             options.push(Choice::new(Pick::ViewProfile, "Read extracted CV profile"));
         }
         if cv_info.can_read {
@@ -212,6 +218,11 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
             Ok(Pick::StyleWizard) => {
                 if let Some((tone, msg)) = Box::pin(style_wizard(context)).await? {
                     notice = Some((tone, msg));
+                }
+            }
+            Ok(Pick::EditProfileDataset) => {
+                if let Some(msg) = Box::pin(edit_profile_dataset(context)).await? {
+                    notice = Some((Tone::Ok, msg));
                 }
             }
             Ok(Pick::ViewProfile) => {
@@ -302,6 +313,332 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
                             Err(err) => notice = Some((Tone::Err, err.message)),
                         }
                     }
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
+/// Interactive CV profile dataset editor: add/remove skills, languages, certificates,
+/// append bullets to experience/project entries, or edit the About summary.
+async fn edit_profile_dataset(context: &Context) -> Result<Option<String>, String> {
+    let mut notice: Option<(Tone, String)> = None;
+    let mut changed = false;
+
+    loop {
+        let skills = profile_model::list_lines(context.db(), "skill")
+            .await
+            .map_err(|e| e.to_string())?;
+        let languages = profile_model::list_lines(context.db(), "language")
+            .await
+            .map_err(|e| e.to_string())?;
+        let certs = profile_model::list_lines(context.db(), "certificate")
+            .await
+            .map_err(|e| e.to_string())?;
+        let entries = profile_model::list_entries(context.db())
+            .await
+            .map_err(|e| e.to_string())?;
+        let contact = profile::contact(context.db()).await.map_err(|e| e.to_string())?;
+        let about = contact.as_ref().map(|c| c.about.clone()).unwrap_or_default();
+
+        ui::draw_banner(Some("CV profile dataset"));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+
+        let preview = |rows: &[(i64, String)]| -> String {
+            if rows.is_empty() {
+                "None".into()
+            } else {
+                let joined = rows
+                    .iter()
+                    .take(8)
+                    .map(|(_, t)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if rows.len() > 8 {
+                    format!("{} (+{} more)", ui::fit_width(&joined, 56), rows.len() - 8)
+                } else {
+                    ui::fit_width(&joined, 66)
+                }
+            }
+        };
+        let total_bullets: usize = entries.iter().map(|e| e.bullets.len()).sum();
+        ui::kv_table(&[
+            (&format!("Skills ({})", skills.len()), preview(&skills), Tone::Bright),
+            (&format!("Languages ({})", languages.len()), preview(&languages), Tone::Normal),
+            (&format!("Certificates ({})", certs.len()), preview(&certs), Tone::Normal),
+            (
+                "Experience / entries",
+                format!("{} entries · {} bullets", entries.len(), total_bullets),
+                Tone::Normal,
+            ),
+            (
+                "About summary",
+                if about.trim().is_empty() {
+                    "(empty)".into()
+                } else {
+                    ui::fit_width(about.trim(), 66)
+                },
+                Tone::Muted,
+            ),
+        ]);
+        println!();
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            AddSkillsQuick,
+            AddSkillsEditor,
+            AddLanguages,
+            AddCertificates,
+            AddEntryBullets,
+            EditAbout,
+            RemoveSkills,
+            RemoveLanguages,
+            RemoveCertificates,
+            ViewFull,
+            Back,
+        }
+
+        let mut options = vec![
+            Choice::new(Pick::AddSkillsQuick, "+ Add skills (comma-separated)…"),
+            Choice::new(Pick::AddSkillsEditor, "+ Bulk-add skills in editor…"),
+            Choice::new(Pick::AddLanguages, "+ Add languages…"),
+            Choice::new(Pick::AddCertificates, "+ Add certificates…"),
+        ];
+        if !entries.is_empty() {
+            options.push(Choice::new(
+                Pick::AddEntryBullets,
+                "+ Add experience / project bullets…",
+            ));
+        }
+        options.push(Choice::new(Pick::EditAbout, "Edit About summary in editor…"));
+        if !skills.is_empty() {
+            options.push(Choice::new(
+                Pick::RemoveSkills,
+                format!("Remove skills ({})…", skills.len()),
+            ));
+        }
+        if !languages.is_empty() {
+            options.push(Choice::new(
+                Pick::RemoveLanguages,
+                format!("Remove languages ({})…", languages.len()),
+            ));
+        }
+        if !certs.is_empty() {
+            options.push(Choice::new(
+                Pick::RemoveCertificates,
+                format!("Remove certificates ({})…", certs.len()),
+            ));
+        }
+        options.push(Choice::new(Pick::ViewFull, "Read full CV profile (as matched)"));
+        options.push(Choice::new(Pick::Back, "← Back to Writing & Profile"));
+
+        match ui::choose("CV profile dataset", &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => {
+                return Ok(changed.then(|| "CV profile dataset updated.".into()));
+            }
+            Ok(Pick::AddSkillsQuick) => {
+                if let Ok(typed) = ui::input(
+                    "Skills to add (comma-separated)",
+                    "e.g. MySQL, Redis, SOLID principles, webhooks, transactions",
+                    "",
+                    false,
+                ) {
+                    let items = profile_model::parse_list_items(&typed);
+                    let added = profile_model::add_lines(context.db(), "skill", &items)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if added > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Added {added} skill(s) to your CV profile.")));
+                    } else {
+                        notice = Some((Tone::Muted, "No new skills added (empty or already present).".into()));
+                    }
+                }
+            }
+            Ok(Pick::AddSkillsEditor) => {
+                let editor = preferences::preferred_editor(context.db()).await;
+                let template = "# Enter skills to add (one per line or comma-separated). Lines starting with # are ignored.\n";
+                if let Ok(edited) = ui::edit_in_editor_with(template, ".txt", Some(&editor)) {
+                    let body: String = edited
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with('#'))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let items = profile_model::parse_list_items(&body);
+                    let added = profile_model::add_lines(context.db(), "skill", &items)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if added > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Added {added} skill(s) to your CV profile.")));
+                    } else {
+                        notice = Some((Tone::Muted, "No new skills added.".into()));
+                    }
+                }
+            }
+            Ok(Pick::AddLanguages) => {
+                if let Ok(typed) = ui::input(
+                    "Languages to add (comma-separated)",
+                    "e.g. Danish (native), English (fluent)",
+                    "",
+                    false,
+                ) {
+                    let items = profile_model::parse_list_items(&typed);
+                    let added = profile_model::add_lines(context.db(), "language", &items)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if added > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Added {added} language(s) to your CV profile.")));
+                    } else {
+                        notice = Some((Tone::Muted, "No new languages added.".into()));
+                    }
+                }
+            }
+            Ok(Pick::AddCertificates) => {
+                if let Ok(typed) = ui::input(
+                    "Certificates to add (comma-separated)",
+                    "e.g. AWS Solutions Architect, CKA",
+                    "",
+                    false,
+                ) {
+                    let items = profile_model::parse_list_items(&typed);
+                    let added = profile_model::add_lines(context.db(), "certificate", &items)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if added > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Added {added} certificate(s) to your CV profile.")));
+                    } else {
+                        notice = Some((Tone::Muted, "No new certificates added.".into()));
+                    }
+                }
+            }
+            Ok(Pick::AddEntryBullets) => {
+                let mut entry_choices: Vec<Choice<Option<usize>>> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let org = if e.organisation.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", e.organisation)
+                        };
+                        Choice::new(
+                            Some(i),
+                            format!("[{}] {}{} ({} bullets)", e.section, e.title, org, e.bullets.len()),
+                        )
+                    })
+                    .collect();
+                entry_choices.push(Choice::new(None, "← Cancel"));
+                if let Ok(Some(idx)) = ui::choose("Choose an entry to add bullets to", &entry_choices, Some(0)) {
+                    let entry = &entries[idx];
+                    let editor = preferences::preferred_editor(context.db()).await;
+                    let mut initial = format!(
+                        "# Add one bullet per line for: {} ({})\n# Lines starting with # are ignored.\n",
+                        entry.title, entry.organisation
+                    );
+                    if !entry.bullets.is_empty() {
+                        initial.push_str("# Existing bullets:\n");
+                        for b in &entry.bullets {
+                            initial.push_str(&format!("# - {b}\n"));
+                        }
+                    }
+                    if let Ok(edited) = ui::edit_in_editor_with(&initial, ".txt", Some(&editor)) {
+                        let body: String = edited
+                            .lines()
+                            .filter(|l| !l.trim_start().starts_with('#'))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let bullets = profile_model::parse_bullet_lines(&body);
+                        let added = profile_model::add_entry_bullets(context.db(), entry.id, &bullets)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if added > 0 {
+                            changed = true;
+                            notice = Some((
+                                Tone::Ok,
+                                format!("Added {added} bullet(s) to {}.", entry.title),
+                            ));
+                        } else {
+                            notice = Some((Tone::Muted, "No new bullets added.".into()));
+                        }
+                    }
+                }
+            }
+            Ok(Pick::EditAbout) => {
+                let editor = preferences::preferred_editor(context.db()).await;
+                if let Ok(edited) = ui::edit_in_editor_with(&about, ".txt", Some(&editor))
+                    && edited.trim() != about.trim()
+                {
+                    profile_model::update_about(context.db(), &edited)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    changed = true;
+                    notice = Some((Tone::Ok, "Updated About summary.".into()));
+                }
+            }
+            Ok(Pick::RemoveSkills) => {
+                let choices: Vec<Choice<i64>> = skills
+                    .iter()
+                    .map(|(id, text)| Choice::new(*id, text.clone()))
+                    .collect();
+                if let Ok(ids) = ui::choose_many("Select skills to remove", &choices, &[])
+                    && !ids.is_empty()
+                {
+                    let removed = profile_model::remove_lines(context.db(), &ids)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if removed > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Removed {removed} skill(s).")));
+                    }
+                }
+            }
+            Ok(Pick::RemoveLanguages) => {
+                let choices: Vec<Choice<i64>> = languages
+                    .iter()
+                    .map(|(id, text)| Choice::new(*id, text.clone()))
+                    .collect();
+                if let Ok(ids) = ui::choose_many("Select languages to remove", &choices, &[])
+                    && !ids.is_empty()
+                {
+                    let removed = profile_model::remove_lines(context.db(), &ids)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if removed > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Removed {removed} language(s).")));
+                    }
+                }
+            }
+            Ok(Pick::RemoveCertificates) => {
+                let choices: Vec<Choice<i64>> = certs
+                    .iter()
+                    .map(|(id, text)| Choice::new(*id, text.clone()))
+                    .collect();
+                if let Ok(ids) = ui::choose_many("Select certificates to remove", &choices, &[])
+                    && !ids.is_empty()
+                {
+                    let removed = profile_model::remove_lines(context.db(), &ids)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if removed > 0 {
+                        changed = true;
+                        notice = Some((Tone::Ok, format!("Removed {removed} certificate(s).")));
+                    }
+                }
+            }
+            Ok(Pick::ViewFull) => {
+                if let Some(text) = profile::text_for_user(context.db())
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    let _ = ui::pager("CV profile (as matched)", &text);
                 }
             }
             Err(Abort::Error(err)) => return Err(err),

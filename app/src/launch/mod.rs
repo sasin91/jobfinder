@@ -1,5 +1,6 @@
 mod companies;
 mod integrations;
+mod modal;
 mod models;
 mod notifications;
 mod omarchy;
@@ -226,6 +227,9 @@ pub(super) fn terminal_app(
     let mut shortlist_selected = 0usize;
     let mut post = None;
     let mut dash_motion = MotionState::default();
+    let mut show_ai_modal = false;
+    let mut ai_modal = modal::ModalState::default();
+    let mut activity_tick = 0usize;
 
     let mut message = String::new();
     if !runtime.block_on(progress::read(context.db()))?.completed
@@ -302,6 +306,12 @@ pub(super) fn terminal_app(
         let mut current_tasks: Vec<tasks::Entry> = Vec::new();
         let mut current_history: Vec<task_manager::HistoryRow> = Vec::new();
         let mut history_total = 0i64;
+        let modal_snapshots = if show_ai_modal {
+            context.llm_jobs.output_snapshots()
+        } else {
+            Vec::new()
+        };
+        let mut modal_metrics = (1usize, 1usize);
         if show_tasks {
             current_tasks = runtime.block_on(tasks::collect(&context, &snapshot));
             history_total = runtime.block_on(task_manager::history_count(&context));
@@ -324,10 +334,23 @@ pub(super) fn terminal_app(
                 &message,
                 &task_cmd,
             )?;
+            if show_ai_modal {
+                let layout = Layout::measure();
+                let theme = Theme::load();
+                modal_metrics = modal::draw_overlay(
+                    &mut screen.out,
+                    layout,
+                    &theme,
+                    &modal_snapshots,
+                    &mut ai_modal,
+                )?;
+                screen.out.flush()?;
+            }
         } else {
             let dash_cmd = dash_motion.showcmd();
             let layout = Layout::measure();
-            let ai_summary = context.llm_jobs.summary_line();
+            let active_ai_jobs = context.llm_jobs.active();
+            let ai_summary = active_ai_summary(&context, &active_ai_jobs);
             let extra_rows = context.billing.active().count()
                 + usize::from(ai_summary.is_some())
                 + usize::from(snapshot.last_provider.is_some())
@@ -346,12 +369,18 @@ pub(super) fn terminal_app(
                     post = Some((id, last_dash_refresh, text));
                 }
             }
-            screen.draw(
+            let overlay = if show_ai_modal {
+                Some((modal_snapshots.as_slice(), &mut ai_modal))
+            } else {
+                None
+            };
+            modal_metrics = screen.draw(
                 layout,
                 spacing,
                 post.as_ref().map_or("", |(_, _, text)| text.as_str()),
                 preview_len,
                 ai_summary.as_deref(),
+                activity_tick,
                 &context,
                 &dash,
                 shortlist_selected,
@@ -360,10 +389,20 @@ pub(super) fn terminal_app(
                 manual_scan.is_some(),
                 &message,
                 &dash_cmd,
+                overlay,
             )?;
         }
 
-        if !event::poll(Duration::from_secs(1))? {
+        let poll_timeout = if show_ai_modal || context.llm_jobs.active_count() > 0 {
+            Duration::from_millis(90)
+        } else {
+            Duration::from_secs(1)
+        };
+        if !event::poll(poll_timeout)? {
+            if show_ai_modal || context.llm_jobs.active_count() > 0 {
+                activity_tick = activity_tick.wrapping_add(1);
+                ai_modal.advance_tick();
+            }
             continue;
         }
         let event = event::read()?;
@@ -372,16 +411,25 @@ pub(super) fn terminal_app(
             last_dash_refresh = Instant::now();
             continue;
         }
-        let Event::Key(KeyEvent {
+        let Event::Key(key) = event else {
+            continue;
+        };
+        let KeyEvent {
             code,
             modifiers,
             kind,
             ..
-        }) = event
-        else {
-            continue;
-        };
+        } = key;
         if !matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        if show_ai_modal {
+            if modal::handle_key(key, &mut ai_modal, &modal_snapshots, modal_metrics.0, modal_metrics.1)
+                == modal::ModalAction::Close
+            {
+                show_ai_modal = false;
+                screen.dashboard = None;
+            }
             continue;
         }
         let interrupt = code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL);
@@ -536,6 +584,15 @@ pub(super) fn terminal_app(
                             message = said;
                         }
                         Err(err) => message = err.message,
+                    }
+                }
+                KeyCode::Char('v') => {
+                    let snaps = context.llm_jobs.output_snapshots();
+                    if snaps.is_empty() {
+                        message = "No active or recent AI output to display yet.".into();
+                    } else {
+                        ai_modal.focus(None);
+                        show_ai_modal = true;
                     }
                 }
                 KeyCode::Char('?') | KeyCode::F(1) => {
@@ -757,6 +814,16 @@ pub(super) fn terminal_app(
                 task_motion.clear();
                 message.clear();
             }
+            KeyCode::Char('v') => {
+                let snaps = context.llm_jobs.output_snapshots();
+                if snaps.is_empty() {
+                    message = "No active or recent AI output to display yet.".into();
+                } else {
+                    ai_modal.focus(None);
+                    show_ai_modal = true;
+                    screen.dashboard = None;
+                }
+            }
             KeyCode::F(2) => {
                 let (next, answer) = screen.suspend(|| setup::run(runtime, &context, &database, port, None))?;
                 screen = next;
@@ -844,6 +911,18 @@ fn open_deep_link(
         "devices" => integrations::open_category("devices", runtime, context, database, port),
         "desktop_integration" => integrations::open_category("desktop", runtime, context, database, port),
         "job_scan" => runtime.block_on(searches::run(context)),
+        "job_scan/posts" => {
+            let run_ids: Vec<i64> = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("runs="))
+                .map(|raw| raw.split(',').filter_map(|id| id.trim().parse::<i64>().ok()).collect())
+                .unwrap_or_default();
+            if run_ids.is_empty() {
+                runtime.block_on(searches::run(context))
+            } else {
+                runtime.block_on(searches::open_scan_posts(context, &run_ids))
+            }
+        }
         "job_scan/create" => runtime
             .block_on(searches::edit_search(context, 0))
             .map(|res| res.map(|(_, msg)| msg)),
@@ -990,6 +1069,7 @@ impl Screen {
         post: &str,
         preview_len: usize,
         ai_summary: Option<&str>,
+        activity_tick: usize,
         context: &Context,
         dash: &DashboardData,
         shortlist_selected: usize,
@@ -998,7 +1078,8 @@ impl Screen {
         starting_scan: bool,
         message: &str,
         showcmd: &str,
-    ) -> io::Result<()> {
+        overlay: Option<(&[jobfinder::llm_jobs::JobOutputSnapshot], &mut modal::ModalState)>,
+    ) -> io::Result<(usize, usize)> {
         let theme = Theme::load();
         let pad = layout.pad();
         let mut frame = Vec::new();
@@ -1043,8 +1124,10 @@ impl Screen {
                 Print("   "),
                 SetForegroundColor(theme.accent),
                 SetAttribute(Attribute::Bold),
-                Print(format!("⟳ {active_ai} AI")),
+                Print(format!("{} {active_ai} AI", modal::spinner_frame(activity_tick))),
                 SetAttribute(Attribute::Reset),
+                SetForegroundColor(theme.muted),
+                Print(" [v]"),
             )?;
         }
         if dash.unread_notifications > 0 {
@@ -1263,12 +1346,14 @@ impl Screen {
         queue!(frame, ResetColor, Print("\r\n"))?;
 
         if let Some(ai_summary) = ai_summary {
+            let spin = modal::spinner_frame(activity_tick);
+            let prefix = format!("{spin} AI generating: ");
             queue!(
                 frame,
                 Print(&pad),
                 SetForegroundColor(theme.accent),
                 SetAttribute(Attribute::Bold),
-                Print("⟳ AI generating: "),
+                Print(&prefix),
                 SetAttribute(Attribute::Reset),
                 SetForegroundColor(theme.bright),
                 Print(ui::fit_width(ai_summary, layout.width.saturating_sub(17))),
@@ -1411,8 +1496,10 @@ impl Screen {
         }
         // A one-second status poll normally leaves the dashboard unchanged.
         // Skip the pixel work and terminal redraw until content or size changes.
-        if self.dashboard.as_ref().is_some_and(|(size, last)| *size == layout && *last == frame) {
-            return Ok(());
+        if overlay.is_none()
+            && self.dashboard.as_ref().is_some_and(|(size, last)| *size == layout && *last == frame)
+        {
+            return Ok((1, 1));
         }
         let panel_rows = frame.iter().filter(|&&byte| byte == b'\n').count()
             + usize::from(!frame.ends_with(b"\n"));
@@ -1420,11 +1507,50 @@ impl Screen {
         if self.wallpaper {
             sunset::wallpaper(&mut art, layout, panel_rows)?;
         }
+        let mut modal_buf = Vec::new();
+        let metrics = if let Some((snapshots, state)) = overlay {
+            let m = modal::draw_overlay(&mut modal_buf, layout, &theme, snapshots, state)?;
+            self.dashboard = None;
+            m
+        } else {
+            self.dashboard = Some((layout, frame.clone()));
+            (1, 1)
+        };
         self.out.write_all(&frame)?;
         self.out.write_all(&art)?;
+        if !modal_buf.is_empty() {
+            self.out.write_all(&modal_buf)?;
+        }
         self.out.flush()?;
-        self.dashboard = Some((layout, frame));
-        Ok(())
+        Ok(metrics)
+    }
+}
+
+fn active_ai_summary(context: &Context, jobs: &[jobfinder::llm_jobs::ActiveJob]) -> Option<String> {
+    if jobs.is_empty() {
+        return None;
+    }
+    if jobs.len() == 1 {
+        let job = &jobs[0];
+        let chars = context.llm_jobs.output_chars(&job.key);
+        let activity = modal::format_activity(job.started_at, None, chars);
+        Some(format!("{} — {} ({activity}) · [v] live output", job.label, job.step))
+    } else {
+        let labels: Vec<&str> = jobs.iter().take(2).map(|j| j.label.as_str()).collect();
+        let extra = jobs.len().saturating_sub(2);
+        if extra > 0 {
+            Some(format!(
+                "{} AI tasks: {}, +{extra} more · [v] live output",
+                jobs.len(),
+                labels.join(" · ")
+            ))
+        } else {
+            Some(format!(
+                "{} AI tasks: {} · [v] live output",
+                jobs.len(),
+                labels.join(" · ")
+            ))
+        }
     }
 }
 

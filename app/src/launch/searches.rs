@@ -4,11 +4,13 @@
 use std::sync::Arc;
 
 use jobfinder::context::Context;
+use jobfinder::job_scan::job_scan_model::{FAILED, MATCHED, NOT_A_JOB};
 use jobfinder::job_scan::job_search_summary::RunState;
 use jobfinder::job_scan::scan_service;
 use jobfinder::job_scan::scan_timeline::ScanTimeline;
 use jobfinder::job_scan::search_service::{self, SaveError, SearchForm};
 use jobfinder::llm_jobs::{self, JobKey, JobOutcome, StartOutcome};
+use jobfinder::matches::dates;
 
 use super::shortlist;
 use super::ui::{self, Abort, Cell, Choice, Tone};
@@ -125,6 +127,287 @@ pub(super) async fn run(context: &Arc<Context>) -> Result<Option<String>, String
     }
 }
 
+/// View all new posts discovered during one or more runs of a scan (opened from a scan notification).
+pub(super) async fn open_scan_posts(context: &Arc<Context>, run_ids: &[i64]) -> Result<Option<String>, String> {
+    let mut show_dismissed = false;
+    let mut notice: Option<(Tone, String)> = None;
+
+    loop {
+        let page = search_service::scan_posts(context, run_ids, show_dismissed)
+            .await
+            .map_err(|e| e.message)?;
+
+        let when = page
+            .runs
+            .iter()
+            .filter_map(|r| r.finished_at.or(Some(r.started_at)))
+            .max()
+            .map(dates::short_moment);
+        let subtitle = match when {
+            Some(moment) => format!("Scan posts · {moment}"),
+            None => "Scan posts".into(),
+        };
+        ui::draw_banner(Some(&subtitle));
+
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+        ui::show_bg_jobs(context, None);
+
+        let matched_count = page
+            .posts
+            .iter()
+            .filter(|p| p.card.status == MATCHED)
+            .count();
+        let failed_count = page
+            .posts
+            .iter()
+            .filter(|p| p.card.status == FAILED || p.card.status == NOT_A_JOB)
+            .count();
+        let mut summary = format!(
+            "{} post(s) across {} search(es) · {matched_count} matched",
+            page.posts.len(),
+            page.runs.len().max(1)
+        );
+        if failed_count > 0 {
+            summary.push_str(&format!(" · {failed_count} failed/skipped"));
+        }
+        if !show_dismissed && page.dismissed_count > 0 {
+            summary.push_str(&format!(" · {} dismissed hidden", page.dismissed_count));
+        }
+        ui::paragraph(&summary, Tone::Muted);
+        println!();
+
+        if !page.runs.is_empty() && page.runs.len() <= 8 {
+            let run_rows: Vec<Vec<Cell>> = page
+                .runs
+                .iter()
+                .map(|r| {
+                    let run_posts: Vec<_> = page
+                        .posts
+                        .iter()
+                        .filter(|p| p.search_id == r.job_search_id)
+                        .collect();
+                    let best = run_posts
+                        .iter()
+                        .filter_map(|p| p.card.score.as_ref().map(|s| s.percent))
+                        .max();
+                    let best_cell = match best {
+                        Some(pct) => Cell::styled(
+                            format!("{pct}%"),
+                            if pct >= 70 { Tone::Ok } else { Tone::Accent },
+                        ),
+                        None if !r.error.is_empty() => Cell::styled("Error", Tone::Warn),
+                        None => Cell::styled("—", Tone::Muted),
+                    };
+                    vec![
+                        Cell::styled(r.search_name.clone(), Tone::Bright),
+                        Cell::plain(r.posts_found.to_string()),
+                        Cell::styled(r.posts_new.to_string(), if r.posts_new > 0 { Tone::Ok } else { Tone::Muted }),
+                        best_cell,
+                    ]
+                })
+                .collect();
+            ui::table(&["Search", "Found", "New", "Best"], &run_rows);
+            println!();
+        }
+
+        if page.posts.is_empty() {
+            ui::notice(Tone::Muted, "No posts recorded for this scan.");
+            println!();
+        }
+
+        #[derive(Clone, Copy)]
+        enum Pick {
+            Post(usize),
+            ReevaluateMany,
+            ToggleDismissed,
+            AllSearches,
+            Refresh,
+            Back,
+        }
+
+        let matched_choices: Vec<Choice<i64>> = page
+            .posts
+            .iter()
+            .filter_map(|item| {
+                let mid = item
+                    .card
+                    .match_link
+                    .as_ref()
+                    .and_then(|l| l.url.trim_start_matches('/').strip_prefix("match/"))
+                    .and_then(|rest| rest.parse::<i64>().ok())?;
+                let tag = match &item.card.score {
+                    Some(s) => format!("{:>3}%", s.percent),
+                    None => item.card.status_name.clone(),
+                };
+                Some(Choice::new(mid, format!("#{mid} · [{tag}] {}", item.card.heading)))
+            })
+            .collect();
+
+        let show_search_name = page.runs.len() > 1;
+        let mut options = Vec::new();
+        for (idx, item) in page.posts.iter().enumerate() {
+            let post = &item.card;
+            let tag = match &post.score {
+                Some(s) => format!("{:>3}%", s.percent),
+                None => post.status_name.clone(),
+            };
+            let mut label = format!("[{tag}] {}", post.heading);
+            if let Some(first_meta) = post.meta.split(" · ").next()
+                && !first_meta.is_empty()
+                && !first_meta.starts_with("found ")
+            {
+                label.push_str(&format!(" · {first_meta}"));
+            }
+            if show_search_name {
+                label.push_str(&format!("  ({})", item.search_name));
+            }
+            if !post.disqualifier.is_empty() {
+                label.push_str(&format!(" · {}", post.disqualifier));
+            }
+            if !post.error.is_empty() {
+                label.push_str(&format!(" · {}", post.error));
+            }
+            options.push(Choice::new(Pick::Post(idx), label));
+        }
+        if !matched_choices.is_empty() {
+            options.push(Choice::new(
+                Pick::ReevaluateMany,
+                format!("Re-evaluate multiple posts ({} matched)…", matched_choices.len()),
+            ));
+        }
+        if page.dismissed_count > 0 || show_dismissed {
+            options.push(Choice::new(
+                Pick::ToggleDismissed,
+                if show_dismissed {
+                    "Hide dismissed posts".to_string()
+                } else {
+                    format!("Show dismissed posts ({})", page.dismissed_count)
+                },
+            ));
+        }
+        options.push(Choice::new(Pick::AllSearches, "Open Job searches"));
+        options.push(Choice::new(Pick::Refresh, "Refresh"));
+        options.push(Choice::new(Pick::Back, "← Back to dashboard"));
+
+        let header = if page.posts.is_empty() {
+            "Scan posts".to_string()
+        } else {
+            format!("New posts ({})", page.posts.len())
+        };
+        match ui::choose(&header, &options, Some(0)) {
+            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
+            Ok(Pick::Refresh) => {}
+            Ok(Pick::ReevaluateMany) => {
+                match ui::choose_many("Select scan posts to re-evaluate", &matched_choices, &[]) {
+                    Ok(ids) if !ids.is_empty() => {
+                        notice = Some(shortlist::start_background_reevaluate_many(context, ids));
+                    }
+                    Ok(_) | Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(None),
+                    Err(Abort::Error(err)) => return Err(err),
+                }
+            }
+            Ok(Pick::ToggleDismissed) => show_dismissed = !show_dismissed,
+            Ok(Pick::AllSearches) => return Box::pin(run(context)).await,
+            Ok(Pick::Post(idx)) => {
+                let item = &page.posts[idx];
+                let post = &item.card;
+                #[derive(Clone, Copy)]
+                enum Sub {
+                    OpenMatch,
+                    OpenUrl,
+                    Retry,
+                    Dismiss,
+                    OpenSearch,
+                    Back,
+                }
+                let match_id = post
+                    .match_link
+                    .as_ref()
+                    .and_then(|l| l.url.trim_start_matches('/').strip_prefix("match/"))
+                    .and_then(|rest| rest.parse::<i64>().ok());
+
+                ui::draw_banner(Some(&post.heading));
+                let mut info = vec![format!("Search: {}", item.search_name)];
+                if let Some(score) = &post.score {
+                    info.push(format!("Score: {}% ({})", score.percent, score.tag));
+                } else {
+                    info.push(format!("Status: {}", post.status_name));
+                }
+                if !post.meta.is_empty() {
+                    info.push(post.meta.clone());
+                }
+                if !post.disqualifier.is_empty() {
+                    info.push(post.disqualifier.clone());
+                }
+                if !post.error.is_empty() {
+                    info.push(format!("Error: {}", post.error));
+                }
+                ui::card(None, &info, Tone::Normal);
+                println!();
+
+                let mut sub = Vec::new();
+                if let Some(mid) = match_id {
+                    let label = post
+                        .match_link
+                        .as_ref()
+                        .map(|l| format!("{} (#{mid})", l.label))
+                        .unwrap_or_else(|| format!("Open match (#{mid})"));
+                    sub.push(Choice::new(Sub::OpenMatch, label));
+                }
+                if !post.url.is_empty() {
+                    sub.push(Choice::new(Sub::OpenUrl, "Open job post in browser ↗"));
+                }
+                if post.can_retry {
+                    sub.push(Choice::new(Sub::Retry, "Try matching again"));
+                }
+                sub.push(Choice::new(Sub::Dismiss, post.dismiss_label));
+                sub.push(Choice::new(
+                    Sub::OpenSearch,
+                    format!("Open search ({})", item.search_name),
+                ));
+                sub.push(Choice::new(Sub::Back, "← Back to scan posts"));
+
+                match ui::choose(&post.heading, &sub, Some(0)) {
+                    Ok(Sub::OpenMatch) => {
+                        if let Some(mid) = match_id {
+                            let _ = Box::pin(shortlist::open_match(context, mid)).await?;
+                        }
+                    }
+                    Ok(Sub::OpenUrl) => match ui::open_in_browser(&post.url) {
+                        Ok(()) => notice = Some((Tone::Ok, "Opened job post in browser.".into())),
+                        Err(err) => notice = Some((Tone::Warn, err)),
+                    },
+                    Ok(Sub::Retry) => match scan_service::retry(Arc::clone(context), post.id).await {
+                        Ok((_, said)) => notice = Some((Tone::Ok, said.to_string())),
+                        Err(err) => notice = Some((Tone::Err, err.message)),
+                    },
+                    Ok(Sub::Dismiss) => {
+                        let undo = post.dismiss_undo == "1";
+                        match search_service::dismiss(context, post.id, undo).await {
+                            Ok(_) => {
+                                notice = Some((
+                                    Tone::Ok,
+                                    if undo { "Post restored." } else { "Post dismissed." }.into(),
+                                ))
+                            }
+                            Err(err) => notice = Some((Tone::Err, err.message)),
+                        }
+                    }
+                    Ok(Sub::OpenSearch) => {
+                        let _ = Box::pin(open_search(context, item.search_id)).await?;
+                    }
+                    _ => {}
+                }
+            }
+            Err(Abort::Error(err)) => return Err(err),
+        }
+    }
+}
+
 /// Detail screen for a single job search: status, found posts, timeline, add URL, edit.
 pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Option<String>, String> {
     let mut show_dismissed = false;
@@ -220,6 +503,7 @@ pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Optio
             Post(usize),
             NextPage(String),
             PrevPage,
+            ReevaluateMany,
             ScanNow,
             AddPost,
             Timeline,
@@ -228,6 +512,23 @@ pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Optio
             Refresh,
             Back,
         }
+
+        let matched_choices: Vec<Choice<i64>> = page
+            .posts
+            .iter()
+            .filter_map(|post| {
+                let mid = post
+                    .match_link
+                    .as_ref()
+                    .and_then(|l| l.url.trim_start_matches('/').strip_prefix("match/"))
+                    .and_then(|rest| rest.parse::<i64>().ok())?;
+                let tag = match &post.score {
+                    Some(s) => format!("{:>3}%", s.percent),
+                    None => post.status_name.clone(),
+                };
+                Some(Choice::new(mid, format!("#{mid} · [{tag}] {}", post.heading)))
+            })
+            .collect();
 
         let mut options = Vec::new();
         for (idx, post) in page.posts.iter().enumerate() {
@@ -245,6 +546,12 @@ pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Optio
         }
         if after_stack.len() > 1 {
             options.push(Choice::new(Pick::PrevPage, "← Previous page"));
+        }
+        if !matched_choices.is_empty() {
+            options.push(Choice::new(
+                Pick::ReevaluateMany,
+                format!("Re-evaluate multiple posts ({} matched)…", matched_choices.len()),
+            ));
         }
         if page.search.active && !page.scan_running {
             options.push(Choice::new(Pick::ScanNow, "Scan now"));
@@ -272,6 +579,16 @@ pub(super) async fn open_search(context: &Arc<Context>, id: i64) -> Result<Optio
             Ok(Pick::PrevPage) => {
                 if after_stack.len() > 1 {
                     after_stack.pop();
+                }
+            }
+            Ok(Pick::ReevaluateMany) => {
+                match ui::choose_many("Select posts to re-evaluate", &matched_choices, &[]) {
+                    Ok(ids) if !ids.is_empty() => {
+                        notice = Some(shortlist::start_background_reevaluate_many(context, ids));
+                    }
+                    Ok(_) | Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(None),
+                    Err(Abort::Error(err)) => return Err(err),
                 }
             }
             Ok(Pick::ToggleDismissed) => {

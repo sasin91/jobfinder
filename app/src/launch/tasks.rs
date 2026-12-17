@@ -17,7 +17,8 @@ use jobfinder::matches::dates;
 use jobfinder::task_manager::{self, HistoryRow, Task, TaskRow, TaskStatus, running_work::WorkKind};
 use unicode_width::UnicodeWidthChar;
 
-use super::ui::Theme;
+use super::sunset;
+use super::ui::{Layout, Theme};
 
 /// Which tab of the TUI Task Manager is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,8 +129,21 @@ pub(super) fn include_external_scan(tasks: &mut Vec<Entry>, snapshot: &Snapshot)
     );
 }
 
+fn usable_height(width: u16, height: u16) -> (u16, bool) {
+    let wallpaper_on =
+        sunset::Artwork::Wallpaper.enabled() && width >= 80 && usize::from(height) >= sunset::WAVE_ROWS + 8;
+    let usable = if wallpaper_on {
+        height.saturating_sub(sunset::WAVE_ROWS as u16)
+    } else {
+        height
+    };
+    (usable, wallpaper_on)
+}
+
 pub(super) fn page_size() -> io::Result<usize> {
-    Ok(usize::from(terminal::size()?.1.saturating_sub(6)).max(1))
+    let (width, height) = terminal::size()?;
+    let (usable, _) = usable_height(width, height);
+    Ok(usize::from(usable.saturating_sub(6)).max(1))
 }
 
 pub(super) struct View<'a> {
@@ -157,7 +171,8 @@ pub(super) fn draw(
     } = view;
     let theme = Theme::load();
     let (width, height) = terminal::size()?;
-    let count = usize::from(height.saturating_sub(6)).max(1);
+    let (usable, wallpaper_on) = usable_height(width, height);
+    let count = usize::from(usable.saturating_sub(6)).max(1);
     let len = match tab {
         Tab::Live => tasks.len(),
         Tab::History => history.len(),
@@ -323,7 +338,7 @@ pub(super) fn draw(
         }
     }
 
-    if height > 3 {
+    if usable > 3 {
         let status = if !showcmd.is_empty() {
             format!("[{showcmd}]  j/k move · gg/G top/end · Esc cancel")
         } else if !message.is_empty() {
@@ -349,14 +364,14 @@ pub(super) fn draw(
         };
         queue!(
             out,
-            MoveTo(0, height - 2),
+            MoveTo(0, usable - 2),
             SetForegroundColor(theme.accent),
             Print(fit(&status, width)),
             ResetColor
         )?;
     }
 
-    if height > 0 {
+    if usable > 0 {
         let mut hints = Vec::new();
         match tab {
             Tab::Live => {
@@ -400,11 +415,14 @@ pub(super) fn draw(
         hints.push("[?] Keys");
         queue!(
             out,
-            MoveTo(0, height - 1),
+            MoveTo(0, usable - 1),
             SetForegroundColor(theme.muted),
             Print(fit(&hints.join("   "), width)),
             ResetColor
         )?;
+    }
+    if wallpaper_on {
+        sunset::wallpaper(out, Layout::from_size(width, height), usize::from(usable))?;
     }
     out.flush()
 }

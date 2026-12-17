@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crossterm::{
-    cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show},
+    cursor::{self, Hide, MoveTo, MoveToColumn, MoveUp, RestorePosition, SavePosition, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute, queue,
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
@@ -24,6 +24,7 @@ use jobfinder::dashboard::Health;
 use jobfinder::setup::setup_steps::Step;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::sunset;
 use super::vim::{self, ListView, MotionOutcome, MotionState};
 
 /// Keep the striped sunset within the existing three-line setup header.
@@ -211,6 +212,7 @@ impl Layout {
 pub(super) struct Choice<T> {
     pub value: T,
     pub label: String,
+    pub shortcut: Option<char>,
 }
 
 impl<T> Choice<T> {
@@ -218,7 +220,14 @@ impl<T> Choice<T> {
         Self {
             value,
             label: sanitize_inline(&label.into()),
+            shortcut: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn with_key(mut self, key: char) -> Self {
+        self.shortcut = Some(key);
+        self
     }
 }
 
@@ -1012,6 +1021,7 @@ pub(super) fn pause(message: &str) -> UiResult<()> {
 
     if is_interactive_tty() {
         let _raw = RawGuard::enter()?;
+        let _wallpaper = WallpaperFooterGuard::enter(1);
         loop {
             let Some(key) = read_key_press()? else {
                 continue;
@@ -1091,6 +1101,7 @@ fn gum_command(subcommand: &str) -> Command {
 }
 
 fn run_gum_interactive(mut cmd: Command) -> UiResult<String> {
+    let _wallpaper = WallpaperFooterGuard::enter(3);
     let output = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -1139,7 +1150,7 @@ fn fallback_line() -> UiResult<String> {
     }
 }
 
-fn is_interactive_tty() -> bool {
+pub(super) fn is_interactive_tty() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
@@ -1181,19 +1192,83 @@ impl Drop for AltScreenGuard {
     }
 }
 
+/// Temporarily paints the retrowave braille footer at the bottom of the terminal for prompts
+/// that don't own a full-screen redraw loop (like `gum input` or `pause`), clearing it on drop.
+struct WallpaperFooterGuard {
+    wave_top: u16,
+}
+
+impl WallpaperFooterGuard {
+    fn enter(min_rows_below: usize) -> Option<Self> {
+        if !is_interactive_tty() || !sunset::Artwork::Wallpaper.enabled() {
+            return None;
+        }
+        let layout = Layout::measure();
+        if layout.cols < 80 {
+            return None;
+        }
+        let was_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
+        if !was_raw && terminal::enable_raw_mode().is_err() {
+            return None;
+        }
+        let pos = cursor::position().ok();
+        if !was_raw {
+            let _ = terminal::disable_raw_mode();
+        }
+        let (cx, cy) = pos?;
+        let panel_rows = usize::from(cy) + min_rows_below;
+        if panel_rows + sunset::WAVE_ROWS > usize::from(layout.rows) {
+            return None;
+        }
+        let mut out = io::stdout();
+        if sunset::wallpaper(&mut out, layout, panel_rows).is_err() {
+            return None;
+        }
+        let _ = queue!(out, MoveTo(cx, cy));
+        let _ = out.flush();
+        Some(Self {
+            wave_top: layout.rows - sunset::WAVE_ROWS as u16,
+        })
+    }
+}
+
+impl Drop for WallpaperFooterGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(
+            out,
+            SavePosition,
+            MoveTo(0, self.wave_top),
+            Clear(ClearType::FromCursorDown),
+            RestorePosition
+        );
+    }
+}
+
 /// Manages flicker-free inline redrawing below previously printed banners/tables without
 /// entering the alternate screen or breaking when output scrolls near the terminal bottom.
 struct InlineBlock {
+    start_row: Option<usize>,
     lines_below_top: u16,
     drawn: bool,
 }
 
 impl InlineBlock {
-    fn new() -> Self {
+    fn at_cursor() -> Self {
+        let start_row = cursor::position().ok().map(|(_, y)| usize::from(y));
         Self {
+            start_row,
             lines_below_top: 0,
             drawn: false,
         }
+    }
+
+    fn start_row(&self) -> Option<usize> {
+        self.start_row
+    }
+
+    fn refresh_start_row(&mut self) {
+        self.start_row = cursor::position().ok().map(|(_, y)| usize::from(y));
     }
 
     fn begin(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -1206,7 +1281,17 @@ impl InlineBlock {
         Ok(())
     }
 
-    fn finish(&mut self, out: &mut impl Write, line_count: usize) -> io::Result<()> {
+    fn finish(&mut self, out: &mut impl Write, layout: Layout, line_count: usize) -> io::Result<()> {
+        if line_count > 0
+            && sunset::Artwork::Wallpaper.enabled()
+            && let Some(top) = self.start_row
+        {
+            let panel_rows = top + line_count;
+            if panel_rows + sunset::WAVE_ROWS <= usize::from(layout.rows) {
+                sunset::wallpaper(out, layout, panel_rows)?;
+                queue!(out, MoveTo(0, (top + line_count - 1) as u16))?;
+            }
+        }
         out.flush()?;
         self.lines_below_top = line_count.saturating_sub(1) as u16;
         self.drawn = line_count > 0;
@@ -1313,28 +1398,173 @@ fn inline_content_width(layout: &Layout) -> usize {
     layout.width.min(available).max(16)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn inline_list_height(layout: &Layout, total_items: usize) -> usize {
-    let max_rows = usize::from(layout.rows).saturating_sub(5).max(3);
+    inline_list_height_at(layout, total_items, None, false)
+}
+
+fn inline_list_height_at(
+    layout: &Layout,
+    total_items: usize,
+    start_row: Option<usize>,
+    reserve_wallpaper: bool,
+) -> usize {
+    let rows = usize::from(layout.rows);
+    let available = match start_row {
+        Some(y) if y < rows => rows - y,
+        _ => rows,
+    };
+    let wave = if reserve_wallpaper && layout.cols >= 80 && available >= sunset::WAVE_ROWS + 5 {
+        sunset::WAVE_ROWS
+    } else {
+        0
+    };
+    let chrome = if start_row.is_some() { 2 } else { 5 };
+    let max_rows = available.saturating_sub(chrome + wave).max(3);
     total_items.clamp(1, max_rows)
+}
+
+fn is_allowed_shortcut(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        && !matches!(
+            ch,
+            'g' | 'h' | 'j' | 'k' | 'l' | 'n' | 'q' | 'G' | 'H' | 'L' | 'M' | 'N'
+        )
+}
+
+fn is_back_choice(label: &str) -> bool {
+    let stripped = label.trim_start_matches(['←', ' ']);
+    stripped.starts_with("Back") || stripped.starts_with("Cancel")
+}
+
+/// Assigns conflict-free 1-letter mnemonic shortcuts to `choose` items while preserving all Vim
+/// navigation keys (`j`/`k`/`h`/`l`/`g`/`G`/`H`/`M`/`L`/`n`/`N`/`q`/`/`).
+fn assign_menu_shortcuts<T>(items: &[Choice<T>]) -> Vec<Option<char>> {
+    fn take(assigned: &mut [Option<char>], used: &mut [bool; 128], idx: usize, ch: char) -> bool {
+        let code = ch as usize;
+        if code < 128 && is_allowed_shortcut(ch) && !used[code] {
+            used[code] = true;
+            assigned[idx] = Some(ch);
+            true
+        } else {
+            false
+        }
+    }
+
+    let mut assigned = vec![None; items.len()];
+    let mut used = [false; 128];
+
+    // Pass 0: honor explicit caller-provided shortcuts.
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(ch) = item.shortcut {
+            take(&mut assigned, &mut used, idx, ch);
+        }
+    }
+
+    let words: Vec<Vec<&str>> = items
+        .iter()
+        .map(|item| {
+            item.label
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
+        .collect();
+
+    // Pass 1: first letter of the first word (lowercase).
+    for (idx, item) in items.iter().enumerate() {
+        if assigned[idx].is_some() || is_back_choice(&item.label) {
+            continue;
+        }
+        if let Some(first) = words[idx].first().and_then(|w| w.chars().next()) {
+            take(&mut assigned, &mut used, idx, first.to_ascii_lowercase());
+        }
+    }
+
+    // Pass 2: first letter of subsequent words (lowercase).
+    for (idx, item) in items.iter().enumerate() {
+        if assigned[idx].is_some() || is_back_choice(&item.label) {
+            continue;
+        }
+        for word in words[idx].iter().skip(1) {
+            if let Some(ch) = word.chars().next()
+                && take(&mut assigned, &mut used, idx, ch.to_ascii_lowercase())
+            {
+                break;
+            }
+        }
+    }
+
+    // Pass 3: any letter in the label (lowercase).
+    for (idx, item) in items.iter().enumerate() {
+        if assigned[idx].is_some() || is_back_choice(&item.label) {
+            continue;
+        }
+        for ch in item.label.chars() {
+            if take(&mut assigned, &mut used, idx, ch.to_ascii_lowercase()) {
+                break;
+            }
+        }
+    }
+
+    // Pass 4: uppercase word initials.
+    for (idx, item) in items.iter().enumerate() {
+        if assigned[idx].is_some() || is_back_choice(&item.label) {
+            continue;
+        }
+        for word in &words[idx] {
+            if let Some(ch) = word.chars().next()
+                && take(&mut assigned, &mut used, idx, ch.to_ascii_uppercase())
+            {
+                break;
+            }
+        }
+    }
+
+    // Pass 5: any remaining free lowercase, then uppercase letter.
+    for (idx, item) in items.iter().enumerate() {
+        if assigned[idx].is_some() || is_back_choice(&item.label) {
+            continue;
+        }
+        let mut found = false;
+        for ch in ('a'..='z').chain('A'..='Z') {
+            if take(&mut assigned, &mut used, idx, ch) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+
+    assigned
 }
 
 fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<usize>) -> UiResult<usize> {
     let _raw = RawGuard::enter()?;
     let mut out = io::stdout();
-    let mut block = InlineBlock::new();
+    let mut block = InlineBlock::at_cursor();
     let mut selected = default_idx.filter(|&i| i < items.len()).unwrap_or(0);
     let mut offset = 0usize;
     let mut motion = MotionState::default();
     let mut search = SearchBar::default();
     let mut status_msg = String::new();
     let clean_header = sanitize_inline(header);
+    let shortcuts = assign_menu_shortcuts(items);
+    let has_shortcuts = shortcuts.iter().any(Option::is_some);
 
     loop {
         let theme = Theme::load();
         let layout = Layout::measure();
         let pad = layout.pad();
         let width = inline_content_width(&layout);
-        let visible = inline_list_height(&layout, items.len());
+        let visible = inline_list_height_at(
+            &layout,
+            items.len(),
+            block.start_row(),
+            sunset::Artwork::Wallpaper.enabled(),
+        );
         vim::sync_viewport(&mut selected, &mut offset, items.len(), visible);
 
         block.begin(&mut out)?;
@@ -1360,19 +1590,34 @@ fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<
         lines_drawn += 1;
 
         // List rows
-        let label_budget = width.saturating_sub(2).max(1);
+        let key_cols = if has_shortcuts { 4 } else { 0 };
+        let label_budget = width.saturating_sub(2 + key_cols).max(1);
         for (idx, item) in items.iter().enumerate().skip(offset).take(visible) {
             let is_selected = idx == selected;
             let is_match = search.matches(&item.label);
             let fitted = fit_width(&item.label, label_budget);
             let trail = " ".repeat(label_budget.saturating_sub(fitted.width()));
+            let badge = shortcuts[idx].map(|ch| format!("[{ch}] "));
             queue!(out, Print("\r\n"), Print(&pad))?;
             if is_selected {
                 queue!(
                     out,
                     SetBackgroundColor(theme.selection_bg),
                     SetForegroundColor(theme.accent),
-                    Print("▸ "),
+                    Print("▸ ")
+                )?;
+                if let Some(badge) = &badge {
+                    queue!(
+                        out,
+                        SetForegroundColor(theme.accent),
+                        SetAttribute(Attribute::Bold),
+                        Print(badge)
+                    )?;
+                } else if has_shortcuts {
+                    queue!(out, Print("    "))?;
+                }
+                queue!(
+                    out,
                     SetForegroundColor(if is_match { theme.yellow } else { theme.bright }),
                     SetAttribute(Attribute::Bold),
                     Print(&fitted),
@@ -1381,9 +1626,20 @@ fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<
                     ResetColor
                 )?;
             } else {
+                queue!(out, Print("  "))?;
+                if let Some(badge) = &badge {
+                    queue!(
+                        out,
+                        SetForegroundColor(theme.accent),
+                        SetAttribute(Attribute::Bold),
+                        Print(badge),
+                        SetAttribute(Attribute::Reset)
+                    )?;
+                } else if has_shortcuts {
+                    queue!(out, Print("    "))?;
+                }
                 queue!(
                     out,
-                    Print("  "),
                     SetForegroundColor(if is_match { theme.yellow } else { theme.fg }),
                     Print(&fitted),
                     ResetColor
@@ -1412,7 +1668,11 @@ fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<
         } else {
             let cmd = motion.showcmd();
             let hint = if cmd.is_empty() {
-                "j/k move · l/Enter select · h/q/Esc back · gg/G · / search".to_string()
+                if has_shortcuts {
+                    "j/k move · [key] select · l/Enter select · h/q/Esc back · gg/G · / search".to_string()
+                } else {
+                    "j/k move · l/Enter select · h/q/Esc back · gg/G · / search".to_string()
+                }
             } else {
                 format!("[{cmd}]  j/k move · gg/G · Esc cancel")
             };
@@ -1424,9 +1684,11 @@ fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<
             )?;
         }
         lines_drawn += 1;
-        block.finish(&mut out, lines_drawn)?;
+        block.finish(&mut out, layout, lines_drawn)?;
 
         let Some(key) = read_key_press()? else {
+            block.clear(&mut out)?;
+            block.refresh_start_row();
             continue;
         };
         status_msg.clear();
@@ -1548,6 +1810,15 @@ fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<
                     status_msg = format!("Pattern not found: {}", search.query.trim());
                 }
             }
+            KeyCode::Char(ch)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if let Some(target) = shortcuts.iter().position(|&s| s == Some(ch)) {
+                    block.clear(&mut out)?;
+                    return Ok(target);
+                }
+            }
             _ => {}
         }
     }
@@ -1556,7 +1827,7 @@ fn interactive_choose<T>(header: &str, items: &[Choice<T>], default_idx: Option<
 fn interactive_choose_many<T>(header: &str, items: &[Choice<T>], initial_selected: &[usize]) -> UiResult<Vec<usize>> {
     let _raw = RawGuard::enter()?;
     let mut out = io::stdout();
-    let mut block = InlineBlock::new();
+    let mut block = InlineBlock::at_cursor();
     let mut checked = vec![false; items.len()];
     for &idx in initial_selected {
         if let Some(slot) = checked.get_mut(idx) {
@@ -1575,7 +1846,12 @@ fn interactive_choose_many<T>(header: &str, items: &[Choice<T>], initial_selecte
         let layout = Layout::measure();
         let pad = layout.pad();
         let width = inline_content_width(&layout);
-        let visible = inline_list_height(&layout, items.len());
+        let visible = inline_list_height_at(
+            &layout,
+            items.len(),
+            block.start_row(),
+            sunset::Artwork::Wallpaper.enabled(),
+        );
         vim::sync_viewport(&mut selected, &mut offset, items.len(), visible);
 
         block.begin(&mut out)?;
@@ -1676,9 +1952,11 @@ fn interactive_choose_many<T>(header: &str, items: &[Choice<T>], initial_selecte
             )?;
         }
         lines_drawn += 1;
-        block.finish(&mut out, lines_drawn)?;
+        block.finish(&mut out, layout, lines_drawn)?;
 
         let Some(key) = read_key_press()? else {
+            block.clear(&mut out)?;
+            block.refresh_start_row();
             continue;
         };
         status_msg.clear();
@@ -1821,7 +2099,7 @@ fn interactive_choose_many<T>(header: &str, items: &[Choice<T>], initial_selecte
 fn interactive_confirm(prompt: &str, default: bool, affirmative: &str, negative: &str) -> UiResult<bool> {
     let _raw = RawGuard::enter()?;
     let mut out = io::stdout();
-    let mut block = InlineBlock::new();
+    let mut block = InlineBlock::at_cursor();
     let mut focused = default;
     let clean_prompt = sanitize_inline(prompt);
     let yes_label = sanitize_inline(affirmative);
@@ -1894,9 +2172,11 @@ fn interactive_confirm(prompt: &str, default: bool, affirmative: &str, negative:
             Print(fit_width("h/l switch · y/n choose · Enter confirm · q/Esc cancel", width)),
             ResetColor
         )?;
-        block.finish(&mut out, 3)?;
+        block.finish(&mut out, layout, 3)?;
 
         let Some(key) = read_key_press()? else {
+            block.clear(&mut out)?;
+            block.refresh_start_row();
             continue;
         };
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -2000,7 +2280,7 @@ fn shorten_home(path: &Path) -> String {
 fn interactive_pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiResult<PathBuf> {
     let _raw = RawGuard::enter()?;
     let mut out = io::stdout();
-    let mut block = InlineBlock::new();
+    let mut block = InlineBlock::at_cursor();
     let mut current_dir = start_dir.to_path_buf();
     let mut show_hidden = false;
     let mut entries = read_dir_entries(&current_dir, dirs_only, show_hidden);
@@ -2016,7 +2296,12 @@ fn interactive_pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiR
         let layout = Layout::measure();
         let pad = layout.pad();
         let width = inline_content_width(&layout);
-        let visible = inline_list_height(&layout, entries.len().max(1));
+        let visible = inline_list_height_at(
+            &layout,
+            entries.len().max(1),
+            block.start_row(),
+            sunset::Artwork::Wallpaper.enabled(),
+        );
         vim::sync_viewport(&mut selected, &mut offset, entries.len(), visible);
 
         block.begin(&mut out)?;
@@ -2125,9 +2410,11 @@ fn interactive_pick_file(header: &str, start_dir: &Path, dirs_only: bool) -> UiR
             )?;
         }
         lines_drawn += 1;
-        block.finish(&mut out, lines_drawn)?;
+        block.finish(&mut out, layout, lines_drawn)?;
 
         let Some(key) = read_key_press()? else {
+            block.clear(&mut out)?;
+            block.refresh_start_row();
             continue;
         };
         status_msg.clear();
@@ -2354,9 +2641,17 @@ fn interactive_pager(title: &str, cleaned: &str, raw_for_copy: &str) -> UiResult
     loop {
         let theme = Theme::load();
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
+        let layout = Layout::from_size(cols, rows);
+        let wallpaper_on =
+            sunset::Artwork::Wallpaper.enabled() && cols >= 80 && usize::from(rows) >= sunset::WAVE_ROWS + 8;
+        let usable_rows = if wallpaper_on {
+            rows.saturating_sub(sunset::WAVE_ROWS as u16)
+        } else {
+            rows
+        };
         let cols_usize = usize::from(cols.max(24));
         let body_width = cols_usize.saturating_sub(2).max(16);
-        let body_height = usize::from(rows.saturating_sub(4)).max(1);
+        let body_height = usize::from(usable_rows.saturating_sub(4)).max(1);
         let wrapped = wrap_pager_lines(cleaned, body_width);
         let max_offset = wrapped.len().saturating_sub(body_height);
         offset = offset.min(max_offset);
@@ -2441,17 +2736,17 @@ fn interactive_pager(title: &str, cleaned: &str, raw_for_copy: &str) -> UiResult
             }
         }
 
-        if rows > 2 {
+        if usable_rows > 2 {
             queue!(
                 out,
-                MoveTo(0, rows - 2),
+                MoveTo(0, usable_rows - 2),
                 SetForegroundColor(theme.muted),
                 Print("─".repeat(cols_usize.saturating_sub(1))),
                 ResetColor
             )?;
         }
-        if rows > 0 {
-            queue!(out, MoveTo(1, rows - 1))?;
+        if usable_rows > 0 {
+            queue!(out, MoveTo(1, usable_rows - 1))?;
             let footer_budget = cols_usize.saturating_sub(2);
             if search.editing {
                 let bar = format!("/{}▏  (Enter confirm · Esc cancel)", search.query);
@@ -2483,6 +2778,9 @@ fn interactive_pager(title: &str, cleaned: &str, raw_for_copy: &str) -> UiResult
                     ResetColor
                 )?;
             }
+        }
+        if wallpaper_on {
+            sunset::wallpaper(&mut out, layout, usize::from(usable_rows))?;
         }
         out.flush()?;
 
@@ -2917,6 +3215,49 @@ invalid = "not-a-color"
         assert_eq!(tiny.width, 38);
         assert_eq!(tiny.indent, 1);
         assert!(!tiny.show_logo());
+    }
+
+    #[test]
+    fn inline_list_height_reserves_room_for_cursor_row_and_wallpaper() {
+        let tall = Layout::from_size(120, 60);
+        // Starting at row 25 leaves 35 rows: 2 chrome + 5 wallpaper = 28 visible list items.
+        assert_eq!(inline_list_height_at(&tall, 50, Some(25), true), 28);
+        assert_eq!(inline_list_height_at(&tall, 50, Some(25), false), 33);
+
+        // Narrow terminal (< 80 cols) does not reserve wallpaper rows.
+        let narrow = Layout::from_size(70, 40);
+        assert_eq!(inline_list_height_at(&narrow, 50, Some(10), true), 28);
+    }
+
+    #[test]
+    fn menu_shortcuts_assign_unique_mnemonics_without_clashing_with_vim_keys() {
+        let items = vec![
+            Choice::new(0, "Verdicts & requirement breakdown…"),
+            Choice::new(1, "Read full job ad text"),
+            Choice::new(2, "Open job post in browser ↗"),
+            Choice::new(3, "Documents (Application & Résumé)…"),
+            Choice::new(4, "Apply (delivery, email draft, replies)…"),
+            Choice::new(5, "Jobnet joblog (status, fields, PDFs)…"),
+            Choice::new(6, "Mark as applied"),
+            Choice::new(7, "Re-evaluate match (in background)"),
+            Choice::new(8, "← Back"),
+        ];
+        let keys = assign_menu_shortcuts(&items);
+        assert_eq!(keys[0], Some('v'));
+        assert_eq!(keys[1], Some('r'));
+        assert_eq!(keys[2], Some('o'));
+        assert_eq!(keys[3], Some('d'));
+        assert_eq!(keys[4], Some('a'));
+        assert_eq!(keys[6], Some('m'));
+        assert_eq!(keys[7], Some('e'));
+        assert_eq!(keys[8], None);
+        // No Vim navigation key is ever assigned and all assigned keys are unique.
+        let assigned: Vec<char> = keys.into_iter().flatten().collect();
+        let unique: std::collections::HashSet<char> = assigned.iter().copied().collect();
+        assert_eq!(assigned.len(), unique.len());
+        for ch in assigned {
+            assert!(is_allowed_shortcut(ch), "unexpected reserved key {ch}");
+        }
     }
 
     #[test]

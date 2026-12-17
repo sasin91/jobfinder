@@ -1,4 +1,4 @@
-//! Shortlist, match lists, match detail, documents (with PR-style comments & diffs),
+//! Shortlist, match lists, match detail, documents (with revision feedback & diffs),
 //! Apply delivery, Jobnet joblog, Calls & notes recordings, and manual single/batch matching.
 
 use std::path::{Path, PathBuf};
@@ -11,8 +11,7 @@ use jobfinder::matches::application_delivery::{self, EMAIL};
 use jobfinder::matches::cvr::{self, CvrAddress};
 use jobfinder::matches::document_box::{APPLICATION, DocumentBox, RESUME};
 use jobfinder::matches::document_check::{self, ReviewReport, Severity};
-use jobfinder::matches::document_question::Question;
-use jobfinder::matches::document_writer::{By, Comment, Revision, Said};
+use jobfinder::matches::document_writer::{Comment, Revision};
 use jobfinder::matches::joblog;
 use jobfinder::matches::joblog_panel::{self, JoblogPanel};
 use jobfinder::matches::match_model::{LISTS, SHORTLIST, SortOrder};
@@ -26,10 +25,11 @@ use jobfinder::matches::still_open;
 use jobfinder::matches::text_changes::{self, Change};
 use jobfinder::matches::verdict_row::VerdictRow;
 use jobfinder::preferences;
-use jobfinder::profile::{self, Contact};
+use jobfinder::profile::{self, Contact, profile_model};
 use jobfinder::recordings::recording_service;
 use jobfinder::task_manager::running_work::{Stopped, WorkKind};
 
+use super::modal;
 use super::ui::{self, Abort, Cell, Choice, Tone};
 
 const SORT_ORDERS: [SortOrder; 3] = [SortOrder::Best, SortOrder::Newest, SortOrder::Oldest];
@@ -60,7 +60,6 @@ fn match_tag_for_jobs(jobs: &[llm_jobs::ActiveJob], match_id: i64) -> Vec<String
                     "writing app…".into()
                 });
             }
-            JobKey::AskWriter { match_id: id, .. } if id == match_id => tags.push("asking writer…".into()),
             _ => {}
         }
     }
@@ -101,6 +100,99 @@ fn start_background_reevaluate(context: &Arc<Context>, id: i64, heading: &str) -
             format!("Match #{id} is already being re-evaluated in background ({step})."),
         ),
     }
+}
+
+pub(super) fn parse_match_ids(raw: &str) -> Result<Vec<i64>, String> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for token in raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';')) {
+        let trimmed = token.trim().trim_start_matches('#');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = trimmed
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("Invalid match ID: {token}"))?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err("Enter one or more match IDs (e.g. 1743, 1744).".into());
+    }
+    Ok(ids)
+}
+
+pub(super) fn start_background_reevaluate_many(context: &Arc<Context>, ids: Vec<i64>) -> (Tone, String) {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<i64> = ids.into_iter().filter(|id| *id > 0 && seen.insert(*id)).collect();
+    if ids.is_empty() {
+        return (Tone::Muted, "No matches selected for re-evaluation.".into());
+    }
+    if ids.len() == 1 {
+        return start_background_reevaluate(context, ids[0], "");
+    }
+    let count = ids.len();
+    let job_id = context.llm_jobs.next_job_id();
+    let label = format!("Re-evaluating {count} matches");
+    let work_label = label.clone();
+    let _ = llm_jobs::spawn(
+        context,
+        JobKey::ReevaluateBatch { id: job_id },
+        label,
+        "Starting…",
+        "match/shortlist",
+        "Batch re-evaluation failed",
+        move |ctx, say| async move {
+            let results = Arc::clone(&ctx.running)
+                .run(WorkKind::Matching, work_label, async {
+                    match_service::reevaluate_many(&ctx, &ids, &*say).await
+                })
+                .await
+                .map_err(|Stopped| Stopped::SAID.to_string())?;
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            let mut changes = Vec::new();
+            let mut first_err: Option<String> = None;
+            for (id, res) in results {
+                match res {
+                    Ok(ans) => {
+                        succeeded += 1;
+                        let now = ans.result.score.percent;
+                        if changes.len() < 4 {
+                            changes.push(format!("#{id}: {}%→{now}%", ans.previous_percent));
+                        }
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        if first_err.is_none() {
+                            first_err = Some(format!("#{id}: {}", err.message));
+                        }
+                    }
+                }
+            }
+            if succeeded == 0 {
+                return Err(first_err.unwrap_or_else(|| "No matches could be re-evaluated.".into()));
+            }
+            let mut msg = format!("Re-evaluated {succeeded} of {count} matches.");
+            if !changes.is_empty() {
+                msg.push_str(&format!(" {}", changes.join(", ")));
+                if succeeded > changes.len() {
+                    msg.push('…');
+                }
+            }
+            if failed > 0 {
+                msg.push_str(&format!(" ({failed} failed)"));
+            }
+            Ok(JobOutcome::simple("Batch re-evaluation finished", msg).with_link("match/shortlist"))
+        },
+    );
+    (
+        Tone::Accent,
+        format!("⟳ Re-evaluating {count} matches in background. You'll be notified when done."),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,54 +267,6 @@ fn start_background_write(
         StartOutcome::AlreadyRunning(step) => (
             Tone::Accent,
             format!("{title} is already running in background ({step})."),
-        ),
-    }
-}
-
-fn start_background_ask_writer(
-    context: &Arc<Context>,
-    id: i64,
-    heading: &str,
-    question: Question,
-) -> (Tone, String) {
-    let kind = question.kind;
-    let passage = question.comment.passage.clone();
-    let title = doc_label(kind);
-    let heading_owned = heading.to_string();
-    let link = format!("match/{id}");
-
-    match llm_jobs::spawn(
-        context,
-        JobKey::AskWriter { match_id: id, kind },
-        format!("Asking writer · {title} (#{id})"),
-        "Waiting for writer's reply…",
-        link,
-        "Writer question failed",
-        move |ctx, _say| async move {
-            let answer = match_service::ask_about(&ctx, id, &question)
-                .await
-                .map_err(|err| err.message)?;
-            let reply = answer.said();
-            let detail = if heading_owned.is_empty() {
-                format!("{title} (#{id}): writer replied to your comment.")
-            } else {
-                format!("{heading_owned} — writer replied on {title}.")
-            };
-            Ok(JobOutcome::simple("Writer replied", detail).with_payload(JobPayload::WriterReplied {
-                match_id: id,
-                kind,
-                passage,
-                reply,
-            }))
-        },
-    ) {
-        StartOutcome::Started => (
-            Tone::Accent,
-            "⟳ Sent question to writer in background. You'll be notified when the reply is ready.".into(),
-        ),
-        StartOutcome::AlreadyRunning(step) => (
-            Tone::Accent,
-            format!("Writer is already answering a question on this document ({step})."),
         ),
     }
 }
@@ -495,6 +539,7 @@ async fn browse_with_query(
             ChangeSort,
             Search,
             ClearSearch,
+            ReevaluateMany,
             CheckOpen,
             MatchNew,
             Back,
@@ -538,6 +583,7 @@ async fn browse_with_query(
         if !search.trim().is_empty() {
             options.push(Choice::new(Pick::ClearSearch, "Clear search filter"));
         }
+        options.push(Choice::new(Pick::ReevaluateMany, "Re-evaluate multiple matches…"));
         options.push(Choice::new(Pick::CheckOpen, "Check which jobs are still open"));
         options.push(Choice::new(Pick::MatchNew, "Match a new job (single or batch)…"));
         options.push(Choice::new(Pick::Back, "← Back to dashboard"));
@@ -604,6 +650,66 @@ async fn browse_with_query(
                 search.clear();
                 after_stack.truncate(1);
             }
+            Pick::ReevaluateMany => {
+                #[derive(Clone, Copy)]
+                enum ReevalMode {
+                    PickFromPage,
+                    EnterIds,
+                    Back,
+                }
+                let mode = if page.matches.is_empty() {
+                    ReevalMode::EnterIds
+                } else {
+                    let modes = vec![
+                        Choice::new(
+                            ReevalMode::PickFromPage,
+                            format!("Select from this page ({} matches)…", page.matches.len()),
+                        ),
+                        Choice::new(ReevalMode::EnterIds, "Enter match IDs (e.g. 1743, 1744, 1745)…"),
+                        Choice::new(ReevalMode::Back, "← Back"),
+                    ];
+                    match ui::choose("Re-evaluate multiple matches", &modes, Some(0)) {
+                        Ok(m) => m,
+                        Err(Abort::Back) => ReevalMode::Back,
+                        Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                        Err(Abort::Error(err)) => return Err(err),
+                    }
+                };
+                match mode {
+                    ReevalMode::PickFromPage => {
+                        let choices: Vec<Choice<i64>> = page
+                            .matches
+                            .iter()
+                            .map(|row| {
+                                Choice::new(
+                                    row.id,
+                                    format!("#{} · {}% · {}", row.id, row.percent, row.title),
+                                )
+                            })
+                            .collect();
+                        match ui::choose_many("Select matches to re-evaluate", &choices, &[]) {
+                            Ok(ids) if !ids.is_empty() => {
+                                notice = Some(start_background_reevaluate_many(context, ids));
+                            }
+                            Ok(_) | Err(Abort::Back) => {}
+                            Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                            Err(Abort::Error(err)) => return Err(err),
+                        }
+                    }
+                    ReevalMode::EnterIds => {
+                        match ui::input("Match IDs to re-evaluate", "e.g. 1743, 1744, 1745", "", false) {
+                            Ok(typed) => match parse_match_ids(&typed) {
+                                Ok(ids) => notice = Some(start_background_reevaluate_many(context, ids)),
+                                Err(err) => notice = Some((Tone::Warn, err)),
+                            },
+                            Err(Abort::Back) => {}
+                            Err(Abort::Later) => return Ok(Outcome::Back(None)),
+                            Err(Abort::Error(err)) => return Err(err),
+                        }
+                    }
+                    ReevalMode::Back => {}
+                }
+            }
             Pick::CheckOpen => {
                 let checked = ui::spin(
                     "Checking whether your jobs are still open…",
@@ -665,14 +771,6 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
                             edited_app = doc_state.text_of(APPLICATION);
                             edited_resume = doc_state.text_of(RESUME);
                             reload_from_db = true;
-                        }
-                        JobPayload::WriterReplied {
-                            kind,
-                            passage,
-                            reply,
-                            ..
-                        } => {
-                            doc_state.attach_writer_reply(kind, &passage, reply);
                         }
                         JobPayload::MatchReevaluated { .. } => {
                             reload_from_db = true;
@@ -829,6 +927,7 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
 
         #[derive(Clone, Copy)]
         enum Action {
+            WatchLive,
             Refresh,
             Verdicts,
             JobAd,
@@ -849,7 +948,14 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
 
         let mut options = Vec::new();
         if !match_jobs.is_empty() {
-            options.push(Choice::new(Action::Refresh, "↻ Refresh status (background AI running)"));
+            let first = &match_jobs[0];
+            let chars = context.llm_jobs.output_chars(&first.key);
+            let activity = modal::format_activity(first.started_at, None, chars);
+            options.push(Choice::new(
+                Action::WatchLive,
+                format!("⠋ Watch live AI output (modal · {} · {activity})…", first.step),
+            ));
+            options.push(Choice::new(Action::Refresh, "↻ Refresh status"));
         }
         options.push(Choice::new(Action::Verdicts, "Verdicts & requirement breakdown…"));
         options.push(Choice::new(Action::JobAd, "Read full job ad text"));
@@ -904,8 +1010,19 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
 
         match action {
             Action::Back => return Ok(Outcome::Back(None)),
+            Action::WatchLive => {
+                let first_key = match_jobs.first().map(|j| j.key.clone());
+                let _ = modal::run_live_modal(context, first_key);
+                continue;
+            }
             Action::Refresh => continue,
-            Action::Verdicts => browse_verdicts(&result)?,
+            Action::Verdicts => {
+                if browse_verdicts(context, &result).await?
+                    && let Some(id) = result.saved_id
+                {
+                    notice = Some(start_background_reevaluate(context, id, &heading));
+                }
+            }
             Action::JobAd => {
                 let _ = ui::pager(&format!("Job ad · {heading}"), &result.job_text);
             }
@@ -1093,17 +1210,58 @@ pub(super) async fn view_result(context: &Arc<Context>, mut result: MatchResult)
     }
 }
 
-fn browse_verdicts(result: &MatchResult) -> Result<(), String> {
+fn profile_kind_for_section(heading: &str) -> Option<&'static str> {
+    let lower = heading.to_lowercase();
+    if lower.contains("location") || lower.contains("level") {
+        return None;
+    }
+    if lower.contains("language") {
+        Some("language")
+    } else {
+        Some("skill")
+    }
+}
+
+/// Returns `Ok(true)` if the user added items to their CV profile and asked to re-evaluate right away.
+async fn browse_verdicts(context: &Context, result: &MatchResult) -> Result<bool, String> {
     let mut filter = "all";
+    let mut notice: Option<(Tone, String)> = None;
     loop {
         let subtitle = format!("Verdicts · filter: {filter}");
         ui::draw_banner(Some(&subtitle));
+        if let Some((tone, msg)) = notice.take() {
+            ui::notice(tone, &msg);
+            println!();
+        }
+
+        let addable: Vec<(&'static str, String, String)> = result
+            .sections
+            .iter()
+            .filter_map(|section| {
+                let kind = profile_kind_for_section(&section.heading)?;
+                Some((section, kind))
+            })
+            .flat_map(|(section, kind)| {
+                section.rows.iter().filter(|item| item.verdict != "met").map(move |item| {
+                    (
+                        kind,
+                        item.text.clone(),
+                        format!("[{}] {} · {}", item.verdict.to_uppercase(), section.heading, item.text),
+                    )
+                })
+            })
+            .collect();
 
         let text = format_verdicts(&result.sections, filter);
-        let mut options: Vec<Choice<&'static str>> = vec![
-            Choice::new("__view__", "View verdicts in pager"),
-            Choice::new("all", "Filter: All"),
-        ];
+        let mut options: Vec<Choice<&'static str>> = vec![Choice::new("__view__", "View verdicts in pager")];
+        if !addable.is_empty() {
+            options.push(Choice::new(
+                "__add_missing__",
+                format!("+ Add missing/partial items to CV profile ({})…", addable.len()),
+            ));
+        }
+        options.push(Choice::new("__add_custom__", "+ Add custom skills to CV profile…"));
+        options.push(Choice::new("all", "Filter: All"));
         for f in &result.filters {
             if f.key != "all" {
                 options.push(Choice::new(f.key, format!("Filter: {} ({})", f.label, f.count)));
@@ -1145,9 +1303,102 @@ fn browse_verdicts(result: &MatchResult) -> Result<(), String> {
         println!();
 
         match ui::choose("Verdicts", &options, Some(0)) {
-            Ok("__back__") | Err(Abort::Back | Abort::Later) => return Ok(()),
+            Ok("__back__") | Err(Abort::Back | Abort::Later) => return Ok(false),
             Ok("__view__") => {
                 let _ = ui::pager("Requirement verdicts", &text);
+            }
+            Ok("__add_missing__") => {
+                let choices: Vec<Choice<usize>> = addable
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, _, label))| Choice::new(idx, label.clone()))
+                    .collect();
+                match ui::choose_many("Select items to add to your CV profile", &choices, &[]) {
+                    Ok(picked) if !picked.is_empty() => {
+                        let mut skills = Vec::new();
+                        let mut languages = Vec::new();
+                        for idx in picked {
+                            let (kind, item_text, _) = &addable[idx];
+                            if *kind == "language" {
+                                languages.push(item_text.clone());
+                            } else {
+                                skills.push(item_text.clone());
+                            }
+                        }
+                        let mut added = 0usize;
+                        if !skills.is_empty() {
+                            added += profile_model::add_lines(context.db(), "skill", &skills)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if !languages.is_empty() {
+                            added += profile_model::add_lines(context.db(), "language", &languages)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if added == 0 {
+                            notice = Some((Tone::Muted, "All selected items are already in your CV profile.".into()));
+                        } else if result.saved_id.is_some()
+                            && matches!(
+                                ui::confirm(
+                                    &format!("Added {added} item(s) to your CV profile. Re-evaluate this match now?"),
+                                    true,
+                                    "Re-evaluate now",
+                                    "Later",
+                                ),
+                                Ok(true)
+                            )
+                        {
+                            return Ok(true);
+                        } else {
+                            notice = Some((
+                                Tone::Ok,
+                                format!("Added {added} item(s) to your CV profile."),
+                            ));
+                        }
+                    }
+                    Ok(_) | Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(false),
+                    Err(Abort::Error(err)) => return Err(err),
+                }
+            }
+            Ok("__add_custom__") => {
+                match ui::input(
+                    "Skills to add (comma-separated)",
+                    "e.g. MySQL, Redis, SOLID principles, webhooks",
+                    "",
+                    false,
+                ) {
+                    Ok(typed) => {
+                        let items = profile_model::parse_list_items(&typed);
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let added = profile_model::add_lines(context.db(), "skill", &items)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if added == 0 {
+                            notice = Some((Tone::Muted, "Those skills are already in your CV profile.".into()));
+                        } else if result.saved_id.is_some()
+                            && matches!(
+                                ui::confirm(
+                                    &format!("Added {added} skill(s) to your CV profile. Re-evaluate this match now?"),
+                                    true,
+                                    "Re-evaluate now",
+                                    "Later",
+                                ),
+                                Ok(true)
+                            )
+                        {
+                            return Ok(true);
+                        } else {
+                            notice = Some((Tone::Ok, format!("Added {added} skill(s) to your CV profile.")));
+                        }
+                    }
+                    Err(Abort::Back) => {}
+                    Err(Abort::Later) => return Ok(false),
+                    Err(Abort::Error(err)) => return Err(err),
+                }
             }
             Ok(key) => filter = key,
             Err(Abort::Error(err)) => return Err(err),
@@ -1272,7 +1523,7 @@ async fn reject_flow(context: &Context, id: i64, heading: &str) -> Result<Option
 }
 
 // ---------------------------------------------------------------------------
-// Documents (Application & Résumé, Comments, Ask writer, Revise, Diff, PDFs)
+// Documents (Application & Résumé, Revise with feedback, Diff, PDFs)
 // ---------------------------------------------------------------------------
 
 struct DocSession {
@@ -1285,7 +1536,7 @@ struct DocSession {
 struct DocEntry {
     doc: DocumentBox,
     edited: String,
-    threads: Vec<Comment>,
+    last_feedback: String,
     last_changes: Option<Vec<Change>>,
     verified: bool,
 }
@@ -1308,7 +1559,7 @@ impl DocSession {
                 .map(|doc| DocEntry {
                     edited: doc.text.clone(),
                     doc,
-                    threads: Vec::new(),
+                    last_feedback: String::new(),
                     last_changes: None,
                     verified: false,
                 })
@@ -1349,7 +1600,7 @@ impl DocSession {
                         && *rk == fresh.kind
                     {
                         existing.last_changes = Some(text_changes::changes(before, &fresh.text));
-                        existing.threads.clear();
+                        existing.last_feedback.clear();
                     }
                     existing.edited = fresh.text.clone();
                     existing.doc = fresh.clone();
@@ -1365,21 +1616,6 @@ impl DocSession {
         }
     }
 
-    fn attach_writer_reply(&mut self, kind: &str, passage: &str, reply: String) {
-        if let Some(entry) = self.boxes.iter_mut().find(|b| b.doc.kind == kind)
-            && let Some(thread) = entry
-                .threads
-                .iter_mut()
-                .rev()
-                .find(|t| t.passage == passage)
-        {
-            thread.said.push(Said {
-                by: By::Writer,
-                text: reply,
-            });
-        }
-    }
-
     fn drain_finished_for_match(
         &mut self,
         context: &Context,
@@ -1391,25 +1627,15 @@ impl DocSession {
         for done in context.llm_jobs.take_finished_for_match(id) {
             let tone = finished_notice_tone(&done);
             let msg = format!("{}: {}", done.title, done.message);
-            match done.payload {
-                JobPayload::DocumentWritten {
-                    kind,
-                    boxes,
-                    comparison,
-                    revised_before,
-                    ..
-                } => {
-                    self.apply_write_parts(&boxes, comparison, revised_before.map(|b| (kind, b)));
-                }
-                JobPayload::WriterReplied {
-                    kind,
-                    passage,
-                    reply,
-                    ..
-                } => {
-                    self.attach_writer_reply(kind, &passage, reply);
-                }
-                _ => {}
+            if let JobPayload::DocumentWritten {
+                kind,
+                boxes,
+                comparison,
+                revised_before,
+                ..
+            } = done.payload
+            {
+                self.apply_write_parts(&boxes, comparison, revised_before.map(|b| (kind, b)));
             }
             notices.push((tone, msg));
         }
@@ -1509,21 +1735,14 @@ async fn documents_menu(
         }
 
         let match_jobs = context.llm_jobs.active_for_match(id);
-        let any_doc_running = match_jobs.iter().any(|j| {
-            matches!(
-                j.key,
-                JobKey::DocumentWrite { .. } | JobKey::AskWriter { .. }
-            )
-        });
+        let any_doc_running = match_jobs
+            .iter()
+            .any(|j| matches!(j.key, JobKey::DocumentWrite { .. }));
         ui::show_bg_jobs(context, Some(id));
 
         let mut rows = Vec::new();
         for entry in &session.boxes {
             let write_step = context.llm_jobs.step_of(&JobKey::DocumentWrite {
-                match_id: id,
-                kind: entry.doc.kind,
-            });
-            let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
                 match_id: id,
                 kind: entry.doc.kind,
             });
@@ -1535,25 +1754,12 @@ async fn documents_menu(
                 ("Not written yet".into(), Tone::Muted)
             } else {
                 let words = entry.edited.split_whitespace().count();
-                let threads = if entry.threads.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {} comment(s)", entry.threads.len())
-                };
                 let earlier = if entry.doc.earlier.is_empty() {
                     String::new()
                 } else {
                     format!(" · {} earlier", entry.doc.earlier.len())
                 };
-                let asking = if ask_step.is_some() {
-                    " · ⟳ asking writer…"
-                } else {
-                    ""
-                };
-                (
-                    format!("✓ {words} words{threads}{earlier}{asking}"),
-                    if ask_step.is_some() { Tone::Accent } else { Tone::Ok },
-                )
+                (format!("✓ {words} words{earlier}"), Tone::Ok)
             };
             rows.push(vec![
                 Cell::styled(entry.doc.title, Tone::Bright),
@@ -1580,6 +1786,7 @@ async fn documents_menu(
 
         #[derive(Clone)]
         enum Pick {
+            WatchLive,
             Refresh,
             WriteNow(usize),
             OpenDoc(usize),
@@ -1591,7 +1798,20 @@ async fn documents_menu(
 
         let mut options = Vec::new();
         if any_doc_running {
-            options.push(Choice::new(Pick::Refresh, "↻ Refresh status (writing in background)"));
+            let first = match_jobs
+                .iter()
+                .find(|j| matches!(j.key, JobKey::DocumentWrite { .. }));
+            let detail = first
+                .map(|j| {
+                    let chars = context.llm_jobs.output_chars(&j.key);
+                    format!("{} · {}", j.step, modal::format_activity(j.started_at, None, chars))
+                })
+                .unwrap_or_else(|| "writing in background".into());
+            options.push(Choice::new(
+                Pick::WatchLive,
+                format!("⠋ Watch live AI output (modal · {detail})…"),
+            ));
+            options.push(Choice::new(Pick::Refresh, "↻ Refresh status"));
         }
         for (idx, entry) in session.boxes.iter().enumerate() {
             let write_step = context.llm_jobs.step_of(&JobKey::DocumentWrite {
@@ -1648,6 +1868,14 @@ async fn documents_menu(
                 *edited_resume = session.text_of(RESUME);
                 return Ok(DocNav::Back(None));
             }
+            Ok(Pick::WatchLive) => {
+                let first_key = match_jobs
+                    .iter()
+                    .find(|j| matches!(j.key, JobKey::DocumentWrite { .. }))
+                    .map(|j| j.key.clone());
+                let _ = modal::run_live_modal(context, first_key);
+                continue;
+            }
             Ok(Pick::Refresh) => continue,
             Ok(Pick::LanguageModels) => return Ok(DocNav::OpenLanguageModels),
             Ok(Pick::OpenComparison(open_id)) => return Ok(DocNav::OpenMatch(open_id)),
@@ -1665,6 +1893,7 @@ async fn documents_menu(
             }
             Ok(Pick::WriteNow(idx)) => {
                 let kind = session.boxes[idx].doc.kind;
+                let key = JobKey::DocumentWrite { match_id: id, kind };
                 notice = Some(start_background_write(
                     context,
                     id,
@@ -1674,6 +1903,7 @@ async fn documents_menu(
                     None,
                     None,
                 ));
+                let _ = modal::run_live_modal(context, Some(key));
             }
             Ok(Pick::OpenDoc(idx)) => {
                 let kind = session.boxes[idx].doc.kind;
@@ -1724,10 +1954,6 @@ async fn single_document_menu(
             match_id: id,
             kind,
         });
-        let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
-            match_id: id,
-            kind,
-        });
 
         ui::draw_banner(Some(&format!("{title} · #{id} · {heading}")));
         if let Some((tone, msg)) = notice.take() {
@@ -1745,10 +1971,6 @@ async fn single_document_menu(
                 Tone::Accent,
                 &format!("⟳ Generating {title} in background ({step}). You can go back and will be notified when done."),
             );
-            println!();
-        }
-        if let Some(step) = &ask_step {
-            ui::notice(Tone::Accent, &format!("⟳ Asking writer in background ({step})."));
             println!();
         }
         if entry.doc.off {
@@ -1789,23 +2011,38 @@ async fn single_document_menu(
 
         #[derive(Clone, Copy)]
         enum Action {
+            WatchLive,
             Refresh,
             Open,
             Write,
             ToggleVerified,
             Copy,
             SavePdf,
-            ReviewThreads,
-            Revise,
+            CommentAndRevise,
             ViewDiff,
             EarlierVersions,
             LanguageModels,
             Back,
         }
 
+        let doc_write_key = JobKey::DocumentWrite { match_id: id, kind };
+        let has_recent_stream = context.llm_jobs.output_snapshot(&doc_write_key).is_some();
+
         let mut options = Vec::new();
-        if write_step.is_some() || ask_step.is_some() {
-            options.push(Choice::new(Action::Refresh, "↻ Refresh status (background AI running)"));
+        if let Some(step) = write_step.as_deref() {
+            let chars = context.llm_jobs.output_chars(&doc_write_key);
+            let suffix = if chars > 0 {
+                format!("{step} · {chars} chars")
+            } else {
+                step.to_string()
+            };
+            options.push(Choice::new(
+                Action::WatchLive,
+                format!("⠋ Watch live AI output (modal · {suffix})…"),
+            ));
+            options.push(Choice::new(Action::Refresh, "↻ Refresh status"));
+        } else if has_recent_stream {
+            options.push(Choice::new(Action::WatchLive, "View last AI generation output (modal)…"));
         }
         if has_text {
             options.push(Choice::new(Action::Open, "Open"));
@@ -1836,16 +2073,10 @@ async fn single_document_menu(
             ));
             options.push(Choice::new(Action::Copy, "Copy to clipboard"));
             options.push(Choice::new(Action::SavePdf, "Save as PDF…"));
-            let thread_label = if entry.threads.is_empty() {
-                "Comment / Ask writer about a passage…".into()
-            } else {
-                format!("Review comment threads ({})…", entry.threads.len())
-            };
-            options.push(Choice::new(Action::ReviewThreads, thread_label));
-            if !entry.threads.is_empty() && !entry.doc.off {
+            if !entry.doc.off {
                 options.push(Choice::new(
-                    Action::Revise,
-                    format!("Revise on {} comment thread(s) (AI, in background)", entry.threads.len()),
+                    Action::CommentAndRevise,
+                    "Comment & revise (AI, in background)…",
                 ));
             }
             if entry.last_changes.is_some() {
@@ -1868,6 +2099,10 @@ async fn single_document_menu(
 
         match picked {
             Action::Back => return Ok(DocNav::Back(None)),
+            Action::WatchLive => {
+                let _ = modal::run_live_modal(context, Some(doc_write_key));
+                continue;
+            }
             Action::Refresh => continue,
             Action::LanguageModels => return Ok(DocNav::OpenLanguageModels),
             Action::Open => {
@@ -1886,6 +2121,7 @@ async fn single_document_menu(
             }
             Action::Write => {
                 if write_step.is_some() {
+                    let _ = modal::run_live_modal(context, Some(doc_write_key));
                     continue;
                 }
                 if has_text {
@@ -1910,6 +2146,7 @@ async fn single_document_menu(
                     None,
                     None,
                 ));
+                let _ = modal::run_live_modal(context, Some(doc_write_key));
             }
             Action::ToggleVerified => {
                 session.boxes[idx].verified = !session.boxes[idx].verified;
@@ -1952,17 +2189,31 @@ async fn single_document_menu(
                     notice = Some((Tone::Ok, msg));
                 }
             }
-            Action::ReviewThreads => {
-                Box::pin(threads_menu(context, id, heading, notes, &mut session.boxes[idx])).await?;
-            }
-            Action::Revise => {
+            Action::CommentAndRevise => {
                 if write_step.is_some() {
+                    let _ = modal::run_live_modal(context, Some(doc_write_key));
+                    continue;
+                }
+                let initial = session.boxes[idx].last_feedback.clone();
+                let feedback = match ui::input(
+                    "Comment",
+                    "Feedback to generate a better revised version",
+                    &initial,
+                    false,
+                ) {
+                    Ok(text) => text.trim().to_string(),
+                    Err(Abort::Back) => continue,
+                    Err(Abort::Later) => return Ok(DocNav::Back(None)),
+                    Err(Abort::Error(err)) => return Err(err),
+                };
+                if feedback.is_empty() {
                     continue;
                 }
                 let before = session.boxes[idx].edited.clone();
+                session.boxes[idx].last_feedback = feedback.clone();
                 let revision = Revision {
                     previous: before.clone(),
-                    comments: session.boxes[idx].threads.clone(),
+                    comments: vec![Comment::general(feedback)],
                 };
                 notice = Some(start_background_write(
                     context,
@@ -1973,6 +2224,7 @@ async fn single_document_menu(
                     Some(revision),
                     Some(before),
                 ));
+                let _ = modal::run_live_modal(context, Some(doc_write_key));
             }
             Action::ViewDiff => {
                 if let Some(changes) = &session.boxes[idx].last_changes {
@@ -1983,286 +2235,6 @@ async fn single_document_menu(
             Action::EarlierVersions => {
                 earlier_versions_menu(context, id, &session.boxes[idx].doc).await?;
             }
-        }
-    }
-}
-
-fn drain_writer_replies(context: &Context, id: i64, entry: &mut DocEntry) -> Option<(Tone, String)> {
-    let key = JobKey::AskWriter {
-        match_id: id,
-        kind: entry.doc.kind,
-    };
-    let done = context.llm_jobs.take_finished_for(&key)?;
-    let tone = finished_notice_tone(&done);
-    let msg = format!("{}: {}", done.title, done.message);
-    if let JobPayload::WriterReplied { passage, reply, .. } = done.payload
-        && let Some(thread) = entry.threads.iter_mut().rev().find(|t| t.passage == passage)
-    {
-        thread.said.push(Said {
-            by: By::Writer,
-            text: reply,
-        });
-    }
-    Some((tone, msg))
-}
-
-async fn threads_menu(
-    context: &Arc<Context>,
-    id: i64,
-    heading: &str,
-    notes: &str,
-    entry: &mut DocEntry,
-) -> Result<(), String> {
-    let mut notice: Option<(Tone, String)> = None;
-
-    loop {
-        if let Some(done_notice) = drain_writer_replies(context, id, entry) {
-            notice = Some(done_notice);
-        }
-        let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
-            match_id: id,
-            kind: entry.doc.kind,
-        });
-
-        ui::draw_banner(Some(&format!("Review threads · {}", entry.doc.title)));
-        if let Some((tone, msg)) = notice.take() {
-            ui::notice(tone, &msg);
-            println!();
-        }
-        if let Some(step) = &ask_step {
-            ui::notice(Tone::Accent, &format!("⟳ Asking writer in background ({step})."));
-            println!();
-        }
-        if entry.threads.is_empty() {
-            ui::notice(
-                Tone::Muted,
-                "No comment threads yet. Start a thread on a passage to ask the writer or queue a revision.",
-            );
-        } else {
-            let rows: Vec<Vec<Cell>> = entry
-                .threads
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let last = c.said.last().map(|s| s.text.as_str()).unwrap_or("");
-                    vec![
-                        Cell::styled(format!("#{}", i + 1), Tone::Accent),
-                        Cell::styled(ui::fit_width(&c.passage, 32), Tone::Bright),
-                        Cell::plain(ui::fit_width(last, 42)),
-                    ]
-                })
-                .collect();
-            ui::table(&["#", "Passage", "Latest comment"], &rows);
-        }
-        println!();
-
-        #[derive(Clone, Copy)]
-        enum Pick {
-            Refresh,
-            NewComment,
-            NewAsk,
-            Open(usize),
-            Back,
-        }
-
-        let mut options = Vec::new();
-        if ask_step.is_some() {
-            options.push(Choice::new(Pick::Refresh, "↻ Refresh (waiting for writer reply)"));
-        }
-        options.push(Choice::new(
-            Pick::NewComment,
-            "Add a comment on a passage (for Revise)…",
-        ));
-        options.push(Choice::new(
-            Pick::NewAsk,
-            "Ask the writer about a passage (AI reply, in background)…",
-        ));
-        for (idx, c) in entry.threads.iter().enumerate() {
-            options.push(Choice::new(
-                Pick::Open(idx),
-                format!(
-                    "Thread #{}: \"{}\" ({} messages)",
-                    idx + 1,
-                    ui::fit_width(&c.passage, 36),
-                    c.said.len()
-                ),
-            ));
-        }
-        options.push(Choice::new(Pick::Back, "← Back to document"));
-
-        match ui::choose("Comment threads", &options, Some(0)) {
-            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(()),
-            Ok(Pick::Refresh) => continue,
-            Ok(Pick::NewComment) => {
-                if let Some(comment) = pick_passage_and_comment(&entry.edited)? {
-                    entry.threads.push(comment);
-                    notice = Some((Tone::Ok, "Added comment thread.".into()));
-                }
-            }
-            Ok(Pick::NewAsk) => {
-                if let Some(comment) = pick_passage_and_comment(&entry.edited)? {
-                    let q = Question {
-                        kind: entry.doc.kind,
-                        document: entry.edited.clone(),
-                        comment: comment.clone(),
-                        notes: notes.to_string(),
-                    };
-                    entry.threads.push(comment);
-                    notice = Some(start_background_ask_writer(context, id, heading, q));
-                }
-            }
-            Ok(Pick::Open(idx)) => {
-                if let Some(msg) = Box::pin(open_thread(context, id, heading, notes, entry, idx)).await? {
-                    notice = Some((Tone::Ok, msg));
-                }
-            }
-            Err(Abort::Error(err)) => return Err(err),
-        }
-    }
-}
-
-fn pick_passage_and_comment(document: &str) -> Result<Option<Comment>, String> {
-    let paragraphs: Vec<String> = document
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    let mut choices: Vec<Choice<Option<String>>> = paragraphs
-        .iter()
-        .enumerate()
-        .map(|(i, p)| Choice::new(Some(p.clone()), format!("¶{}: {}", i + 1, ui::fit_width(p, 58))))
-        .collect();
-    choices.push(Choice::new(None, "Type or paste a specific passage…"));
-
-    let passage = match ui::choose("Select passage to comment on", &choices, Some(0)) {
-        Ok(Some(p)) => p,
-        Ok(None) => match ui::input("Passage", "Quote a sentence or phrase", "", false) {
-            Ok(p) if !p.trim().is_empty() => p,
-            Ok(_) | Err(Abort::Back | Abort::Later) => return Ok(None),
-            Err(Abort::Error(err)) => return Err(err),
-        },
-        Err(Abort::Back | Abort::Later) => return Ok(None),
-        Err(Abort::Error(err)) => return Err(err),
-    };
-
-    let comment = match ui::input("Your comment or question", "What should change or be explained?", "", false) {
-        Ok(c) if !c.trim().is_empty() => c,
-        Ok(_) | Err(Abort::Back | Abort::Later) => return Ok(None),
-        Err(Abort::Error(err)) => return Err(err),
-    };
-
-    Ok(Some(Comment {
-        passage,
-        said: vec![Said {
-            by: By::Candidate,
-            text: comment,
-        }],
-    }))
-}
-
-async fn open_thread(
-    context: &Arc<Context>,
-    id: i64,
-    heading: &str,
-    notes: &str,
-    entry: &mut DocEntry,
-    idx: usize,
-) -> Result<Option<String>, String> {
-    let mut notice: Option<(Tone, String)> = None;
-    loop {
-        if let Some(done_notice) = drain_writer_replies(context, id, entry) {
-            notice = Some(done_notice);
-        }
-        let ask_step = context.llm_jobs.step_of(&JobKey::AskWriter {
-            match_id: id,
-            kind: entry.doc.kind,
-        });
-        let Some(thread) = entry.threads.get(idx) else {
-            return Ok(None);
-        };
-        ui::draw_banner(Some(&format!("Thread #{}", idx + 1)));
-        if let Some((tone, msg)) = notice.take() {
-            ui::notice(tone, &msg);
-            println!();
-        }
-        if let Some(step) = &ask_step {
-            ui::notice(Tone::Accent, &format!("⟳ Asking writer in background ({step})."));
-            println!();
-        }
-        ui::card(Some("Passage"), std::slice::from_ref(&thread.passage), Tone::Accent);
-        println!();
-        let lines: Vec<String> = thread
-            .said
-            .iter()
-            .map(|s| {
-                let who = match s.by {
-                    By::Candidate => "You",
-                    By::Writer => "Writer",
-                };
-                format!("{who}: {}", s.text)
-            })
-            .collect();
-        ui::card(Some("Conversation"), &lines, Tone::Normal);
-        println!();
-
-        #[derive(Clone, Copy)]
-        enum Pick {
-            Refresh,
-            Reply,
-            Ask,
-            Remove,
-            Back,
-        }
-
-        let mut options = Vec::new();
-        if ask_step.is_some() {
-            options.push(Choice::new(Pick::Refresh, "↻ Refresh (waiting for writer reply)"));
-        }
-        options.push(Choice::new(Pick::Reply, "Add follow-up comment…"));
-        options.push(Choice::new(
-            Pick::Ask,
-            "Ask the writer a follow-up question (AI, in background)…",
-        ));
-        options.push(Choice::new(Pick::Remove, "Remove this thread"));
-        options.push(Choice::new(Pick::Back, "← Back to threads"));
-
-        match ui::choose("Thread actions", &options, Some(0)) {
-            Ok(Pick::Back) | Err(Abort::Back | Abort::Later) => return Ok(None),
-            Ok(Pick::Refresh) => continue,
-            Ok(Pick::Remove) => {
-                entry.threads.remove(idx);
-                return Ok(Some("Removed comment thread.".into()));
-            }
-            Ok(Pick::Reply) => {
-                if let Ok(text) = ui::input("Reply", "Add a comment", "", false)
-                    && !text.trim().is_empty()
-                {
-                    entry.threads[idx].said.push(Said {
-                        by: By::Candidate,
-                        text,
-                    });
-                }
-            }
-            Ok(Pick::Ask) => {
-                if let Ok(text) = ui::input("Question for writer", "Ask about this passage", "", false)
-                    && !text.trim().is_empty()
-                {
-                    entry.threads[idx].said.push(Said {
-                        by: By::Candidate,
-                        text,
-                    });
-                    let q = Question {
-                        kind: entry.doc.kind,
-                        document: entry.edited.clone(),
-                        comment: entry.threads[idx].clone(),
-                        notes: notes.to_string(),
-                    };
-                    notice = Some(start_background_ask_writer(context, id, heading, q));
-                }
-            }
-            Err(Abort::Error(err)) => return Err(err),
         }
     }
 }
@@ -3872,5 +3844,13 @@ mod tests {
         );
         assert_eq!(match_tag_for_jobs(&jobs, 7), vec!["re-evaluating…".to_string()]);
         assert!(match_tag_for_jobs(&jobs, 99).is_empty());
+    }
+
+    #[test]
+    fn parse_match_ids_accepts_hashes_commas_spaces_and_deduplicates() {
+        assert_eq!(parse_match_ids("#1743, 1744 1745; #1744").unwrap(), vec![1743, 1744, 1745]);
+        assert!(parse_match_ids("   ").is_err());
+        assert!(parse_match_ids("1744, nope").is_err());
+        assert!(parse_match_ids("0").is_err());
     }
 }

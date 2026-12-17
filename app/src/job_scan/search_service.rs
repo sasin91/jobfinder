@@ -2,7 +2,7 @@
 //! it found, the search form, deleting, and dismissing a post. The scan itself is scan_service.
 
 use super::found_post_card::FoundPostCard;
-use super::job_scan_model::{self as model, JobSearch, SearchFields};
+use super::job_scan_model::{self as model, JobSearch, ScanRunSummary, SearchFields};
 use super::job_search_card::JobSearchCard;
 use super::job_search_rules::{self, MAX_FIELD, MAX_KEYWORDS, MAX_NAME, MAX_SITES_TEXT, MAX_TAILOR_FROM};
 use super::job_search_summary::JobSearchSummary;
@@ -150,6 +150,45 @@ pub async fn search_page(context: &Context, id: i64, dismissed: bool, after: &st
         posts: batch.rows.iter().map(FoundPostCard::from).collect(),
         next_after: batch.next,
         timeline: ScanTimeline::from(&steps),
+    })
+}
+
+/// A post discovered during a scan, paired with the search that found it.
+pub struct ScanPostCard {
+    pub search_id: i64,
+    pub search_name: String,
+    pub card: FoundPostCard,
+}
+
+/// The posts discovered across one or more runs of a scan.
+pub struct ScanPostsPage {
+    pub runs: Vec<ScanRunSummary>,
+    pub posts: Vec<ScanPostCard>,
+    pub dismissed_count: usize,
+}
+
+/// Loads all posts discovered during the given `job_search_runs` ids, best match first.
+pub async fn scan_posts(context: &Context, run_ids: &[i64], show_dismissed: bool) -> Result<ScanPostsPage, ServiceError> {
+    let db = context.db();
+    let runs = model::runs_by_ids(db, run_ids).await?;
+    let all = model::posts_for_runs(db, run_ids, true).await?;
+    let dismissed_count = all
+        .iter()
+        .filter(|row| row.post.status == model::DISMISSED)
+        .count();
+    let posts = all
+        .iter()
+        .filter(|row| show_dismissed || row.post.status != model::DISMISSED)
+        .map(|row| ScanPostCard {
+            search_id: row.job_search_id,
+            search_name: row.search_name.clone(),
+            card: FoundPostCard::from(&row.post),
+        })
+        .collect();
+    Ok(ScanPostsPage {
+        runs,
+        posts,
+        dismissed_count,
     })
 }
 

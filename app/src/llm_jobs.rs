@@ -1,5 +1,5 @@
 //! General background runner and live status tracker for user-initiated LLM generation tasks
-//! (writing applications/résumés, revising documents, asking the writer, re-evaluating matches,
+//! (writing applications/résumés, revising documents, re-evaluating matches,
 //! matching job posts, importing CVs, learning writing style, and checking local models).
 //!
 //! Every background LLM job:
@@ -22,16 +22,22 @@ use crate::context::Context;
 use crate::matches::document_box::DocumentBox;
 use crate::matches::resume_comparison::ResumeComparison;
 use crate::notifications::{self, Kind, Notice};
+use crate::task_scope::{self, OutputEvent};
+
+/// Maximum bytes kept in a single job's live output buffer (64 KiB).
+const MAX_STREAM_BYTES: usize = 64 * 1024;
+/// How many recently finished jobs retain their streamed output for post-completion inspection.
+const MAX_RETAINED_FINISHED_STREAMS: usize = 8;
 
 /// Identifies a background LLM generation task for deduplication and targeted UI status.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JobKey {
     /// Writing or revising a match's application or tailored résumé.
     DocumentWrite { match_id: i64, kind: &'static str },
-    /// Asking the AI writer a question about a passage in a match's document.
-    AskWriter { match_id: i64, kind: &'static str },
     /// Re-evaluating a saved match against the current profile/CV.
     ReevaluateMatch { match_id: i64 },
+    /// Re-evaluating a batch of saved matches sequentially against the current profile/CV.
+    ReevaluateBatch { id: u64 },
     /// Matching one or more job posts from Match a job.
     MatchJobs { id: u64 },
     /// Adding and matching a job post URL under a saved search.
@@ -48,9 +54,7 @@ impl JobKey {
     /// The saved match ID this job operates on, when it belongs to a specific match.
     pub fn match_id(&self) -> Option<i64> {
         match self {
-            Self::DocumentWrite { match_id, .. }
-            | Self::AskWriter { match_id, .. }
-            | Self::ReevaluateMatch { match_id } => Some(*match_id),
+            Self::DocumentWrite { match_id, .. } | Self::ReevaluateMatch { match_id } => Some(*match_id),
             _ => None,
         }
     }
@@ -67,7 +71,7 @@ pub struct ActiveJob {
 }
 
 /// Optional structured result attached to a completed background LLM job so active screens can
-/// pick up in-memory details (e.g. diff baselines, keyword breakdowns, writer replies, style drafts).
+/// pick up in-memory details (e.g. diff baselines, keyword breakdowns, style drafts).
 #[derive(Debug, Clone)]
 pub enum JobPayload {
     None,
@@ -77,12 +81,6 @@ pub enum JobPayload {
         boxes: Vec<DocumentBox>,
         comparison: Option<Result<ResumeComparison, String>>,
         revised_before: Option<String>,
-    },
-    WriterReplied {
-        match_id: i64,
-        kind: &'static str,
-        passage: String,
-        reply: String,
     },
     MatchReevaluated {
         match_id: i64,
@@ -143,10 +141,95 @@ pub enum StartOutcome {
     AlreadyRunning(String),
 }
 
+/// Snapshot of a job's live (or recently finished) streamed output for progress modals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobOutputSnapshot {
+    pub key: JobKey,
+    pub label: String,
+    pub step: String,
+    pub output: String,
+    pub output_chars: usize,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub running: bool,
+    pub ok: Option<bool>,
+    pub done_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StreamRecord {
+    key: JobKey,
+    label: String,
+    step: String,
+    output: String,
+    output_chars: usize,
+    last_phase: String,
+    started_at: i64,
+    finished_at: Option<i64>,
+    running: bool,
+    ok: Option<bool>,
+    done_message: Option<String>,
+}
+
+impl StreamRecord {
+    fn snapshot(&self) -> JobOutputSnapshot {
+        JobOutputSnapshot {
+            key: self.key.clone(),
+            label: self.label.clone(),
+            step: self.step.clone(),
+            output: self.output.clone(),
+            output_chars: self.output_chars,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            running: self.running,
+            ok: self.ok,
+            done_message: self.done_message.clone(),
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.output.push_str(text);
+        self.output_chars = self.output_chars.saturating_add(text.chars().count());
+        if self.output.len() > MAX_STREAM_BYTES {
+            let excess = self.output.len() - MAX_STREAM_BYTES;
+            let mut cut = excess;
+            while cut < self.output.len() && !self.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(nl) = self.output[cut..].find('\n') {
+                cut += nl + 1;
+            }
+            self.output.drain(..cut.min(self.output.len()));
+        }
+    }
+
+    fn push_phase(&mut self, phase: &str) {
+        let clean = phase.trim();
+        if clean.is_empty() || self.last_phase == clean {
+            return;
+        }
+        self.last_phase = clean.to_string();
+        self.step = clean.to_string();
+        let prefix = if self.output.is_empty() || self.output.ends_with("\n\n") {
+            ""
+        } else if self.output.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let header = format!("{prefix}── {clean} ──\n");
+        self.output.push_str(&header);
+    }
+}
+
 #[derive(Default)]
 struct State {
     active: BTreeMap<JobKey, ActiveJob>,
     finished: Vec<FinishedJob>,
+    streams: BTreeMap<JobKey, StreamRecord>,
     pending_writing_style: Option<String>,
 }
 
@@ -155,6 +238,7 @@ pub struct LlmJobs {
     state: Mutex<State>,
     next_id: AtomicU64,
     version: AtomicU64,
+    output_version: AtomicU64,
     changes: watch::Sender<u64>,
 }
 
@@ -165,6 +249,7 @@ impl Default for LlmJobs {
             state: Mutex::new(State::default()),
             next_id: AtomicU64::new(1),
             version: AtomicU64::new(0),
+            output_version: AtomicU64::new(0),
             changes,
         }
     }
@@ -177,12 +262,23 @@ impl LlmJobs {
 
     fn bump(&self) {
         let next = self.version.fetch_add(1, Ordering::Relaxed) + 1;
+        self.output_version.fetch_add(1, Ordering::Relaxed);
         let _ = self.changes.send(next);
+    }
+
+    fn bump_output(&self) {
+        self.output_version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Monotonic counter incremented on every job start, step update, or completion.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic counter incremented on every streamed output chunk as well as lifecycle changes.
+    /// Useful for cheap live modal redraws without triggering database reloads.
+    pub fn output_version(&self) -> u64 {
+        self.output_version.load(Ordering::Relaxed)
     }
 
     /// A watch receiver that fires whenever any background LLM job changes state.
@@ -208,14 +304,33 @@ impl LlmJobs {
             return StartOutcome::AlreadyRunning(existing.step.clone());
         }
         state.finished.retain(|done| done.key != key);
+        let label = label.into();
+        let initial_step = initial_step.into();
+        let started_at = chrono::Utc::now().timestamp();
         state.active.insert(
             key.clone(),
             ActiveJob {
-                key,
-                label: label.into(),
-                step: initial_step.into(),
+                key: key.clone(),
+                label: label.clone(),
+                step: initial_step.clone(),
                 link: link.into(),
-                started_at: chrono::Utc::now().timestamp(),
+                started_at,
+            },
+        );
+        state.streams.insert(
+            key.clone(),
+            StreamRecord {
+                key,
+                label,
+                step: initial_step,
+                output: String::new(),
+                output_chars: 0,
+                last_phase: String::new(),
+                started_at,
+                finished_at: None,
+                running: true,
+                ok: None,
+                done_message: None,
             },
         );
         drop(state);
@@ -230,9 +345,80 @@ impl LlmJobs {
             && job.step != step
         {
             job.step = step.to_string();
+            if let Some(stream) = state.streams.get_mut(key) {
+                stream.push_phase(step);
+            }
             drop(state);
             self.bump();
         }
+    }
+
+    /// Records a sub-phase heading and updates the live step text of an active job.
+    pub fn record_phase(&self, key: &JobKey, phase: &str) {
+        let mut state = self.lock();
+        let mut changed_step = false;
+        if let Some(job) = state.active.get_mut(key)
+            && job.step != phase
+        {
+            job.step = phase.to_string();
+            changed_step = true;
+        }
+        if let Some(stream) = state.streams.get_mut(key) {
+            stream.push_phase(phase);
+        }
+        drop(state);
+        if changed_step {
+            self.bump();
+        } else {
+            self.bump_output();
+        }
+    }
+
+    /// Appends a streamed chunk of model output to an active job's live output buffer.
+    pub fn append_output(&self, key: &JobKey, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        if let Some(stream) = state.streams.get_mut(key) {
+            stream.push_text(delta);
+            drop(state);
+            self.bump_output();
+        }
+    }
+
+    /// Returns the live or recently finished streamed output for `key`, if available.
+    pub fn output_snapshot(&self, key: &JobKey) -> Option<JobOutputSnapshot> {
+        self.lock().streams.get(key).map(StreamRecord::snapshot)
+    }
+
+    /// Returns all available streamed job outputs: active jobs first (oldest first), followed by
+    /// recently finished jobs (newest first).
+    pub fn output_snapshots(&self) -> Vec<JobOutputSnapshot> {
+        let state = self.lock();
+        let mut active: Vec<JobOutputSnapshot> = state
+            .streams
+            .values()
+            .filter(|s| s.running)
+            .map(StreamRecord::snapshot)
+            .collect();
+        active.sort_by_key(|s| s.started_at);
+
+        let mut done: Vec<JobOutputSnapshot> = state
+            .streams
+            .values()
+            .filter(|s| !s.running)
+            .map(StreamRecord::snapshot)
+            .collect();
+        done.sort_by(|a, b| b.finished_at.cmp(&a.finished_at).then_with(|| b.started_at.cmp(&a.started_at)));
+
+        active.extend(done);
+        active
+    }
+
+    /// Total streamed characters across a specific job, if tracked.
+    pub fn output_chars(&self, key: &JobKey) -> usize {
+        self.lock().streams.get(key).map_or(0, |s| s.output_chars)
     }
 
     /// Marks an active job finished, stores any pending writing style draft, and records its outcome.
@@ -246,7 +432,15 @@ impl LlmJobs {
         payload: JobPayload,
     ) {
         let mut state = self.lock();
+        let now = chrono::Utc::now().timestamp();
         state.active.remove(key);
+        if let Some(stream) = state.streams.get_mut(key) {
+            stream.running = false;
+            stream.ok = Some(ok);
+            stream.finished_at = Some(now);
+            stream.done_message = Some(format!("{title}: {message}"));
+        }
+        prune_finished_streams(&mut state.streams);
         if let JobPayload::WritingStyleLearned { style } = &payload {
             state.pending_writing_style = Some(style.clone());
         }
@@ -258,7 +452,7 @@ impl LlmJobs {
             message,
             link,
             payload,
-            finished_at: chrono::Utc::now().timestamp(),
+            finished_at: now,
         });
         drop(state);
         self.bump();
@@ -268,6 +462,13 @@ impl LlmJobs {
     pub fn cancel_if_active(&self, key: &JobKey) {
         let mut state = self.lock();
         if state.active.remove(key).is_some() {
+            if let Some(stream) = state.streams.get_mut(key) {
+                stream.running = false;
+                stream.ok = Some(false);
+                stream.finished_at = Some(chrono::Utc::now().timestamp());
+                stream.done_message = Some("Stopped.".into());
+            }
+            prune_finished_streams(&mut state.streams);
             drop(state);
             self.bump();
         }
@@ -371,6 +572,22 @@ impl LlmJobs {
     }
 }
 
+fn prune_finished_streams(streams: &mut BTreeMap<JobKey, StreamRecord>) {
+    let mut finished_keys: Vec<(i64, JobKey)> = streams
+        .iter()
+        .filter(|(_, record)| !record.running)
+        .map(|(k, record)| (record.finished_at.unwrap_or(record.started_at), k.clone()))
+        .collect();
+    if finished_keys.len() <= MAX_RETAINED_FINISHED_STREAMS {
+        return;
+    }
+    finished_keys.sort_by_key(|(ts, _)| *ts);
+    let to_drop = finished_keys.len() - MAX_RETAINED_FINISHED_STREAMS;
+    for (_, key) in finished_keys.into_iter().take(to_drop) {
+        streams.remove(&key);
+    }
+}
+
 /// Drop guard that ensures an active job entry is removed if the task panics or is cancelled
 /// before `finish` is called.
 pub struct ActiveGuard {
@@ -437,9 +654,16 @@ where
         step_jobs.update_step(&step_key, step);
     });
 
+    let stream_jobs = Arc::clone(&context.llm_jobs);
+    let stream_key = key.clone();
+    let output_sink: task_scope::OutputSink = Arc::new(move |event: OutputEvent| match event {
+        OutputEvent::Phase(phase) => stream_jobs.record_phase(&stream_key, &phase),
+        OutputEvent::Delta(delta) => stream_jobs.append_output(&stream_key, &delta),
+    });
+
     context.running.clone().spawn(async move {
         let mut guard = ActiveGuard::new(Arc::clone(&jobs), key.clone());
-        let result = work(Arc::clone(&ctx), say).await;
+        let result = task_scope::with_output(output_sink, work(Arc::clone(&ctx), say)).await;
         match result {
             Ok(outcome) => {
                 let final_link = outcome.link.unwrap_or(default_link);
@@ -663,5 +887,48 @@ mod tests {
         assert_eq!(jobs.pending_writing_style().as_deref(), Some("Direct and clear."));
         assert_eq!(jobs.take_pending_writing_style().as_deref(), Some("Direct and clear."));
         assert!(jobs.pending_writing_style().is_none());
+    }
+
+    #[tokio::test]
+    async fn spawn_captures_streamed_output_and_retains_snapshot_after_finish() {
+        let ctx = test_context().await;
+        let key = JobKey::DocumentWrite {
+            match_id: 77,
+            kind: APPLICATION,
+        };
+        let v0 = ctx.llm_jobs.output_version();
+
+        let started = spawn(
+            &ctx,
+            key.clone(),
+            "Job application (#77)",
+            "Starting…",
+            "match/77",
+            "Application failed",
+            |_ctx, _say| async move {
+                assert!(task_scope::has_output());
+                task_scope::emit_phase("Writing application…");
+                task_scope::emit_delta("Dear team,\n\n");
+                task_scope::emit_delta("I love building fast systems.");
+                Ok(JobOutcome::simple("Application ready", "Done."))
+            },
+        );
+        assert_eq!(started, StartOutcome::Started);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ctx.llm_jobs.is_running(&key) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(ctx.llm_jobs.output_version() > v0);
+        let snap = ctx
+            .llm_jobs
+            .output_snapshot(&key)
+            .expect("finished job retains output snapshot");
+        assert!(!snap.running);
+        assert_eq!(snap.ok, Some(true));
+        assert!(snap.output.contains("── Writing application… ──"));
+        assert!(snap.output.contains("Dear team,\n\nI love building fast systems."));
+        assert!(snap.output_chars >= "Dear team,\n\nI love building fast systems.".chars().count());
     }
 }

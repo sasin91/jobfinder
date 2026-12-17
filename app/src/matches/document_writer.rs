@@ -100,22 +100,34 @@ async fn years_of_work(db: &SqlitePool, now: i64) -> sqlx::Result<String> {
     Ok(years_line(years.and_then(|years| years.years())))
 }
 
-/// A rewrite of a written version the candidate commented on, as a pull request's review is
-/// sent: the version as it was in its box (edits included), and the comment threads on its
-/// passages.
+/// A rewrite of a written version the candidate commented on: the version as it was in its box
+/// (edits included), and the candidate's feedback/comments on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Revision {
     pub previous: String,
     pub comments: Vec<Comment>,
 }
 
-/// A comment thread on one passage of a written version: what the candidate said, and the
-/// writer's answers when they asked (document_question).
+/// A comment on a written version — either general feedback (when `passage` is empty) or a
+/// comment thread on one passage.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Comment {
-    /// The text they highlighted, as it stands in the version.
+    /// Optional passage the comment refers to; empty for general feedback on the whole document.
     pub passage: String,
     pub said: Vec<Said>,
+}
+
+impl Comment {
+    /// A general feedback comment on the whole document, without targeting a specific passage.
+    pub fn general(feedback: impl Into<String>) -> Self {
+        Self {
+            passage: String::new(),
+            said: vec![Said {
+                by: By::Candidate,
+                text: feedback.into(),
+            }],
+        }
+    }
 }
 
 /// One line of a comment thread.
@@ -151,11 +163,25 @@ pub(super) fn thread_lines(said: &[Said]) -> String {
         .join("\n")
 }
 
-/// The comments as a list: "- On “passage”:" and its thread under it.
+/// The comments as a list: "- <feedback>" for general comments, or "- On “passage”:" and its
+/// thread under it for passage-specific comments.
 fn comment_lines(comments: &[Comment]) -> String {
     comments
         .iter()
-        .map(|c| format!("- On “{}”:\n{}", c.passage.trim(), thread_lines(&c.said)))
+        .map(|c| {
+            let passage = c.passage.trim();
+            if passage.is_empty() {
+                if let [only] = c.said.as_slice()
+                    && only.by == By::Candidate
+                {
+                    format!("- {}", only.text.trim().replace('\n', " "))
+                } else {
+                    format!("- General feedback:\n{}", thread_lines(&c.said))
+                }
+            } else {
+                format!("- On “{passage}”:\n{}", thread_lines(&c.said))
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -167,7 +193,7 @@ fn revision_block(revision: Option<&Revision>, document: &str) -> String {
         return String::new();
     };
     format!(
-        "\nThe previous version of the {document}, as the candidate has it:\n\n{previous}\n\nThe candidate's comments on it:\n{comments}\n\nThis is a revision: write an improved version of the previous one. Keep what the comments don't touch close to how it was, change what each comment thread asks for or agrees on, and never write again what a thread says is wrong. Treat facts the candidate states in the threads as true, like facts in the CV.",
+        "\nThe previous version of the {document}, as the candidate has it:\n\n{previous}\n\nThe candidate's comments on it:\n{comments}\n\nThis is a revision: write an improved version of the previous one. Keep what the comments don't touch close to how it was, apply every change the candidate's feedback asks for, and never write again what the feedback says is wrong. Treat facts the candidate states in the feedback as true, like facts in the CV.",
         previous = revision.previous.trim(),
         comments = comment_lines(&revision.comments),
     )
@@ -241,8 +267,13 @@ pub async fn draft_application(
     let default_prompt = preferences.prompt.is_none();
 
     // 1a. Compact structured plan (facts + language + greeting, never the full letter).
+    crate::task_scope::emit_phase("Planning application…");
+    let revision_feedback = revision
+        .filter(|r| !r.comments.is_empty())
+        .map(|r| format!("\n\nCandidate feedback for this revision:\n{}", comment_lines(&r.comments)))
+        .unwrap_or_default();
     let plan_user = format!(
-        "{brief}\n\n{years}{notes_block}",
+        "{brief}\n\n{years}{notes_block}{revision_feedback}",
         brief = match_brief(found, &cv),
         notes_block = notes_block(notes),
     );
@@ -269,6 +300,11 @@ pub async fn draft_application(
     let standout_lines = format_plan_standout(&plan["standout"]);
 
     // 1b. Plain-text write without JSON-schema grammar distortion.
+    crate::task_scope::emit_phase(if revision.is_some() {
+        "Revising application…"
+    } else {
+        "Writing application…"
+    });
     let write_system = write_plain_system(&written_language, &preferences);
     let write_user = write_plain_user(
         found,
@@ -298,6 +334,7 @@ pub async fn draft_application(
     // One more try when the letter opens like every other one. The retry only improves the
     // opening, so the first letter stays when it fails or comes back empty.
     if default_prompt && let Some(correction) = generic_opening(&text).map(opening_correction) {
+        crate::task_scope::emit_phase("Refining opening…");
         let retry = llm
             .llm
             .complete_text(
@@ -354,7 +391,8 @@ pub async fn polish_and_save_application(
         .filter(|email| !email.is_empty());
     let report = document_check::scan(APPLICATION, &draft.text, contact.as_ref(), employer_email);
     let system = polish_system(&draft.written_language);
-    let user = polish_user(found, draft, contact.as_ref(), &report, notes);
+    let user = polish_user(found, draft, contact.as_ref(), &report, notes, revision);
+    crate::task_scope::emit_phase("Polishing draft…");
 
     let (final_text, written_by) = match polish_llm
         .llm
@@ -476,6 +514,11 @@ Write in written_language: the job post's own language (post_language) when the 
             "left_out": { "type": "array", "items": { "type": "string" } },
             "resume": tailored_resume::schema(),
         },
+    });
+    crate::task_scope::emit_phase(if revision.is_some() {
+        "Revising tailored résumé…"
+    } else {
+        "Tailoring résumé…"
     });
     let answer = llm
         .llm
@@ -861,6 +904,7 @@ fn polish_user(
     contact: Option<&Contact>,
     report: &ReviewReport,
     notes: &str,
+    revision: Option<&Revision>,
 ) -> String {
     let mut sections = Vec::new();
 
@@ -894,6 +938,12 @@ fn polish_user(
     }
     if !notes.trim().is_empty() {
         sections.push(format!("Notes from the candidate:\n{}", notes.trim()));
+    }
+    if let Some(rev) = revision.filter(|r| !r.comments.is_empty()) {
+        sections.push(format!(
+            "Candidate feedback this revision addresses (preserve these choices and facts):\n{}",
+            comment_lines(&rev.comments)
+        ));
     }
     if !report.findings.is_empty() {
         let checklist = report
@@ -1560,12 +1610,26 @@ mod tests {
             about: String::new(),
         };
         let report = document_check::scan(APPLICATION, &draft.text, Some(&contact), None);
-        let user = polish_user(&found, &draft, Some(&contact), &report, "Keep it warm");
+        let revision = Revision {
+            previous: draft.text.clone(),
+            comments: vec![Comment::general("Keep it short and mention my Rust work.")],
+        };
+        let user = polish_user(&found, &draft, Some(&contact), &report, "Keep it warm", Some(&revision));
         assert!(user.contains("Candidate email: jonas@example.com"));
         assert!(user.contains("Automatic issues detected in the draft"));
         assert!(user.contains("optimalisering"));
         assert!(user.contains("Direct and concise."));
         assert!(user.contains("Keep it warm"));
+        assert!(user.contains("- Keep it short and mention my Rust work."));
+        assert!(!user.contains("On “”"));
+
+        let rev_block = revision_block(Some(&revision), "application");
+        assert!(rev_block.contains("- Keep it short and mention my Rust work."));
+        assert!(!rev_block.contains("On “”"));
+        assert_eq!(
+            saved_notes("", Some(&revision)),
+            "Revised on these comments:\n- Keep it short and mention my Rust work."
+        );
 
         assert_eq!(
             clean_polished_text(

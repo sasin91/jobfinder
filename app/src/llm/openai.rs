@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 
 use super::billing::{Billing, Provider};
+use super::stream_format::{JsonStreamFormatter, SseParser};
 use super::{Effort, LlmException, LlmResponse};
 
 /// OpenAI's API.
@@ -105,9 +106,7 @@ impl Openai {
             body["max_tokens"] = json!(max_tokens);
             apply_local_sampling(&mut body, temperature);
         }
-        let answer = self.post("/chat/completions", &body).await?;
-        record_chat_usage(&self.model, &answer);
-        let content = self.extract_content(&answer)?;
+        let (content, answer) = self.chat_completion(body, true).await?;
         super::decoded(self.name, &content, &answer)
     }
 
@@ -134,9 +133,98 @@ impl Openai {
             body["max_tokens"] = json!(max_tokens);
             apply_local_sampling(&mut body, temperature);
         }
-        let answer = self.post("/chat/completions", &body).await?;
-        record_chat_usage(&self.model, &answer);
-        self.extract_content(&answer)
+        let (content, _answer) = self.chat_completion(body, false).await?;
+        Ok(content)
+    }
+
+    /// Runs `/chat/completions`, streaming SSE deltas to the current `task_scope` output sink when
+    /// one is attached, and falling back transparently to single-JSON responses otherwise.
+    async fn chat_completion(&self, mut body: Value, format_json: bool) -> Result<(String, LlmResponse), LlmException> {
+        let streaming = crate::task_scope::has_output();
+        if !streaming {
+            let answer = self.post("/chat/completions", &body).await?;
+            record_chat_usage(&self.model, &answer);
+            let content = self.extract_content(&answer)?;
+            return Ok((content, answer));
+        }
+
+        if self.api_key.is_empty() && self.name == OPENAI_NAME {
+            return Err(LlmException::new(
+                "OpenAI needs an API key. Add yours on the API key page.",
+            ));
+        }
+        body["stream"] = json!(true);
+        if self.name == OPENAI_NAME {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let mut request = self.client.post(&url).json(&body);
+        if !self.api_key.is_empty() {
+            request = request.header("authorization", format!("Bearer {}", self.api_key));
+        }
+        let mut response = request.send().await.map_err(|e| self.not_answered(&e))?;
+        let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_ascii_lowercase(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let is_sse = (200..300).contains(&status)
+            && headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !is_sse {
+            let raw_body = response.text().await.map_err(|e| self.not_answered(&e))?;
+            let answer = self.finish_response(LlmResponse::new(status, headers, &raw_body))?;
+            record_chat_usage(&self.model, &answer);
+            let content = self.extract_content(&answer)?;
+            emit_display_chunk(&content, format_json, &mut JsonStreamFormatter::default());
+            return Ok((content, answer));
+        }
+
+        if let Some(billing) = &self.billing {
+            billing.observe(Provider::Openai, false, true);
+        }
+
+        let mut parser = SseParser::default();
+        let mut formatter = JsonStreamFormatter::default();
+        let mut state = OpenaiStreamState::default();
+        while let Some(chunk) = response.chunk().await.map_err(|e| self.not_answered(&e))? {
+            for payload in parser.feed(&chunk) {
+                state.consume(&payload, format_json, &mut formatter);
+            }
+        }
+        for payload in parser.finish() {
+            state.consume(&payload, format_json, &mut formatter);
+        }
+
+        if state.input_tokens > 0 || state.output_tokens > 0 {
+            crate::task_manager::running_work::record_tokens(
+                "",
+                &self.model,
+                state.input_tokens,
+                state.output_tokens,
+            );
+        }
+
+        let answer = LlmResponse::new(status, headers, &state.content);
+        if !state.refusal.is_empty() {
+            return Err(self.declined(&state.refusal, answer));
+        }
+        if state.finish_reason.as_deref() == Some("length") {
+            return Err(self.out_of_tokens(answer));
+        }
+        if state.content.is_empty() {
+            return Err(self.no_answer(answer));
+        }
+        Ok((state.content, answer))
     }
 
     fn extract_content(&self, answer: &LlmResponse) -> Result<String, LlmException> {
@@ -228,6 +316,10 @@ impl Openai {
         let answer = super::post(&self.client, &url, headers, body)
             .await
             .map_err(|e| self.not_answered(&e))?;
+        self.finish_response(answer)
+    }
+
+    fn finish_response(&self, answer: LlmResponse) -> Result<LlmResponse, LlmException> {
         let accepted = (200..300).contains(&answer.status) && answer.is_json();
         let blocked = self.name == OPENAI_NAME && Provider::Openai.blocked(&answer);
         if let Some(billing) = &self.billing {
@@ -340,4 +432,98 @@ fn output_text(response: &Value) -> Result<Option<String>, String> {
         }
     }
     Ok(text)
+}
+
+#[derive(Default)]
+struct OpenaiStreamState {
+    content: String,
+    refusal: String,
+    finish_reason: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl OpenaiStreamState {
+    fn consume(&mut self, payload: &str, format_json: bool, formatter: &mut JsonStreamFormatter) {
+        if payload == "[DONE]" {
+            return;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        if let Some(usage) = event.get("usage").filter(|u| u.is_object()) {
+            let input = usage["prompt_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens"].as_u64())
+                .unwrap_or(0);
+            let output = usage["completion_tokens"]
+                .as_u64()
+                .or_else(|| usage["output_tokens"].as_u64())
+                .unwrap_or(0);
+            if input > 0 {
+                self.input_tokens = input;
+            }
+            if output > 0 {
+                self.output_tokens = output;
+            }
+        }
+        let choice = &event["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.finish_reason = Some(reason.to_string());
+        }
+        if let Some(refusal) = choice["delta"]["refusal"].as_str() {
+            self.refusal.push_str(refusal);
+        }
+        if let Some(delta) = choice["delta"]["content"].as_str()
+            && !delta.is_empty()
+        {
+            self.content.push_str(delta);
+            emit_display_chunk(delta, format_json, formatter);
+        }
+    }
+}
+
+fn emit_display_chunk(delta: &str, format_json: bool, formatter: &mut JsonStreamFormatter) {
+    if delta.is_empty() {
+        return;
+    }
+    if format_json {
+        let formatted = formatter.push(delta);
+        if !formatted.is_empty() {
+            crate::task_scope::emit_delta(&formatted);
+        }
+    } else {
+        crate::task_scope::emit_delta(delta);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_stream_state_collects_content_finish_reason_and_usage() {
+        let mut state = OpenaiStreamState::default();
+        let mut fmt = JsonStreamFormatter::default();
+        state.consume(
+            r#"{"choices":[{"delta":{"content":"Hello "},"finish_reason":null}]}"#,
+            false,
+            &mut fmt,
+        );
+        state.consume(
+            r#"{"choices":[{"delta":{"content":"world!"},"finish_reason":"stop"}]}"#,
+            false,
+            &mut fmt,
+        );
+        state.consume(
+            r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}"#,
+            false,
+            &mut fmt,
+        );
+        state.consume("[DONE]", false, &mut fmt);
+        assert_eq!(state.content, "Hello world!");
+        assert_eq!(state.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(state.input_tokens, 42);
+        assert_eq!(state.output_tokens, 17);
+    }
 }

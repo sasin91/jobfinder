@@ -224,6 +224,8 @@ pub struct ScanReport {
     pub stopped: Option<String>,
     /// What the still-open check after the scan found, when it ran.
     pub still_open: Option<CheckReport>,
+    /// The `job_search_runs.id` rows created during this scan, in the order they ran.
+    pub run_ids: Vec<i64>,
 }
 
 impl ScanReport {
@@ -577,6 +579,7 @@ async fn scan_searches(context: &Arc<Context>, started: Started) -> Result<ScanR
                 report.skipped += 1;
                 continue;
             };
+            report.run_ids.push(run_id);
             report.scanned += 1;
             let Some(search) = model::find(db, search_id).await? else {
                 continue;

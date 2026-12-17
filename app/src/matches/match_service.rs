@@ -575,23 +575,223 @@ pub async fn extract_job(context: &Context, text: &str) -> Result<Job, ServiceEr
 pub async fn extract_cv(context: &Context, text: &str) -> Result<Profile, ServiceError> {
     if llm_key::llm_settings(context, JOB_EVALUATION).await?.is_none() {
         // The free reader takes the stated years itself, for quick_match too.
-        return Ok(FreeReader::new(&context.taxonomy(), this_month()).cv(text));
+        let read = FreeReader::new(&context.taxonomy(), this_month()).cv(text);
+        return Ok(with_cv_facts(read, text));
     }
     let keyed = llm_key::llm(context, &task_model::READ_CV).await?;
     let read = match_prompts::read_cv(&keyed.llm, text)
         .await
         .map_err(|e| ServiceError::llm("match/extract_cv", &e))?;
-    Ok(with_stated_years(read, text))
+    Ok(with_cv_facts(read, text))
 }
 
-/// The model's read of the CV with the years of work its text states (the profile's line, which
-/// the candidate confirms on the setup screen) in place of the years the model counted, when it
-/// states them.
-fn with_stated_years(mut read: Profile, text: &str) -> Profile {
+/// Enriches the read CV profile with facts directly observable from the original CV text:
+/// - the candidate's stated years of professional work (when present),
+/// - any languages explicitly listed under a `Languages` / `Sprog` section, and
+/// - the language the CV prose itself is written in (so a candidate whose CV is written in
+///   English or Danish is never falsely disqualified when the model omits `language`).
+fn with_cv_facts(mut read: Profile, text: &str) -> Profile {
     if let Some(years) = profile::stated_years_of_work(text) {
         read.experience_years = years;
     }
+    for lang in explicit_cv_languages(text) {
+        if !read.language.iter().any(|have| have.eq_ignore_ascii_case(&lang)) {
+            read.language.push(lang);
+        }
+    }
+    for lang in detect_cv_prose_languages(text) {
+        if !has_language_named(&read.language, lang) {
+            read.language.push(lang.to_string());
+        }
+    }
     read
+}
+
+fn explicit_cv_languages(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut in_languages = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            in_languages = false;
+            continue;
+        }
+        let heading = trimmed.trim_end_matches(':');
+        if heading.eq_ignore_ascii_case("languages") || heading.eq_ignore_ascii_case("sprog") {
+            in_languages = true;
+            continue;
+        }
+        if in_languages {
+            if matches!(
+                heading.to_lowercase().as_str(),
+                "experience" | "projects" | "education" | "skills" | "certificates" | "erfaring" | "uddannelse" | "kompetencer"
+            ) {
+                in_languages = false;
+                continue;
+            }
+            let item = trimmed.trim_start_matches(['-', '*', '•', '·']).trim();
+            if !item.is_empty() {
+                found.push(item.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn has_language_named(existing: &[String], canonical: &str) -> bool {
+    let aliases: &[&str] = match canonical {
+        "English" => &["english", "engelsk"],
+        "Danish" => &["danish", "dansk"],
+        "German" => &["german", "tysk", "deutsch"],
+        "Swedish" => &["swedish", "svensk", "svenska"],
+        "Norwegian" => &["norwegian", "norsk"],
+        "Dutch" => &["dutch", "nederlands", "hollandsk"],
+        "French" => &["french", "fransk", "français"],
+        "Spanish" => &["spanish", "spansk", "español"],
+        _ => return existing.iter().any(|l| l.eq_ignore_ascii_case(canonical)),
+    };
+    existing.iter().any(|entry| {
+        let lower = entry.to_lowercase();
+        aliases.iter().any(|alias| lower.contains(alias))
+    })
+}
+
+/// Detects the primary prose language(s) of a CV from distinctive function words, ignoring the
+/// English boilerplate section headings emitted by `profile::text_for_user`.
+fn detect_cv_prose_languages(text: &str) -> Vec<&'static str> {
+    const BOILERPLATE_HEADINGS: &[&str] = &[
+        "experience",
+        "projects",
+        "education",
+        "skills",
+        "languages",
+        "certificates",
+    ];
+    const MONTHS: &[&str] = &[
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+        "november", "december", "now", "present",
+    ];
+
+    let mut words = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with(profile::YEARS_OF_WORK_LABEL)
+            || BOILERPLATE_HEADINGS.iter().any(|h| trimmed.eq_ignore_ascii_case(h))
+        {
+            continue;
+        }
+        let line_words: Vec<String> = trimmed
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        // Skip date-range lines rendered by profile::text_for_user ("January 2017 – now").
+        if !line_words.is_empty() && line_words.iter().all(|w| MONTHS.contains(&w.as_str())) {
+            continue;
+        }
+        words.extend(line_words);
+    }
+    if words.len() < 12 {
+        return Vec::new();
+    }
+
+    const LANGUAGES: &[(&str, &[&str])] = &[
+        (
+            "English",
+            &[
+                "the", "and", "with", "from", "that", "this", "have", "been", "which", "their", "through",
+                "including", "while", "across", "using", "working", "helped", "built", "developed", "within",
+                "after", "between", "other", "where", "into", "about", "were", "also", "ensuring",
+            ],
+        ),
+        (
+            "Danish",
+            &[
+                "og", "med", "til", "som", "fra", "har", "jeg", "arbejdet", "erfaring", "udvikling", "gennem",
+                "samt", "hvor", "blev", "været", "også", "blandt", "andet", "efter", "mellem", "inden", "uden",
+                "flere", "arbejde", "ansvar", "løsninger", "samarbejde", "kunder", "af", "ved",
+            ],
+        ),
+        (
+            "German",
+            &[
+                "und", "mit", "für", "von", "auf", "aus", "bei", "nach", "über", "durch", "sowie", "oder",
+                "einer", "einem", "einen", "werden", "wurde", "haben", "erfahrung", "entwicklung",
+                "zusammenarbeit", "verantwortlich",
+            ],
+        ),
+        (
+            "Swedish",
+            &[
+                "och", "med", "för", "som", "från", "har", "jag", "arbetat", "erfarenhet", "utveckling", "genom",
+                "samt", "även", "bland", "annat", "efter", "mellan", "inom", "flera", "arbete", "ansvar",
+                "lösningar", "kunder",
+            ],
+        ),
+        (
+            "Norwegian",
+            &[
+                "og", "med", "til", "som", "fra", "har", "jeg", "arbeidet", "erfaring", "utvikling", "gjennom",
+                "samt", "hvor", "ble", "vært", "også", "blant", "annet", "etter", "mellom", "innen", "uten",
+                "flere", "arbeid", "ansvar", "løsninger", "samarbeid", "av",
+            ],
+        ),
+        (
+            "Dutch",
+            &[
+                "en", "met", "voor", "van", "het", "een", "dat", "zijn", "worden", "ervaring", "ontwikkeling",
+                "waar", "ook", "binnen", "tussen", "meerdere", "werk", "verantwoordelijk", "oplossingen",
+                "klanten",
+            ],
+        ),
+        (
+            "French",
+            &[
+                "et", "avec", "pour", "dans", "les", "des", "une", "sur", "par", "plus", "expérience",
+                "développement", "également", "entre", "travail", "responsable", "solutions", "clients",
+                "projets", "gestion",
+            ],
+        ),
+        (
+            "Spanish",
+            &[
+                "con", "para", "por", "los", "las", "una", "del", "como", "más", "experiencia", "desarrollo",
+                "también", "entre", "trabajo", "responsable", "soluciones", "clientes", "proyectos", "gestión",
+                "sobre",
+            ],
+        ),
+    ];
+
+    let mut scores: Vec<(&'static str, usize)> = LANGUAGES
+        .iter()
+        .map(|&(name, markers)| {
+            let count = words.iter().filter(|w| markers.contains(&w.as_str())).count();
+            (name, count)
+        })
+        .collect();
+    scores.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let Some(&(best_lang, best_score)) = scores.first() else {
+        return Vec::new();
+    };
+    if best_score < 6 {
+        return Vec::new();
+    }
+    let mut detected = vec![best_lang];
+    // For genuinely bilingual CVs (e.g. English + Danish), include a non-sibling second language
+    // only when it also has strong prose presence.
+    let scandinavian = ["Danish", "Norwegian", "Swedish"];
+    for &(lang, score) in scores.iter().skip(1) {
+        if score >= 10
+            && score * 3 >= best_score
+            && !(scandinavian.contains(&best_lang) && scandinavian.contains(&lang))
+        {
+            detected.push(lang);
+            break;
+        }
+    }
+    detected
 }
 
 /// A read job post and a read CV, with their texts, to match.
@@ -944,6 +1144,53 @@ pub async fn reevaluate_with_cv(
     cv_override: Option<&str>,
     say: Say<'_>,
 ) -> Result<ReevaluateAnswer, ServiceError> {
+    let mut cached_cv = None;
+    reevaluate_one(context, id, cv_override, &mut cached_cv, say).await
+}
+
+/// Re-evaluates multiple saved matches in sequence, parsing an unchanged CV/profile once and
+/// reusing it across the batch. Stops cleanly if cancelled from Task Manager.
+pub async fn reevaluate_many(
+    context: &Context,
+    ids: &[i64],
+    say: Say<'_>,
+) -> Vec<(i64, Result<ReevaluateAnswer, ServiceError>)> {
+    let unique: Vec<i64> = {
+        let mut seen = std::collections::HashSet::new();
+        ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+    };
+    let total = unique.len();
+    let mut results = Vec::with_capacity(total);
+    let mut cached_cv: Option<ReadCv> = None;
+
+    for (idx, id) in unique.into_iter().enumerate() {
+        if crate::task_manager::running_work::stop_asked() {
+            results.push((
+                id,
+                Err(ServiceError::failed("match/reevaluate", Stopped::SAID)),
+            ));
+            break;
+        }
+        let step_say = |step: &str| {
+            say(&format!("[{}/{}] #{id}: {step}", idx + 1, total));
+        };
+        let res = reevaluate_one(context, id, None, &mut cached_cv, &step_say).await;
+        let stopped = res.as_ref().is_err_and(|e| e.message == Stopped::SAID);
+        results.push((id, res));
+        if stopped {
+            break;
+        }
+    }
+    results
+}
+
+async fn reevaluate_one(
+    context: &Context,
+    id: i64,
+    cv_override: Option<&str>,
+    cached_cv: &mut Option<ReadCv>,
+    say: Say<'_>,
+) -> Result<ReevaluateAnswer, ServiceError> {
     let found = saved_match(context, id).await?;
     let previous_percent = match_score::percent(found.score);
     let previous_tag = found.tag.clone();
@@ -972,8 +1219,19 @@ pub async fn reevaluate_with_cv(
 
         let (cv_text, cv_name) = resolve_reevaluate_cv(context, &found, cv_override).await?;
         let uses = llm_key::ai_uses(context).await?;
-        say("Reading the CV…");
-        let profile = extract_cv(context, &cv_text).await?;
+        let profile = if let Some(cached) = cached_cv.as_ref().filter(|c| c.text == cv_text) {
+            cached.profile.clone()
+        } else {
+            say("Reading the CV…");
+            let parsed = extract_cv(context, &cv_text).await?;
+            if cached_cv.is_none() {
+                *cached_cv = Some(ReadCv {
+                    text: cv_text.clone(),
+                    profile: parsed.clone(),
+                });
+            }
+            parsed
+        };
         say("Reading the job post…");
         let job = extract_job(context, &job_text).await?;
         say(if uses.job_evaluation {
@@ -1513,4 +1771,46 @@ pub async fn application_delivery(context: &Context, id: i64) -> Result<Applicat
         .map(|(label, url)| CvLink { label, url })
         .collect();
     Ok(ApplicationDelivery::from(&found, &links))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_cv_facts_detects_english_prose_when_model_omits_language() {
+        let cv = "Jonas Hansen\nSoftware developer\nYears of professional work: 10\n\n\
+            I have been working with PHP and Laravel since 2015 and since then I have helped \
+            develop a ticketing agency, a video streaming platform and a recruitment platform.\n\n\
+            Experience\n\nLead Developer · GHC Travel\nJanuary 2016 – now\n\
+            - Maintained and upgraded the Laravel platform up to version 8, including a comprehensive PHPUnit test suite ensuring fast feedback loops on changes\n\
+            - Migrated from a traditional PHP web host to VPS servers, setting up, managing, and monitoring infrastructure";
+        let enriched = with_cv_facts(Profile::default(), cv);
+        assert_eq!(enriched.experience_years, 10);
+        assert_eq!(enriched.language, vec!["English".to_string()]);
+    }
+
+    #[test]
+    fn with_cv_facts_detects_danish_despite_english_profile_headings() {
+        let cv = "Mette Sørensen\nUdvikler\nYears of professional work: 8\n\n\
+            Jeg har arbejdet med udvikling af løsninger til flere kunder gennem de seneste år, \
+            blandt andet med ansvar for samarbejde mellem teams og drift efter lancering.\n\n\
+            Experience\n\nUdvikler · Firma\nJanuary 2018 – now\n\
+            - Byggede nye løsninger samt integrationer med eksterne kunder";
+        let enriched = with_cv_facts(Profile::default(), cv);
+        assert_eq!(enriched.language, vec!["Danish".to_string()]);
+    }
+
+    #[test]
+    fn with_cv_facts_preserves_explicit_languages_without_duplicating_detected_language() {
+        let cv = "Jonas Hansen\n\n\
+            I have been working with PHP and Laravel since 2015 and helped develop platforms \
+            with teams across multiple projects while ensuring solid architecture.\n\n\
+            Languages\n- Danish (native)\n- English (fluent)\n\nSkills\n- PHP";
+        let enriched = with_cv_facts(Profile::default(), cv);
+        assert_eq!(
+            enriched.language,
+            vec!["Danish (native)".to_string(), "English (fluent)".to_string()]
+        );
+    }
 }

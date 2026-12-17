@@ -919,12 +919,12 @@ fn run_mark_unavailable(args: &[String]) -> ExitCode {
 
 fn run_reevaluate(args: &[String]) -> ExitCode {
     const REEVALUATE_USAGE: &str =
-        "usage: jobfinder re-evaluate <match-id> [--database <file>] [--laya <folder>] [--llama <folder>]";
+        "usage: jobfinder re-evaluate <match-id>... [--database <file>] [--laya <folder>] [--llama <folder>]";
 
     let mut database: Option<PathBuf> = None;
     let mut laya: Option<PathBuf> = None;
     let mut llama: Option<PathBuf> = None;
-    let mut match_id: Option<i64> = None;
+    let mut match_ids: Vec<i64> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -956,26 +956,36 @@ fn run_reevaluate(args: &[String]) -> ExitCode {
                 println!("{REEVALUATE_USAGE}");
                 return ExitCode::SUCCESS;
             }
-            raw if match_id.is_none() => match raw.parse::<i64>() {
-                Ok(id) => {
-                    match_id = Some(id);
-                    i += 1;
+            raw if !raw.starts_with('-') => {
+                for part in raw.split(',') {
+                    let trimmed = part.trim().trim_start_matches('#');
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match trimmed.parse::<i64>().ok().filter(|&n| n > 0) {
+                        Some(id) => {
+                            if !match_ids.contains(&id) {
+                                match_ids.push(id);
+                            }
+                        }
+                        None => {
+                            eprintln!("Invalid match id: {part}\n{REEVALUATE_USAGE}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                 }
-                Err(_) => {
-                    eprintln!("Invalid match id: {raw}\n{REEVALUATE_USAGE}");
-                    return ExitCode::FAILURE;
-                }
-            },
+                i += 1;
+            }
             _ => {
                 eprintln!("{REEVALUATE_USAGE}");
                 return ExitCode::FAILURE;
             }
         }
     }
-    let Some(id) = match_id else {
+    if match_ids.is_empty() {
         eprintln!("{REEVALUATE_USAGE}");
         return ExitCode::FAILURE;
-    };
+    }
     let database = match database {
         Some(path) => path,
         None => match saved_database() {
@@ -997,7 +1007,7 @@ fn run_reevaluate(args: &[String]) -> ExitCode {
     }
     let Ok(_held) = cleanup::hold(&database, cleanup::Hold::Running) else {
         eprintln!(
-            "JobFinder's cleanup is running on {}, so match #{id} couldn't be re-evaluated.",
+            "JobFinder's cleanup is running on {}, so the match(es) couldn't be re-evaluated.",
             database.display()
         );
         return ExitCode::FAILURE;
@@ -1010,20 +1020,49 @@ fn run_reevaluate(args: &[String]) -> ExitCode {
         }
     };
     let say = |step: &str| println!("{step}");
-    match runtime.block_on(jobfinder::matches::match_service::reevaluate(&context, id, &say)) {
-        Ok(answer) => {
-            let heading = if answer.result.heading.is_empty() {
-                format!("#{id}")
-            } else {
-                format!("#{id} ({})", answer.result.heading)
-            };
-            println!("{heading}: {}", answer.summary());
-            ExitCode::SUCCESS
+    if match_ids.len() == 1 {
+        let id = match_ids[0];
+        return match runtime.block_on(jobfinder::matches::match_service::reevaluate(&context, id, &say)) {
+            Ok(answer) => {
+                let heading = if answer.result.heading.is_empty() {
+                    format!("#{id}")
+                } else {
+                    format!("#{id} ({})", answer.result.heading)
+                };
+                println!("{heading}: {}", answer.summary());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Couldn't re-evaluate match #{id}: {}", e.message);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let results = runtime.block_on(jobfinder::matches::match_service::reevaluate_many(
+        &context, &match_ids, &say,
+    ));
+    let mut failed = 0usize;
+    for (id, outcome) in results {
+        match outcome {
+            Ok(answer) => {
+                let heading = if answer.result.heading.is_empty() {
+                    format!("#{id}")
+                } else {
+                    format!("#{id} ({})", answer.result.heading)
+                };
+                println!("{heading}: {}", answer.summary());
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("Couldn't re-evaluate match #{id}: {}", e.message);
+            }
         }
-        Err(e) => {
-            eprintln!("Couldn't re-evaluate match #{id}: {}", e.message);
-            ExitCode::FAILURE
-        }
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
